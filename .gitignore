@@ -1,0 +1,33 @@
+# Dependencies & build artifacts
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Rust / Tauri
+src-tauri/target/
+src-tauri/gen/
+src-tauri/resources/engine/*
+!src-tauri/resources/engine/.gitkeep
+
+# Python / uv
+engine/.venv/
+engine/build/
+engine/dist/
+engine/__pycache__/
+**/__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Runtime local data / certs / logs
+*.db
+*.db-wal
+*.db-shm
+.glass-proxy-dev/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

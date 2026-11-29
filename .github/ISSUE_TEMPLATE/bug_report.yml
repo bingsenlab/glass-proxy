@@ -1,0 +1,63 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in GlassProxy
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: A clear and concise description of what happened.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to Reproduce
+      description: Steps to reproduce the behavior.
+      placeholder: |
+        1. Enable Local Capture / System Proxy
+        2. Send a request to ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected Behavior
+      description: What you expected to happen.
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - macOS (Apple Silicon / arm64)
+        - macOS (Intel / x64)
+        - Windows (x64)
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: GlassProxy Version
+      placeholder: "e.g. 0.1.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: capture-mode
+    attributes:
+      label: Capture Mode
+      options:
+        - Local Capture (macOS Transparent Redirector)
+        - System Proxy
+        - Upstream Proxy Chaining
+        - Mobile LAN HTTP Proxy
+        - Mobile WireGuard Tunnel
+        - iOS Simulator / Android ADB
+        - Not applicable
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs / Screenshots
+      description: Paste sanitized logs or attach screenshots (redact tokens, cookies, and private keys).

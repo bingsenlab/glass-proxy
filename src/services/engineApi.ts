@@ -1,0 +1,584 @@
+import type {
+  FlowBodyPayload,
+  FlowDetail,
+  FlowEvent,
+  FlowFacets,
+  FlowsPageResponse,
+} from "@/types/flow";
+import type {
+  BreakpointModifications,
+  BreakpointsConfig,
+  ComposeRequestPayload,
+  ComposeResponseResult,
+  DecryptHookRunResult,
+  DecryptHooksConfig,
+  DecryptHookTestPayload,
+  EngineConnectionInfo,
+  EngineHealth,
+  HarImportResult,
+  HostMappingConfig,
+  NetworkProfileConfig,
+  PausedBreakpointDetail,
+  PausedBreakpointSummary,
+  ProtobufDecodeResult,
+  ProtoMappingRule,
+  ProtoSchemasConfig,
+  RewriteRulesConfig,
+  SessionSummary,
+  SessionsListResponse,
+  SslRulesConfig,
+  StoragePruneResult,
+  WireGuardClientConfig,
+} from "@/types/ipc";
+
+export type CodeExportLang =
+  | "curl"
+  | "fetch"
+  | "axios"
+  | "python_requests"
+  | "dart_dio"
+  | "go_http"
+  | "httpie";
+
+export interface FlowsQueryParams {
+  sessionId?: string | null;
+  cursorSeq?: number | null;
+  limit?: number;
+  q?: string;
+  host?: string | null;
+  clientIp?: string | null;
+  protocol?: string | null;
+  statusGroup?: string | null;
+  method?: string | null;
+}
+
+export class EngineApiClient {
+  private readonly baseUrl: string;
+  private readonly token: string;
+
+  constructor(conn: Pick<EngineConnectionInfo, "controlBaseUrl" | "sessionToken">) {
+    this.baseUrl = conn.controlBaseUrl.replace(/\/+$/, "");
+    this.token = conn.sessionToken;
+  }
+
+  private async request<T>(path: string, init?: RequestInit): Promise<T> {
+    const resp = await fetch(`${this.baseUrl}${path}`, {
+      ...init,
+      headers: {
+        Authorization: `Bearer ${this.token}`,
+        ...(init?.body ? { "Content-Type": "application/json" } : {}),
+        ...(init?.headers ?? {}),
+      },
+    });
+    if (!resp.ok) {
+      const text = await resp.text().catch(() => "");
+      throw new Error(`Engine API ${resp.status}: ${text || resp.statusText}`);
+    }
+    return (await resp.json()) as T;
+  }
+
+  getHealth(): Promise<EngineHealth> {
+    return this.request<EngineHealth>("/health");
+  }
+
+  setRecording(recording: boolean): Promise<{ recording: boolean }> {
+    return this.request("/control/recording", {
+      method: "POST",
+      body: JSON.stringify({ recording }),
+    });
+  }
+
+  setLocalCapture(
+    enabled: boolean,
+    appFilter?: string,
+  ): Promise<{ enabled: boolean; app_filter: string }> {
+    return this.request("/control/local-capture", {
+      method: "POST",
+      body: JSON.stringify({
+        enabled,
+        ...(appFilter !== undefined ? { app_filter: appFilter } : {}),
+      }),
+    });
+  }
+
+  clearSession(): Promise<{ cleared: boolean; session_id: string }> {
+    return this.request("/control/clear", { method: "POST" });
+  }
+
+  setWireGuard(enabled: boolean, port?: number): Promise<{ enabled: boolean; port: number }> {
+    return this.request("/control/wireguard", {
+      method: "POST",
+      body: JSON.stringify({
+        enabled,
+        ...(port !== undefined ? { port } : {}),
+      }),
+    });
+  }
+
+  getWireGuardConfig(endpointIp: string): Promise<WireGuardClientConfig> {
+    const qs = new URLSearchParams({ endpoint_ip: endpointIp });
+    return this.request<WireGuardClientConfig>(`/wireguard/config?${qs.toString()}`);
+  }
+
+  setCertPortal(enabled: boolean): Promise<{ enabled: boolean; port: number }> {
+    return this.request("/control/cert-portal", {
+      method: "POST",
+      body: JSON.stringify({ enabled }),
+    });
+  }
+
+  getAndroidCertHash(): Promise<{ hash: string; filename: string; pem_path: string }> {
+    return this.request("/cert/android-hash");
+  }
+
+  getSslRules(): Promise<SslRulesConfig> {
+    return this.request<SslRulesConfig>("/ssl-rules");
+  }
+
+  updateSslRules(config: SslRulesConfig): Promise<SslRulesConfig> {
+    return this.request<SslRulesConfig>("/ssl-rules", {
+      method: "PUT",
+      body: JSON.stringify(config),
+    });
+  }
+
+  toggleSslDomain(opts: {
+    host: string;
+    enable: boolean;
+    wildcard?: boolean;
+    port?: number;
+  }): Promise<SslRulesConfig> {
+    return this.request<SslRulesConfig>("/ssl-rules/toggle-domain", {
+      method: "POST",
+      body: JSON.stringify({
+        host: opts.host,
+        enable: opts.enable,
+        wildcard: Boolean(opts.wildcard),
+        ...(opts.port !== undefined ? { port: opts.port } : {}),
+      }),
+    });
+  }
+
+  listFlows(params: FlowsQueryParams = {}): Promise<FlowsPageResponse> {
+    const qs = new URLSearchParams();
+    if (params.sessionId) qs.set("session_id", params.sessionId);
+    if (params.cursorSeq != null) qs.set("cursor_seq", String(params.cursorSeq));
+    if (params.limit != null) qs.set("limit", String(params.limit));
+    if (params.q?.trim()) qs.set("q", params.q.trim());
+    if (params.host) qs.set("host", params.host);
+    if (params.clientIp) qs.set("client_ip", params.clientIp);
+    if (params.protocol && params.protocol !== "all") qs.set("protocol", params.protocol);
+    if (params.statusGroup && params.statusGroup !== "all") {
+      qs.set("status_group", params.statusGroup);
+    }
+    if (params.method) qs.set("method", params.method);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return this.request<FlowsPageResponse>(`/flows${suffix}`);
+  }
+
+  getFacets(sessionId?: string | null): Promise<FlowFacets> {
+    const suffix = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : "";
+    return this.request<FlowFacets>(`/flows/facets${suffix}`);
+  }
+
+  // --- P1: Sessions, HAR 1.2 & Storage Quotas ---
+
+  listSessions(): Promise<SessionsListResponse> {
+    return this.request<SessionsListResponse>("/sessions");
+  }
+
+  createSession(name?: string): Promise<{ session: SessionSummary; active_session_id: string }> {
+    return this.request("/sessions", {
+      method: "POST",
+      body: JSON.stringify(name ? { name } : {}),
+    });
+  }
+
+  updateSession(
+    sessionId: string,
+    payload: { name?: string; pinned?: boolean },
+  ): Promise<{ session: SessionSummary }> {
+    return this.request(`/sessions/${encodeURIComponent(sessionId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  deleteSession(sessionId: string): Promise<{ deleted: boolean; session_id: string }> {
+    return this.request(`/sessions/${encodeURIComponent(sessionId)}`, {
+      method: "DELETE",
+    });
+  }
+
+  async exportHar(
+    sessionId: string,
+    opts?: {
+      flowIds?: string[];
+      q?: string;
+      host?: string | null;
+      clientIp?: string | null;
+      protocol?: string | null;
+      statusGroup?: string | null;
+      sanitize?: boolean;
+    },
+  ): Promise<{ content: string; entriesCount: number; filename: string }> {
+    const qs = new URLSearchParams();
+    if (opts?.flowIds && opts.flowIds.length > 0) qs.set("flow_ids", opts.flowIds.join(","));
+    if (opts?.q?.trim()) qs.set("q", opts.q.trim());
+    if (opts?.host) qs.set("host", opts.host);
+    if (opts?.clientIp) qs.set("client_ip", opts.clientIp);
+    if (opts?.protocol && opts.protocol !== "all") qs.set("protocol", opts.protocol);
+    if (opts?.statusGroup && opts.statusGroup !== "all") qs.set("status_group", opts.statusGroup);
+    if (opts?.sanitize) qs.set("sanitize", "1");
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    const resp = await fetch(
+      `${this.baseUrl}/sessions/${encodeURIComponent(sessionId)}/export/har${suffix}`,
+      {
+        headers: { Authorization: `Bearer ${this.token}` },
+      },
+    );
+    if (!resp.ok) {
+      const text = await resp.text().catch(() => "");
+      throw new Error(`Engine API ${resp.status}: ${text || resp.statusText}`);
+    }
+    const content = await resp.text();
+    const entriesCount = Number(resp.headers.get("X-Glass-Har-Entries") || "0");
+    const disp = resp.headers.get("Content-Disposition") || "";
+    const match = /filename="([^"]+)"/.exec(disp);
+    const filename = match ? match[1] : `glassproxy-${sessionId.slice(0, 12)}.har`;
+    return { content, entriesCount, filename };
+  }
+
+  async importHar(file: Blob, filename?: string): Promise<HarImportResult> {
+    const qs = filename ? `?filename=${encodeURIComponent(filename)}` : "";
+    const resp = await fetch(`${this.baseUrl}/sessions/import/har${qs}`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${this.token}`,
+        "Content-Type": "application/json",
+      },
+      body: file,
+    });
+    if (!resp.ok) {
+      const text = await resp.text().catch(() => "");
+      throw new Error(`Engine API ${resp.status}: ${text || resp.statusText}`);
+    }
+    return (await resp.json()) as HarImportResult;
+  }
+
+  pruneStorage(): Promise<StoragePruneResult> {
+    return this.request<StoragePruneResult>("/storage/prune", { method: "POST" });
+  }
+
+  updateStorageQuotas(payload: {
+    max_sessions?: number;
+    max_storage_mb?: number;
+  }): Promise<StoragePruneResult> {
+    return this.request<StoragePruneResult>("/storage/quotas", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  getFlowDetail(flowId: string): Promise<FlowDetail> {
+    return this.request<FlowDetail>(`/flows/${encodeURIComponent(flowId)}`);
+  }
+
+  getFlowBody(
+    flowId: string,
+    side: "request" | "response",
+    opts?: { view?: "text" | "raw" | "hex"; offset?: number; limit?: number },
+  ): Promise<FlowBodyPayload> {
+    const qs = new URLSearchParams();
+    if (opts?.view) qs.set("view", opts.view);
+    if (opts?.offset != null) qs.set("offset", String(opts.offset));
+    if (opts?.limit != null) qs.set("limit", String(opts.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return this.request<FlowBodyPayload>(
+      `/flows/${encodeURIComponent(flowId)}/body/${side}${suffix}`,
+    );
+  }
+
+  async getFlowEvents(
+    flowId: string,
+    opts?: { afterSeq?: number; limit?: number },
+  ): Promise<FlowEvent[]> {
+    const qs = new URLSearchParams();
+    if (opts?.afterSeq != null) qs.set("after_seq", String(opts.afterSeq));
+    if (opts?.limit != null) qs.set("limit", String(opts.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    const res = await this.request<{ flow_id: string; events: FlowEvent[] }>(
+      `/flows/${encodeURIComponent(flowId)}/events${suffix}`,
+    );
+    return res.events;
+  }
+
+  getEventPayload(
+    eventId: number,
+    opts?: { offset?: number; limit?: number },
+  ): Promise<{
+    id: number;
+    flow_id: string;
+    seq: number;
+    offset: number;
+    returned_bytes: number;
+    total_bytes: number;
+    has_more: boolean;
+    is_binary: boolean;
+    content: string;
+  }> {
+    const qs = new URLSearchParams();
+    if (opts?.offset != null) qs.set("offset", String(opts.offset));
+    if (opts?.limit != null) qs.set("limit", String(opts.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return this.request(`/events/${eventId}/payload${suffix}`);
+  }
+
+  async exportCurl(flowId: string): Promise<string> {
+    const res = await this.request<{ flow_id: string; curl: string }>(
+      `/flows/${encodeURIComponent(flowId)}/export/curl`,
+    );
+    return res.curl;
+  }
+
+  async exportCode(flowId: string, lang: CodeExportLang): Promise<string> {
+    const qs = new URLSearchParams({ lang });
+    const res = await this.request<{ flow_id: string; lang: string; code: string }>(
+      `/flows/${encodeURIComponent(flowId)}/export/code?${qs.toString()}`,
+    );
+    return res.code;
+  }
+
+  // --- Phase 3: Map Local / Map Remote ---
+
+  getRewriteRules(): Promise<RewriteRulesConfig> {
+    return this.request<RewriteRulesConfig>("/rewrite-rules");
+  }
+
+  updateRewriteRules(config: RewriteRulesConfig): Promise<RewriteRulesConfig> {
+    return this.request<RewriteRulesConfig>("/rewrite-rules", {
+      method: "PUT",
+      body: JSON.stringify(config),
+    });
+  }
+
+  // --- Phase 3: Breakpoints ---
+
+  getBreakpoints(): Promise<BreakpointsConfig & { paused: PausedBreakpointSummary[] }> {
+    return this.request<BreakpointsConfig & { paused: PausedBreakpointSummary[] }>("/breakpoints");
+  }
+
+  updateBreakpoints(config: {
+    enabled: boolean;
+    rules: BreakpointsConfig["rules"];
+  }): Promise<BreakpointsConfig> {
+    return this.request<BreakpointsConfig>("/breakpoints", {
+      method: "PUT",
+      body: JSON.stringify(config),
+    });
+  }
+
+  getPausedBreakpoint(flowId: string): Promise<PausedBreakpointDetail> {
+    return this.request<PausedBreakpointDetail>(
+      `/breakpoints/paused/${encodeURIComponent(flowId)}`,
+    );
+  }
+
+  resolvePausedBreakpoint(
+    flowId: string,
+    payload: {
+      action: "resume" | "abort";
+      modifications?: BreakpointModifications | null;
+      pause_id?: string | null;
+    },
+  ): Promise<{ resolved: boolean; item: PausedBreakpointSummary }> {
+    return this.request(`/breakpoints/paused/${encodeURIComponent(flowId)}/resolve`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  resumeAllBreakpoints(
+    action: "resume" | "abort" = "resume",
+  ): Promise<{ resumed_count: number; resumed_pause_ids?: string[] }> {
+    return this.request("/breakpoints/resume-all", {
+      method: "POST",
+      body: JSON.stringify({ action }),
+    });
+  }
+
+  // --- Phase 3: Compose / Repeat ---
+
+  composeRequest(payload: ComposeRequestPayload): Promise<ComposeResponseResult> {
+    return this.request<ComposeResponseResult>("/compose", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  repeatFlow(flowId: string): Promise<ComposeResponseResult> {
+    return this.request<ComposeResponseResult>(
+      `/flows/${encodeURIComponent(flowId)}/repeat`,
+      { method: "POST" },
+    );
+  }
+
+  sendWsMessage(
+    flowId: string,
+    payload: {
+      direction: "to_server" | "to_client";
+      opcode: "text" | "binary";
+      text?: string;
+      base64?: string;
+    },
+  ): Promise<{ sent: boolean; flow_id: string; direction: string; opcode: string; size_bytes: number }> {
+    return this.request(`/flows/${encodeURIComponent(flowId)}/ws/send`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  // --- Phase 3: Protobuf / gRPC ---
+
+  decodeProtobuf(
+    flowId: string,
+    side: "request" | "response",
+    opts?: { messageType?: string | null; forceBlind?: boolean },
+  ): Promise<ProtobufDecodeResult> {
+    const qs = new URLSearchParams();
+    if (opts?.messageType) qs.set("message_type", opts.messageType);
+    if (opts?.forceBlind) qs.set("force_blind", "1");
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return this.request<ProtobufDecodeResult>(
+      `/flows/${encodeURIComponent(flowId)}/decode/protobuf/${side}${suffix}`,
+    );
+  }
+
+  getProtoSchemas(): Promise<ProtoSchemasConfig> {
+    return this.request<ProtoSchemasConfig>("/proto-schemas");
+  }
+
+  addProtoSchema(payload: {
+    name: string;
+    filename?: string;
+    content: string;
+  }): Promise<ProtoSchemasConfig> {
+    return this.request<ProtoSchemasConfig>("/proto-schemas", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  deleteProtoSchema(schemaId: string): Promise<ProtoSchemasConfig> {
+    return this.request<ProtoSchemasConfig>(
+      `/proto-schemas/${encodeURIComponent(schemaId)}`,
+      { method: "DELETE" },
+    );
+  }
+
+  updateProtoMappings(mappings: ProtoMappingRule[]): Promise<ProtoSchemasConfig> {
+    return this.request<ProtoSchemasConfig>("/proto-schemas/mappings", {
+      method: "PUT",
+      body: JSON.stringify({ mappings }),
+    });
+  }
+
+  // --- Phase 3: Custom Decrypt Hooks ---
+
+  getDecryptHooks(): Promise<DecryptHooksConfig> {
+    return this.request<DecryptHooksConfig>("/hooks");
+  }
+
+  updateDecryptHooks(config: {
+    enabled: boolean;
+    hooks: DecryptHooksConfig["hooks"];
+  }): Promise<DecryptHooksConfig> {
+    return this.request<DecryptHooksConfig>("/hooks", {
+      method: "PUT",
+      body: JSON.stringify(config),
+    });
+  }
+
+  runDecryptHook(
+    flowId: string,
+    side: "request" | "response",
+    hookId?: string | null,
+  ): Promise<DecryptHookRunResult> {
+    return this.request<DecryptHookRunResult>(
+      `/flows/${encodeURIComponent(flowId)}/decode/hook/${side}`,
+      {
+        method: "POST",
+        body: JSON.stringify(hookId ? { hook_id: hookId } : {}),
+      },
+    );
+  }
+
+  testDecryptHook(payload: DecryptHookTestPayload): Promise<DecryptHookRunResult> {
+    return this.request<DecryptHookRunResult>("/hooks/test", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  // --- Phase 4: Host / DNS Mapping & Network Throttling / Chaos ---
+
+  getHostMapping(): Promise<HostMappingConfig> {
+    return this.request<HostMappingConfig>("/host-mapping");
+  }
+
+  updateHostMapping(config: HostMappingConfig): Promise<HostMappingConfig> {
+    return this.request<HostMappingConfig>("/host-mapping", {
+      method: "PUT",
+      body: JSON.stringify(config),
+    });
+  }
+
+  importHostsText(
+    text: string,
+    replace = false,
+  ): Promise<HostMappingConfig & { imported_count: number }> {
+    return this.request("/host-mapping/import-hosts", {
+      method: "POST",
+      body: JSON.stringify({ text, replace }),
+    });
+  }
+
+  getNetworkProfile(): Promise<NetworkProfileConfig> {
+    return this.request<NetworkProfileConfig>("/network-profile");
+  }
+
+  updateNetworkProfile(config: Partial<NetworkProfileConfig>): Promise<NetworkProfileConfig> {
+    return this.request<NetworkProfileConfig>("/network-profile", {
+      method: "PUT",
+      body: JSON.stringify(config),
+    });
+  }
+
+  exportRulesBundle(opts?: {
+    sections?: string[];
+    includeHooks?: boolean;
+  }): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>("/rules-bundle/export", {
+      method: "POST",
+      body: JSON.stringify({
+        ...(opts?.sections ? { sections: opts.sections } : {}),
+        include_hooks: Boolean(opts?.includeHooks),
+      }),
+    });
+  }
+
+  importRulesBundle(payload: {
+    bundle: Record<string, unknown>;
+    mode: "merge" | "replace";
+    allowHooks?: boolean;
+  }): Promise<{ imported_sections: string[]; skipped_hooks: boolean }> {
+    return this.request("/rules-bundle/import", {
+      method: "POST",
+      body: JSON.stringify({
+        bundle: payload.bundle,
+        mode: payload.mode,
+        allow_hooks: Boolean(payload.allowHooks),
+      }),
+    });
+  }
+}

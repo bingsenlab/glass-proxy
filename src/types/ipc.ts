@@ -1,0 +1,528 @@
+import type { FlowEvent, FlowSummary } from "./flow";
+
+export interface PlatformInfo {
+  os: "macos" | "windows" | "linux";
+  overlayTitlebar: boolean;
+}
+
+export interface EngineConnectionInfo {
+  status: string;
+  controlBaseUrl: string;
+  wsUrl: string;
+  sessionToken: string;
+  proxyHost: string;
+  proxyPort: number;
+  listenLan: boolean;
+  upstreamProxy: string | null;
+  hasUpstreamAuth: boolean;
+  sessionId: string;
+  mitmproxyVersion: string;
+  enginePid: number;
+}
+
+export interface ProxyConflictDiagnostic {
+  effectiveGlobally: boolean;
+  conflictKind: "tun_primary_interface" | "overridden_by_other_proxy" | "inactive" | null;
+  primaryInterface: string | null;
+  effectiveProxy: string | null;
+  summary: string | null;
+  suggestion: string | null;
+}
+
+export interface SystemProxyStatus {
+  enabled: boolean;
+  host: string;
+  port: number;
+  recoveredOnBoot: boolean;
+  recoveryMessage: string | null;
+  platform: string;
+  activeServices: string[];
+  diagnostic: ProxyConflictDiagnostic | null;
+}
+
+export interface UpstreamTestResult {
+  reachable: boolean;
+  normalizedUrl: string;
+  latencyMs: number | null;
+  message: string;
+}
+
+export interface EngineCrashInfo {
+  pid: number;
+  proxyRestored: boolean;
+  message: string;
+}
+
+export interface CaCertStatus {
+  exists: boolean;
+  trusted: boolean;
+  certPath: string;
+  fingerprintSha256: string | null;
+  platform: string;
+}
+
+export interface LanInterface {
+  name: string;
+  ip: string;
+  isPrimary: boolean;
+}
+
+export interface EngineHealth {
+  status: string;
+  protocol_version: number;
+  mitmproxy_version: string;
+  session_id: string;
+  recording: boolean;
+  proxy_host: string;
+  proxy_port: number;
+  upstream_proxy: string | null;
+  local_capture: boolean;
+  local_capture_filter: string;
+  wireguard_enabled: boolean;
+  wireguard_port: number;
+  cert_portal_port: number;
+  flow_count: number;
+}
+
+export interface WireGuardClientConfig {
+  enabled: boolean;
+  endpoint: string;
+  port: number;
+  server_public_key: string;
+  client_public_key: string;
+  client_config: string;
+}
+
+export interface IosSimulatorDevice {
+  udid: string;
+  name: string;
+  runtime: string;
+  state: string;
+  isBooted: boolean;
+}
+
+export interface IosSimulatorList {
+  supported: boolean;
+  available: boolean;
+  devices: IosSimulatorDevice[];
+  error: string | null;
+}
+
+export interface AdbDevice {
+  serial: string;
+  state: string;
+  model: string | null;
+  device: string | null;
+  currentProxy: string | null;
+  reversePorts: number[];
+}
+
+export interface AdbDeviceList {
+  available: boolean;
+  adbPath: string | null;
+  devices: AdbDevice[];
+  error: string | null;
+}
+
+export interface AndroidCertExportResult {
+  hash: string;
+  filename: string;
+  exportedPath: string;
+}
+
+export interface SslRule {
+  pattern: string;
+  enabled: boolean;
+}
+
+export interface SslRulesConfig {
+  mode: "allowlist" | "all";
+  include_rules: SslRule[];
+  exclude_rules: SslRule[];
+}
+
+// --- Phase 3: Map Local / Map Remote ---
+
+export interface MapLocalRule {
+  id: string;
+  name: string;
+  url_pattern: string;
+  enabled: boolean;
+  is_regex: boolean;
+  methods: string[];
+  status_code: number;
+  content_type: string;
+  headers: [string, string][];
+  source_type: "inline" | "file";
+  body_text: string;
+  file_path: string;
+}
+
+export interface MapRemoteRule {
+  id: string;
+  name: string;
+  url_pattern: string;
+  target_url: string;
+  enabled: boolean;
+  is_regex: boolean;
+  methods: string[];
+  preserve_path: boolean;
+  preserve_host_header: boolean;
+}
+
+export interface RewriteRulesConfig {
+  map_local_enabled: boolean;
+  map_remote_enabled: boolean;
+  map_local_rules: MapLocalRule[];
+  map_remote_rules: MapRemoteRule[];
+}
+
+// --- Phase 3: Breakpoints ---
+
+export interface BreakpointRule {
+  id: string;
+  name: string;
+  url_pattern: string;
+  enabled: boolean;
+  is_regex: boolean;
+  methods: string[];
+  break_request: boolean;
+  break_response: boolean;
+}
+
+export interface BreakpointsConfig {
+  enabled: boolean;
+  rules: BreakpointRule[];
+  paused_count?: number;
+}
+
+export interface PausedBreakpointSummary {
+  pause_id?: string;
+  flow_id: string;
+  seq_id: number;
+  phase: "request" | "response";
+  rule_id: string;
+  rule_name: string;
+  created_at_ms: number;
+  method: string;
+  url: string;
+  host: string;
+  path: string;
+  status_code: number | null;
+}
+
+export interface PausedBreakpointDetail extends PausedBreakpointSummary {
+  reason: string | null;
+  headers: [string, string][];
+  body_text: string;
+  body_is_binary: boolean;
+  body_is_truncated?: boolean;
+  body_base64: string | null;
+  content_type: string | null;
+}
+
+export interface BreakpointModifications {
+  method?: string;
+  url?: string;
+  status_code?: number;
+  reason?: string;
+  headers?: [string, string][];
+  body_text?: string;
+  body_base64?: string;
+}
+
+// --- Phase 3: Compose / Replay ---
+
+export interface ComposeRequestPayload {
+  method: string;
+  url: string;
+  headers: [string, string][];
+  body_text?: string;
+  body_base64?: string;
+  follow_redirects?: boolean;
+  insecure_ssl?: boolean;
+  timeout_s?: number;
+}
+
+export interface ComposeResponseResult {
+  flow_id: string;
+  seq_id: number;
+  status_code: number | null;
+  reason: string | null;
+  duration_ms: number;
+  res_headers: [string, string][];
+  res_content_type: string | null;
+  res_size_bytes: number;
+  is_binary: boolean;
+  body_text: string;
+  error: string | null;
+}
+
+// --- Phase 3: Protobuf / gRPC ---
+
+export interface ProtoRpcInfo {
+  service: string;
+  method: string;
+  grpc_path: string;
+  request_type: string;
+  response_type: string;
+}
+
+export interface ProtoSchemaEntry {
+  id: string;
+  name: string;
+  filename: string;
+  content: string;
+  package: string;
+  messages: string[];
+  enums: string[];
+  rpcs: ProtoRpcInfo[];
+}
+
+export interface ProtoMappingRule {
+  id: string;
+  url_pattern: string;
+  request_message: string;
+  response_message: string;
+  enabled: boolean;
+  is_regex: boolean;
+}
+
+export interface ProtoSchemasConfig {
+  schemas: ProtoSchemaEntry[];
+  mappings: ProtoMappingRule[];
+  all_messages: string[];
+}
+
+export interface ProtobufDecodeResult {
+  ok: boolean;
+  is_grpc: boolean;
+  frame_count: number;
+  schema_applied: boolean;
+  message_type: string | null;
+  trailers: Record<string, string>;
+  warnings: string[];
+  decoded: unknown;
+  formatted_json: string;
+  error: string | null;
+}
+
+// --- Phase 3: Custom Decrypt Hooks ---
+
+export interface DecryptHook {
+  id: string;
+  name: string;
+  url_pattern: string;
+  code: string;
+  enabled: boolean;
+  is_regex: boolean;
+  side: "both" | "request" | "response";
+  timeout_ms: number;
+}
+
+export interface DecryptHookTemplate {
+  id: string;
+  name: string;
+  description: string;
+  code: string;
+}
+
+export interface DecryptHooksConfig {
+  enabled: boolean;
+  hooks: DecryptHook[];
+  templates: DecryptHookTemplate[];
+}
+
+export interface DecryptHookRunResult {
+  ok: boolean;
+  matched: boolean;
+  hook_id?: string | null;
+  hook_name?: string | null;
+  format: "json" | "text" | "hex";
+  output: string;
+  logs: string;
+  error: string | null;
+  duration_ms: number;
+}
+
+export interface DecryptHookTestPayload {
+  code: string;
+  timeout_ms?: number;
+  flow_id?: string | null;
+  side?: "request" | "response";
+  sample_body_text?: string;
+  sample_url?: string;
+  sample_method?: string;
+}
+
+// --- P1: Sessions, HAR 1.2 & Storage Quotas ---
+
+export interface SessionSummary {
+  id: string;
+  name: string;
+  created_at_ms: number;
+  closed_at_ms: number | null;
+  source: "live" | "har_import" | string;
+  pinned: boolean;
+  is_active: boolean;
+  flow_count: number;
+  total_bytes: number;
+}
+
+export interface StorageStats {
+  db_bytes: number;
+  blob_bytes: number;
+  total_bytes: number;
+  session_count: number;
+  flow_count: number;
+  max_sessions: number;
+  max_storage_mb: number;
+}
+
+export interface SessionsListResponse {
+  active_session_id: string;
+  sessions: SessionSummary[];
+  storage: StorageStats;
+}
+
+export interface HarImportResult {
+  session: SessionSummary;
+  imported_count: number;
+}
+
+export interface StoragePruneResult {
+  pruned_sessions: number;
+  freed_bytes_estimate: number;
+  storage: StorageStats;
+}
+
+export interface AppSettings {
+  proxyPort: number;
+  listenLan: boolean;
+  streamLargeBodies: string;
+  blobThresholdBytes: number;
+  maxSessions: number;
+  maxStorageMb: number;
+  closeToTray: boolean;
+  dataDir: string;
+}
+
+export interface UpdateAppSettingsArgs {
+  proxyPort?: number;
+  listenLan?: boolean;
+  streamLargeBodies?: string;
+  blobThresholdBytes?: number;
+  maxSessions?: number;
+  maxStorageMb?: number;
+  closeToTray?: boolean;
+}
+
+export interface UpdateAppSettingsResult {
+  settings: AppSettings;
+  restarted: boolean;
+  connection: EngineConnectionInfo | null;
+}
+
+export interface SyncTrayStateArgs {
+  systemProxy: boolean;
+  localCapture: boolean;
+  recording: boolean;
+  labels?: {
+    show: string;
+    systemProxy: string;
+    localCapture: string;
+    recording: string;
+    quit: string;
+  };
+}
+
+// --- Phase 4: Host Mapping & Network Throttling / Chaos ---
+
+export interface HostMappingRule {
+  id: string;
+  name: string;
+  source_host: string;
+  source_port: number | null;
+  target_host: string;
+  target_port: number | null;
+  enabled: boolean;
+}
+
+export interface HostMappingConfig {
+  enabled: boolean;
+  rules: HostMappingRule[];
+}
+
+export interface ThrottlePresetDef {
+  label: string;
+  latency_ms: number;
+  jitter_ms: number;
+  down_kbps: number;
+  up_kbps: number;
+  packet_loss_pct: number;
+  offline: boolean;
+}
+
+export interface ChaosRule {
+  id: string;
+  name: string;
+  url_pattern: string;
+  enabled: boolean;
+  is_regex: boolean;
+  methods: string[];
+  probability: number;
+  action: "delay" | "status" | "reset" | "timeout";
+  delay_ms: number;
+  status_code: number;
+  body_text: string;
+}
+
+export interface NetworkProfileConfig {
+  throttle_enabled: boolean;
+  preset: string;
+  latency_ms: number;
+  jitter_ms: number;
+  down_kbps: number;
+  up_kbps: number;
+  packet_loss_pct: number;
+  offline: boolean;
+  chaos_enabled: boolean;
+  chaos_rules: ChaosRule[];
+  presets?: Record<string, ThrottlePresetDef>;
+  active?: boolean;
+}
+
+export type ServerWsMessage =
+  | {
+      type: "auth_ok";
+      session_id: string;
+      recording: boolean;
+      local_capture?: boolean;
+      local_capture_filter?: string;
+      wireguard_enabled?: boolean;
+      wireguard_port?: number;
+      cert_portal_port?: number;
+      ssl_rules?: SslRulesConfig;
+      rewrite_rules?: RewriteRulesConfig;
+      breakpoints?: BreakpointsConfig;
+      paused_breakpoints?: PausedBreakpointSummary[];
+      decrypt_hooks?: DecryptHooksConfig;
+      host_mapping?: HostMappingConfig;
+      network_profile?: NetworkProfileConfig;
+    }
+  | { type: "flow.batch"; upserts: FlowSummary[] }
+  | { type: "flow.events"; flow_id: string; events: FlowEvent[] }
+  | { type: "session.cleared"; session_id: string }
+  | { type: "recording.changed"; recording: boolean }
+  | { type: "local_capture.changed"; enabled: boolean; app_filter: string }
+  | { type: "wireguard.changed"; enabled: boolean; port: number }
+  | { type: "ssl_rules.changed"; ssl_rules: SslRulesConfig }
+  | { type: "rewrite_rules.changed"; rewrite_rules: RewriteRulesConfig }
+  | { type: "breakpoints.changed"; breakpoints: BreakpointsConfig }
+  | { type: "breakpoint.paused"; item: PausedBreakpointSummary }
+  | { type: "breakpoint.resumed"; pause_id?: string; flow_id: string; phase: "request" | "response"; action: string }
+  | { type: "hooks.changed"; decrypt_hooks: DecryptHooksConfig }
+  | { type: "host_mapping.changed"; host_mapping: HostMappingConfig }
+  | { type: "network_profile.changed"; network_profile: NetworkProfileConfig }
+  | { type: "heartbeat"; ts_ms: number }
+  | { type: "pong"; ts_ms: number };

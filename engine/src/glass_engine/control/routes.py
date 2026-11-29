@@ -1,0 +1,1114 @@
+"""REST API route handlers for GlassProxy local control plane."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+from typing import Any, Protocol
+
+from aiohttp import web
+from mitmproxy.version import VERSION as MITMPROXY_VERSION
+
+from ..breakpoints import BreakpointManager, PauseIdMismatchError
+from ..code_export import export_flow_code
+from ..config import BLOB_THRESHOLD_DEFAULT
+from ..har import MAX_HAR_IMPORT_BYTES
+from ..host_mapping import HostMappingStore
+from ..network_profile import NetworkProfileStore
+from ..profile_bundle import export_rule_bundle, import_rule_bundle
+from ..protobuf_codec import ProtoSchemaStore
+from ..rewrite_rules import RewriteRuleStore
+from ..script_hooks import DecryptHookStore
+from ..ssl_rules import SslRuleStore
+from ..storage.reader import StorageReader
+from ..storage.writer import StorageWriter
+from .ws_hub import WsHub
+
+
+class EngineController(Protocol):
+    session_id: str
+    recording: bool
+    proxy_host: str
+    proxy_port: int
+    upstream_proxy: str | None
+    local_capture: bool
+    local_capture_filter: str
+    wireguard_enabled: bool
+    wireguard_port: int
+    cert_portal_port: int
+    max_sessions: int
+    max_storage_mb: int
+    ssl_rules: SslRuleStore
+    rewrite_rules: RewriteRuleStore
+    breakpoints: BreakpointManager
+    proto_schemas: ProtoSchemaStore
+    decrypt_hooks: DecryptHookStore
+    host_mapping: HostMappingStore
+    network_profile: NetworkProfileStore
+
+    def set_recording(self, enabled: bool) -> None: ...
+    async def set_local_capture(self, enabled: bool, app_filter: str | None = None) -> dict[str, Any]: ...
+    async def set_wireguard(self, enabled: bool, port: int | None = None) -> dict[str, Any]: ...
+    def get_wireguard_client_config(self, endpoint_ip: str) -> dict[str, Any]: ...
+    async def set_cert_portal(self, enabled: bool) -> dict[str, Any]: ...
+    def get_android_cert_hash(self) -> dict[str, str]: ...
+    async def clear_session(self) -> str: ...
+    async def create_new_session(self, name: str | None = None) -> dict[str, Any]: ...
+    async def update_session(
+        self,
+        session_id: str,
+        *,
+        name: str | None = None,
+        pinned: bool | None = None,
+    ) -> dict[str, Any] | None: ...
+    async def delete_session(self, session_id: str) -> bool: ...
+    async def import_har(self, raw_bytes: bytes, *, filename: str | None = None) -> dict[str, Any]: ...
+    async def export_har(
+        self,
+        session_id: str,
+        *,
+        flow_ids: list[str] | None = None,
+        q: str | None = None,
+        host: str | None = None,
+        client_ip: str | None = None,
+        protocol: str | None = None,
+        status_group: str | None = None,
+        sanitize: bool = False,
+    ) -> tuple[dict[str, Any], int]: ...
+    async def prune_storage(self) -> dict[str, Any]: ...
+    async def update_storage_quotas(
+        self,
+        *,
+        max_sessions: int | None = None,
+        max_storage_mb: int | None = None,
+    ) -> dict[str, Any]: ...
+    async def compose_request(self, payload: dict[str, Any]) -> dict[str, Any]: ...
+    async def repeat_flow(self, flow_id: str) -> dict[str, Any]: ...
+    async def send_ws_message(
+        self,
+        flow_id: str,
+        *,
+        direction: str,
+        opcode: str,
+        payload_bytes: bytes,
+    ) -> dict[str, Any]: ...
+
+
+def _parse_int(value: str | None, default: int) -> int:
+    if value is None or value == "":
+        return default
+    try:
+        return int(value)
+    except ValueError:
+        return default
+
+
+def register_routes(
+    app: web.Application,
+    *,
+    controller: EngineController,
+    writer: StorageWriter,
+    reader: StorageReader,
+    ws_hub: WsHub,
+) -> None:
+    async def health(_request: web.Request) -> web.Response:
+        flow_count = await asyncio.to_thread(reader.count_flows, controller.session_id)
+        return web.json_response(
+            {
+                "status": "ok",
+                "protocol_version": 1,
+                "mitmproxy_version": MITMPROXY_VERSION,
+                "session_id": controller.session_id,
+                "recording": controller.recording,
+                "proxy_host": controller.proxy_host,
+                "proxy_port": controller.proxy_port,
+                "upstream_proxy": controller.upstream_proxy,
+                "local_capture": controller.local_capture,
+                "local_capture_filter": controller.local_capture_filter,
+                "wireguard_enabled": controller.wireguard_enabled,
+                "wireguard_port": controller.wireguard_port,
+                "cert_portal_port": controller.cert_portal_port,
+                "flow_count": flow_count,
+            }
+        )
+
+    async def set_recording(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            return web.json_response({"error": "invalid json body"}, status=400)
+        if not isinstance(body, dict) or not isinstance(body.get("recording"), bool):
+            return web.json_response({"error": "boolean field 'recording' is required"}, status=400)
+
+        controller.set_recording(body["recording"])
+        await ws_hub.broadcast_immediate({"type": "recording.changed", "recording": controller.recording})
+        return web.json_response({"recording": controller.recording})
+
+    async def set_local_capture(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            return web.json_response({"error": "invalid json body"}, status=400)
+        if not isinstance(body, dict) or not isinstance(body.get("enabled"), bool):
+            return web.json_response({"error": "boolean field 'enabled' is required"}, status=400)
+
+        app_filter = body.get("app_filter")
+        if app_filter is not None and not isinstance(app_filter, str):
+            return web.json_response({"error": "field 'app_filter' must be a string"}, status=400)
+
+        try:
+            result = await controller.set_local_capture(body["enabled"], app_filter)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        except Exception as exc:  # noqa: BLE001
+            return web.json_response({"error": str(exc)}, status=500)
+
+        await ws_hub.broadcast_immediate(
+            {
+                "type": "local_capture.changed",
+                "enabled": result["enabled"],
+                "app_filter": result["app_filter"],
+            }
+        )
+        return web.json_response(result)
+
+    async def set_wireguard(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            return web.json_response({"error": "invalid json body"}, status=400)
+        if not isinstance(body, dict) or not isinstance(body.get("enabled"), bool):
+            return web.json_response({"error": "boolean field 'enabled' is required"}, status=400)
+        port_raw = body.get("port")
+        port: int | None = None
+        if port_raw is not None:
+            if not isinstance(port_raw, int) or not (1 <= port_raw <= 65535):
+                return web.json_response({"error": "field 'port' must be an integer 1..65535"}, status=400)
+            port = port_raw
+        try:
+            result = await controller.set_wireguard(body["enabled"], port)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        except Exception as exc:  # noqa: BLE001
+            return web.json_response({"error": str(exc)}, status=500)
+        await ws_hub.broadcast_immediate(
+            {
+                "type": "wireguard.changed",
+                "enabled": result["enabled"],
+                "port": result["port"],
+            }
+        )
+        return web.json_response(result)
+
+    async def get_wireguard_config(request: web.Request) -> web.Response:
+        endpoint_ip = request.rel_url.query.get("endpoint_ip", "127.0.0.1")
+        try:
+            result = controller.get_wireguard_client_config(endpoint_ip)
+        except Exception as exc:  # noqa: BLE001
+            return web.json_response({"error": str(exc)}, status=500)
+        return web.json_response(result)
+
+    async def set_cert_portal(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            return web.json_response({"error": "invalid json body"}, status=400)
+        if not isinstance(body, dict) or not isinstance(body.get("enabled"), bool):
+            return web.json_response({"error": "boolean field 'enabled' is required"}, status=400)
+        try:
+            result = await controller.set_cert_portal(body["enabled"])
+        except Exception as exc:  # noqa: BLE001
+            return web.json_response({"error": str(exc)}, status=500)
+        return web.json_response(result)
+
+    async def get_android_cert_hash(_request: web.Request) -> web.Response:
+        try:
+            return web.json_response(controller.get_android_cert_hash())
+        except FileNotFoundError as exc:
+            return web.json_response({"error": str(exc)}, status=404)
+
+    async def get_ssl_rules(_request: web.Request) -> web.Response:
+        return web.json_response(controller.ssl_rules.snapshot())
+
+    async def update_ssl_rules(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            return web.json_response({"error": "invalid json body"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"error": "expected json object"}, status=400)
+        mode = body.get("mode", "allowlist")
+        include_rules = body.get("include_rules", [])
+        exclude_rules = body.get("exclude_rules", [])
+        if not isinstance(include_rules, list) or not isinstance(exclude_rules, list):
+            return web.json_response({"error": "include_rules and exclude_rules must be arrays"}, status=400)
+        try:
+            snap = controller.ssl_rules.replace(
+                mode=mode,
+                include_rules=include_rules,
+                exclude_rules=exclude_rules,
+            )
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        await ws_hub.broadcast_immediate({"type": "ssl_rules.changed", "ssl_rules": snap})
+        return web.json_response(snap)
+
+    async def toggle_ssl_domain(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            return web.json_response({"error": "invalid json body"}, status=400)
+        if not isinstance(body, dict) or not isinstance(body.get("host"), str) or not isinstance(body.get("enable"), bool):
+            return web.json_response({"error": "fields 'host' (str) and 'enable' (bool) are required"}, status=400)
+        wildcard = bool(body.get("wildcard", False))
+        port_raw = body.get("port")
+        port: int | None = None
+        if port_raw is not None:
+            if isinstance(port_raw, bool) or not isinstance(port_raw, int) or not (1 <= port_raw <= 65535):
+                return web.json_response({"error": "field 'port' must be an integer 1..65535"}, status=400)
+            port = port_raw
+        try:
+            snap = controller.ssl_rules.toggle_domain(
+                host=body["host"],
+                enable=body["enable"],
+                wildcard=wildcard,
+                port=port,
+            )
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        await ws_hub.broadcast_immediate({"type": "ssl_rules.changed", "ssl_rules": snap})
+        return web.json_response(snap)
+
+    async def clear_session(_request: web.Request) -> web.Response:
+        new_session_id = await controller.clear_session()
+        await ws_hub.broadcast_immediate({"type": "session.cleared", "session_id": new_session_id})
+        return web.json_response({"cleared": True, "session_id": new_session_id})
+
+    async def list_flows(request: web.Request) -> web.Response:
+        qs = request.rel_url.query
+        cursor_raw = qs.get("cursor_seq")
+        cursor_seq = _parse_int(cursor_raw, -1) if cursor_raw else None
+        if cursor_seq is not None and cursor_seq < 0:
+            cursor_seq = None
+
+        target_session_id = (qs.get("session_id") or "").strip() or controller.session_id
+        limit = _parse_int(qs.get("limit"), 200)
+        result = await asyncio.to_thread(
+            reader.query_flows,
+            session_id=target_session_id,
+            cursor_seq=cursor_seq,
+            limit=limit,
+            q=qs.get("q"),
+            host=qs.get("host"),
+            client_ip=qs.get("client_ip"),
+            protocol=qs.get("protocol"),
+            status_group=qs.get("status_group"),
+            method=qs.get("method"),
+        )
+        return web.json_response(result)
+
+    async def get_facets(request: web.Request) -> web.Response:
+        target_session_id = (request.rel_url.query.get("session_id") or "").strip() or controller.session_id
+        result = await asyncio.to_thread(reader.get_facets, target_session_id)
+        return web.json_response(result)
+
+    # --- P1: Sessions, HAR 1.2 Import/Export, Storage Quotas ---
+
+    async def list_sessions(_request: web.Request) -> web.Response:
+        await writer.flush()
+        sessions = await asyncio.to_thread(reader.list_sessions, active_session_id=controller.session_id)
+        storage = await asyncio.to_thread(
+            reader.get_storage_stats,
+            max_sessions=controller.max_sessions,
+            max_storage_mb=controller.max_storage_mb,
+        )
+        return web.json_response(
+            {
+                "active_session_id": controller.session_id,
+                "sessions": sessions,
+                "storage": storage,
+            }
+        )
+
+    async def create_session(request: web.Request) -> web.Response:
+        name: str | None = None
+        if request.can_read_body:
+            raw_body = await request.read()
+            if raw_body.strip():
+                try:
+                    body = json.loads(raw_body.decode("utf-8"))
+                except Exception:  # noqa: BLE001
+                    return web.json_response({"error": "invalid json body"}, status=400)
+                if not isinstance(body, dict):
+                    return web.json_response({"error": "expected json object"}, status=400)
+                if body.get("name") is not None:
+                    if not isinstance(body["name"], str):
+                        return web.json_response({"error": "field 'name' must be a string"}, status=400)
+                    name = body["name"]
+        try:
+            session = await controller.create_new_session(name)
+        except Exception as exc:  # noqa: BLE001
+            return web.json_response({"error": str(exc)}, status=500)
+        await ws_hub.broadcast_immediate({"type": "session.cleared", "session_id": controller.session_id})
+        return web.json_response({"session": session, "active_session_id": controller.session_id})
+
+    async def patch_session(request: web.Request) -> web.Response:
+        session_id = request.match_info["session_id"]
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            return web.json_response({"error": "invalid json body"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"error": "expected json object"}, status=400)
+        name = body.get("name")
+        pinned = body.get("pinned")
+        if name is not None and not isinstance(name, str):
+            return web.json_response({"error": "field 'name' must be a string"}, status=400)
+        if pinned is not None and not isinstance(pinned, bool):
+            return web.json_response({"error": "field 'pinned' must be a boolean"}, status=400)
+        updated = await controller.update_session(session_id, name=name, pinned=pinned)
+        if updated is None:
+            return web.json_response({"error": "session not found"}, status=404)
+        return web.json_response({"session": updated})
+
+    async def delete_session(request: web.Request) -> web.Response:
+        session_id = request.match_info["session_id"]
+        try:
+            deleted = await controller.delete_session(session_id)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        if not deleted:
+            return web.json_response({"error": "session not found"}, status=404)
+        return web.json_response({"deleted": True, "session_id": session_id})
+
+    async def export_har(request: web.Request) -> web.Response:
+        session_id = request.match_info["session_id"]
+        qs = request.rel_url.query
+        flow_ids_raw = qs.get("flow_ids")
+        flow_ids = [fid.strip() for fid in flow_ids_raw.split(",") if fid.strip()] if flow_ids_raw else None
+        sanitize = qs.get("sanitize", "").lower() in ("1", "true", "yes")
+        try:
+            har_doc, count = await controller.export_har(
+                session_id,
+                flow_ids=flow_ids,
+                q=qs.get("q"),
+                host=qs.get("host"),
+                client_ip=qs.get("client_ip"),
+                protocol=qs.get("protocol"),
+                status_group=qs.get("status_group"),
+                sanitize=sanitize,
+            )
+        except KeyError as exc:
+            return web.json_response({"error": str(exc)}, status=404)
+        except Exception as exc:  # noqa: BLE001
+            return web.json_response({"error": str(exc)}, status=500)
+        raw_text = json.dumps(har_doc, ensure_ascii=False, indent=2)
+        safe_id = "".join(ch for ch in session_id[:16] if ch.isalnum() or ch in ("-", "_")) or "session"
+        return web.Response(
+            text=raw_text,
+            content_type="application/json",
+            headers={
+                "Content-Disposition": f'attachment; filename="glassproxy-{safe_id}.har"',
+                "X-Glass-Har-Entries": str(count),
+            },
+        )
+
+    async def import_har(request: web.Request) -> web.Response:
+        # Stream chunks to bypass global 1 MiB client_max_size while enforcing 64 MiB hard cap
+        buf = bytearray()
+        async for chunk in request.content.iter_chunked(65536):
+            buf.extend(chunk)
+            if len(buf) > MAX_HAR_IMPORT_BYTES:
+                return web.json_response(
+                    {"error": f"HAR upload exceeds {MAX_HAR_IMPORT_BYTES // (1024 * 1024)} MiB limit"},
+                    status=413,
+                )
+        if not buf:
+            return web.json_response({"error": "empty HAR payload"}, status=400)
+        filename = request.rel_url.query.get("filename") or request.headers.get("X-Filename")
+        try:
+            result = await controller.import_har(bytes(buf), filename=filename)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        except Exception as exc:  # noqa: BLE001
+            return web.json_response({"error": str(exc)}, status=500)
+        return web.json_response(result)
+
+    async def prune_storage(_request: web.Request) -> web.Response:
+        try:
+            result = await controller.prune_storage()
+        except Exception as exc:  # noqa: BLE001
+            return web.json_response({"error": str(exc)}, status=500)
+        return web.json_response(result)
+
+    async def update_storage_quotas(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            return web.json_response({"error": "invalid json body"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"error": "expected json object"}, status=400)
+        max_sessions = body.get("max_sessions")
+        max_storage_mb = body.get("max_storage_mb")
+        if max_sessions is not None and (isinstance(max_sessions, bool) or not isinstance(max_sessions, int)):
+            return web.json_response({"error": "field 'max_sessions' must be an integer"}, status=400)
+        if max_storage_mb is not None and (isinstance(max_storage_mb, bool) or not isinstance(max_storage_mb, int)):
+            return web.json_response({"error": "field 'max_storage_mb' must be an integer"}, status=400)
+        try:
+            result = await controller.update_storage_quotas(
+                max_sessions=max_sessions,
+                max_storage_mb=max_storage_mb,
+            )
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        return web.json_response(result)
+
+    async def get_flow_detail(request: web.Request) -> web.Response:
+        flow_id = request.match_info["flow_id"]
+        # Ensure recent writes for this flow are visible before detail read
+        await writer.flush()
+        detail = await asyncio.to_thread(reader.get_flow_detail, flow_id)
+        if detail is None:
+            return web.json_response({"error": "flow not found"}, status=404)
+        return web.json_response(detail)
+
+    async def get_flow_body(request: web.Request) -> web.Response:
+        flow_id = request.match_info["flow_id"]
+        side = request.match_info["side"]
+        if side not in ("request", "response"):
+            return web.json_response({"error": "side must be 'request' or 'response'"}, status=400)
+        qs = request.rel_url.query
+        view = qs.get("view", "text")
+        if view not in ("text", "raw", "hex", "base64"):
+            return web.json_response({"error": "invalid view parameter"}, status=400)
+        offset = max(0, _parse_int(qs.get("offset"), 0))
+        limit = max(1, _parse_int(qs.get("limit"), BLOB_THRESHOLD_DEFAULT))
+
+        await writer.flush()
+        payload = await asyncio.to_thread(
+            reader.get_flow_body,
+            flow_id=flow_id,
+            side=side,
+            view=view,
+            offset=offset,
+            limit=limit,
+        )
+        if payload is None:
+            return web.json_response({"error": "body not found"}, status=404)
+        return web.json_response(payload)
+
+    async def get_flow_events(request: web.Request) -> web.Response:
+        flow_id = request.match_info["flow_id"]
+        qs = request.rel_url.query
+        after_seq = max(0, _parse_int(qs.get("after_seq"), 0))
+        limit = max(1, _parse_int(qs.get("limit"), 200))
+
+        await writer.flush()
+        events = await asyncio.to_thread(
+            reader.get_flow_events,
+            flow_id=flow_id,
+            after_seq=after_seq,
+            limit=limit,
+        )
+        return web.json_response({"flow_id": flow_id, "events": events})
+
+    async def get_event_payload(request: web.Request) -> web.Response:
+        event_id = _parse_int(request.match_info["event_id"], -1)
+        if event_id <= 0:
+            return web.json_response({"error": "invalid event_id"}, status=400)
+        qs = request.rel_url.query
+        offset = max(0, _parse_int(qs.get("offset"), 0))
+        limit = max(1, _parse_int(qs.get("limit"), BLOB_THRESHOLD_DEFAULT))
+        payload = await asyncio.to_thread(reader.get_event_payload, event_id, offset, limit)
+        if payload is None:
+            return web.json_response({"error": "event not found"}, status=404)
+        return web.json_response(payload)
+
+    async def export_curl(request: web.Request) -> web.Response:
+        flow_id = request.match_info["flow_id"]
+        await writer.flush()
+        try:
+            curl_cmd = await asyncio.to_thread(reader.export_curl, flow_id)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        if curl_cmd is None:
+            return web.json_response({"error": "flow not found"}, status=404)
+        return web.json_response({"flow_id": flow_id, "curl": curl_cmd})
+
+    async def export_code(request: web.Request) -> web.Response:
+        flow_id = request.match_info["flow_id"]
+        lang = request.rel_url.query.get("lang", "curl")
+        await writer.flush()
+        try:
+            code = await asyncio.to_thread(export_flow_code, reader, flow_id, lang)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        if code is None:
+            return web.json_response({"error": "flow not found"}, status=404)
+        return web.json_response({"flow_id": flow_id, "lang": lang.lower(), "code": code})
+
+    # --- Phase 3: Map Local / Map Remote ---
+
+    async def get_rewrite_rules(_request: web.Request) -> web.Response:
+        return web.json_response(controller.rewrite_rules.snapshot())
+
+    async def update_rewrite_rules(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            return web.json_response({"error": "invalid json body"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"error": "expected json object"}, status=400)
+        try:
+            snap = controller.rewrite_rules.replace(
+                map_local_enabled=bool(body.get("map_local_enabled", True)),
+                map_remote_enabled=bool(body.get("map_remote_enabled", True)),
+                map_local_rules=body.get("map_local_rules", []) if isinstance(body.get("map_local_rules"), list) else [],
+                map_remote_rules=body.get("map_remote_rules", []) if isinstance(body.get("map_remote_rules"), list) else [],
+            )
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        await ws_hub.broadcast_immediate({"type": "rewrite_rules.changed", "rewrite_rules": snap})
+        return web.json_response(snap)
+
+    # --- Phase 3: Breakpoints ---
+
+    async def get_breakpoints(_request: web.Request) -> web.Response:
+        return web.json_response(
+            {
+                **controller.breakpoints.snapshot(),
+                "paused": controller.breakpoints.list_paused(),
+            }
+        )
+
+    async def update_breakpoints(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            return web.json_response({"error": "invalid json body"}, status=400)
+        if not isinstance(body, dict) or not isinstance(body.get("rules"), list):
+            return web.json_response({"error": "fields 'enabled' and 'rules' (array) are required"}, status=400)
+        try:
+            snap = controller.breakpoints.replace(
+                enabled=bool(body.get("enabled", True)),
+                rules=body["rules"],
+            )
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        await ws_hub.broadcast_immediate({"type": "breakpoints.changed", "breakpoints": snap})
+        return web.json_response(snap)
+
+    async def list_paused_breakpoints(_request: web.Request) -> web.Response:
+        return web.json_response({"items": controller.breakpoints.list_paused()})
+
+    async def get_paused_breakpoint(request: web.Request) -> web.Response:
+        flow_id = request.match_info["flow_id"]
+        detail = controller.breakpoints.get_paused(flow_id)
+        if detail is None:
+            return web.json_response({"error": "paused flow not found"}, status=404)
+        return web.json_response(detail)
+
+    async def resolve_paused_breakpoint(request: web.Request) -> web.Response:
+        flow_id = request.match_info["flow_id"]
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            return web.json_response({"error": "invalid json body"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"error": "expected json object"}, status=400)
+        action = body.get("action", "resume")
+        if action not in ("resume", "abort"):
+            return web.json_response({"error": "action must be 'resume' or 'abort'"}, status=400)
+        mods = body.get("modifications")
+        if mods is not None and not isinstance(mods, dict):
+            return web.json_response({"error": "modifications must be an object"}, status=400)
+        pause_id: str | None = None
+        if "pause_id" in body and body["pause_id"] is not None:
+            pause_id_raw = body["pause_id"]
+            if not isinstance(pause_id_raw, str) or not pause_id_raw.strip():
+                return web.json_response({"error": "field 'pause_id' must be a non-empty string"}, status=400)
+            pause_id = pause_id_raw.strip()
+        try:
+            resolved = controller.breakpoints.resolve(
+                flow_id,
+                action=action,
+                modifications=mods,
+                pause_id=pause_id,
+            )
+        except PauseIdMismatchError as exc:
+            return web.json_response({"error": str(exc)}, status=409)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        if resolved is None:
+            return web.json_response({"error": "paused flow not found or already resumed"}, status=404)
+        return web.json_response({"resolved": True, "item": resolved})
+
+    async def resume_all_breakpoints(request: web.Request) -> web.Response:
+        action = "resume"
+        raw_body = await request.read()
+        if raw_body.strip():
+            try:
+                body = await request.json()
+            except Exception:  # noqa: BLE001
+                return web.json_response({"error": "invalid json body"}, status=400)
+            if not isinstance(body, dict):
+                return web.json_response({"error": "expected json object"}, status=400)
+            if "action" in body:
+                if body["action"] not in ("resume", "abort"):
+                    return web.json_response({"error": "action must be 'resume' or 'abort'"}, status=400)
+                action = body["action"]
+        resumed = controller.breakpoints.resume_all(action=action)
+        return web.json_response(
+            {
+                "resumed_count": len(resumed),
+                "resumed_pause_ids": [item["pause_id"] for item in resumed],
+            }
+        )
+
+    # --- Phase 3: Compose / Repeat ---
+
+    async def compose_request(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            return web.json_response({"error": "invalid json body"}, status=400)
+        if not isinstance(body, dict) or not isinstance(body.get("url"), str) or not body["url"].strip():
+            return web.json_response({"error": "non-empty 'url' field is required"}, status=400)
+        if "insecure_ssl" in body and not isinstance(body["insecure_ssl"], bool):
+            return web.json_response({"error": "field 'insecure_ssl' must be a JSON boolean"}, status=400)
+        if "follow_redirects" in body and not isinstance(body["follow_redirects"], bool):
+            return web.json_response({"error": "field 'follow_redirects' must be a JSON boolean"}, status=400)
+        try:
+            result = await controller.compose_request(body)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        except Exception as exc:  # noqa: BLE001
+            return web.json_response({"error": str(exc)}, status=500)
+        return web.json_response(result)
+
+    async def repeat_flow(request: web.Request) -> web.Response:
+        flow_id = request.match_info["flow_id"]
+        await writer.flush()
+        try:
+            result = await controller.repeat_flow(flow_id)
+        except KeyError as exc:
+            return web.json_response({"error": str(exc)}, status=404)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        except Exception as exc:  # noqa: BLE001
+            return web.json_response({"error": str(exc)}, status=500)
+        return web.json_response(result)
+
+    # --- Phase 3: Protobuf / gRPC Decoding & .proto Schemas ---
+
+    async def decode_protobuf(request: web.Request) -> web.Response:
+        flow_id = request.match_info["flow_id"]
+        side = request.match_info["side"]
+        if side not in ("request", "response"):
+            return web.json_response({"error": "side must be 'request' or 'response'"}, status=400)
+        qs = request.rel_url.query
+        message_type = qs.get("message_type") or None
+        force_blind = qs.get("force_blind", "").lower() in ("1", "true", "yes")
+
+        await writer.flush()
+        detail = await asyncio.to_thread(reader.get_flow_detail, flow_id)
+        if detail is None:
+            return web.json_response({"error": "flow not found"}, status=404)
+        raw_body = await asyncio.to_thread(reader.get_flow_body_raw, flow_id=flow_id, side=side)
+        if raw_body is None:
+            return web.json_response({"error": "body not found"}, status=404)
+
+        headers_list = detail["req_headers"] if side == "request" else detail["res_headers"]
+        grpc_enc = next((v for k, v in headers_list if k.lower() == "grpc-encoding"), None)
+        res = await asyncio.to_thread(
+            controller.proto_schemas.decode_payload,
+            raw_body["data"],
+            content_type=raw_body["content_type"],
+            grpc_encoding=grpc_enc,
+            message_type=message_type,
+            force_blind=force_blind,
+            flow_context={
+                "side": side,
+                "method": detail["method"],
+                "url": detail["url"],
+                "host": detail["host"],
+                "path": detail["path"],
+            },
+        )
+        return web.json_response(res)
+
+    async def get_proto_schemas(_request: web.Request) -> web.Response:
+        return web.json_response(controller.proto_schemas.snapshot())
+
+    async def add_proto_schema(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            return web.json_response({"error": "invalid json body"}, status=400)
+        if not isinstance(body, dict) or not isinstance(body.get("content"), str):
+            return web.json_response({"error": "field 'content' (proto source) is required"}, status=400)
+        try:
+            snap = controller.proto_schemas.add_schema(
+                name=str(body.get("name") or body.get("filename") or "schema.proto"),
+                filename=body.get("filename"),
+                content=body["content"],
+            )
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        return web.json_response(snap)
+
+    async def delete_proto_schema(request: web.Request) -> web.Response:
+        schema_id = request.match_info["schema_id"]
+        return web.json_response(controller.proto_schemas.delete_schema(schema_id))
+
+    async def update_proto_mappings(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            return web.json_response({"error": "invalid json body"}, status=400)
+        if not isinstance(body, dict) or not isinstance(body.get("mappings"), list):
+            return web.json_response({"error": "field 'mappings' (array) is required"}, status=400)
+        try:
+            return web.json_response(controller.proto_schemas.replace_mappings(body["mappings"]))
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+
+    # --- Phase 3: Custom Decrypt Hooks ---
+
+    async def get_decrypt_hooks(_request: web.Request) -> web.Response:
+        return web.json_response(controller.decrypt_hooks.snapshot())
+
+    async def update_decrypt_hooks(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            return web.json_response({"error": "invalid json body"}, status=400)
+        if not isinstance(body, dict) or not isinstance(body.get("hooks"), list):
+            return web.json_response({"error": "fields 'enabled' and 'hooks' (array) are required"}, status=400)
+        try:
+            snap = controller.decrypt_hooks.replace(
+                enabled=bool(body.get("enabled", True)),
+                hooks=body["hooks"],
+            )
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        await ws_hub.broadcast_immediate({"type": "hooks.changed", "decrypt_hooks": snap})
+        return web.json_response(snap)
+
+    async def run_decrypt_hook_on_flow(request: web.Request) -> web.Response:
+        flow_id = request.match_info["flow_id"]
+        side = request.match_info["side"]
+        if side not in ("request", "response"):
+            return web.json_response({"error": "side must be 'request' or 'response'"}, status=400)
+
+        hook_id: str | None = None
+        if request.can_read_body:
+            try:
+                body = await request.json()
+                if isinstance(body, dict) and isinstance(body.get("hook_id"), str) and body["hook_id"].strip():
+                    hook_id = body["hook_id"].strip()
+            except Exception:  # noqa: BLE001
+                pass
+
+        await writer.flush()
+        detail = await asyncio.to_thread(reader.get_flow_detail, flow_id)
+        if detail is None:
+            return web.json_response({"error": "flow not found"}, status=404)
+        raw_body = await asyncio.to_thread(reader.get_flow_body_raw, flow_id=flow_id, side=side)
+        if raw_body is None:
+            return web.json_response({"error": "body not found"}, status=404)
+
+        hook = (
+            controller.decrypt_hooks.get_hook(hook_id)
+            if hook_id
+            else controller.decrypt_hooks.find_matching_hook(
+                side=side,
+                method=detail["method"],
+                url=detail["url"],
+                host=detail["host"],
+                path=detail["path"],
+            )
+        )
+        if hook is None:
+            return web.json_response(
+                {
+                    "ok": True,
+                    "matched": False,
+                    "hook_id": None,
+                    "hook_name": None,
+                    "format": "text",
+                    "output": "",
+                    "logs": "",
+                    "error": None,
+                    "duration_ms": 0,
+                }
+            )
+
+        headers_list = detail["req_headers"] if side == "request" else detail["res_headers"]
+        res = await controller.decrypt_hooks.execute_for_body(
+            hook=hook,
+            side=side,
+            method=detail["method"],
+            url=detail["url"],
+            host=detail["host"],
+            path=detail["path"],
+            status_code=detail["status_code"],
+            content_type=raw_body["content_type"],
+            headers_list=headers_list,
+            body_bytes=raw_body["data"],
+        )
+        return web.json_response(res)
+
+    async def test_decrypt_hook(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            return web.json_response({"error": "invalid json body"}, status=400)
+        if not isinstance(body, dict) or not isinstance(body.get("code"), str):
+            return web.json_response({"error": "field 'code' is required"}, status=400)
+
+        timeout_ms = int(body.get("timeout_ms", 2000))
+        flow_id = body.get("flow_id")
+        side = body.get("side", "response")
+        if side not in ("request", "response"):
+            side = "response"
+
+        if isinstance(flow_id, str) and flow_id.strip():
+            await writer.flush()
+            detail = await asyncio.to_thread(reader.get_flow_detail, flow_id.strip())
+            raw_body = await asyncio.to_thread(reader.get_flow_body_raw, flow_id=flow_id.strip(), side=side)
+            if detail is None or raw_body is None:
+                return web.json_response({"error": "selected flow or body not found"}, status=404)
+            ctx_payload = {
+                "side": side,
+                "method": detail["method"],
+                "url": detail["url"],
+                "host": detail["host"],
+                "path": detail["path"],
+                "status_code": detail["status_code"],
+                "content_type": raw_body["content_type"],
+                "headers_list": detail["req_headers"] if side == "request" else detail["res_headers"],
+                "body_base64": base64.b64encode(raw_body["data"]).decode("ascii"),
+            }
+        else:
+            sample_text = str(body.get("sample_body_text") or "")
+            sample_bytes = sample_text.encode("utf-8")
+            ctx_payload = {
+                "side": side,
+                "method": str(body.get("sample_method") or "POST"),
+                "url": str(body.get("sample_url") or "https://api.example.com/v1/demo"),
+                "host": "api.example.com",
+                "path": "/v1/demo",
+                "status_code": 200 if side == "response" else None,
+                "content_type": "application/json",
+                "headers_list": body.get("sample_headers") or [["Content-Type", "application/json"]],
+                "body_base64": base64.b64encode(sample_bytes).decode("ascii"),
+            }
+
+        res = await controller.decrypt_hooks.run_code(
+            code=body["code"],
+            ctx_payload=ctx_payload,
+            timeout_ms=timeout_ms,
+        )
+        return web.json_response(res)
+
+    # --- Phase 4: Host / DNS Mapping & Network Throttling / Chaos ---
+
+    async def get_host_mapping(_request: web.Request) -> web.Response:
+        return web.json_response(controller.host_mapping.snapshot())
+
+    async def update_host_mapping(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            return web.json_response({"error": "invalid json body"}, status=400)
+        if not isinstance(body, dict) or not isinstance(body.get("rules"), list):
+            return web.json_response({"error": "fields 'enabled' and 'rules' (array) are required"}, status=400)
+        try:
+            snap = controller.host_mapping.replace(
+                enabled=bool(body.get("enabled", True)),
+                rules=body["rules"],
+            )
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        await ws_hub.broadcast_immediate({"type": "host_mapping.changed", "host_mapping": snap})
+        return web.json_response(snap)
+
+    async def import_hosts_file(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            return web.json_response({"error": "invalid json body"}, status=400)
+        if not isinstance(body, dict) or not isinstance(body.get("text"), str):
+            return web.json_response({"error": "field 'text' (string) is required"}, status=400)
+        snap, imported = controller.host_mapping.import_hosts(
+            body["text"],
+            replace_existing=bool(body.get("replace", False)),
+        )
+        await ws_hub.broadcast_immediate({"type": "host_mapping.changed", "host_mapping": snap})
+        return web.json_response({**snap, "imported_count": imported})
+
+    async def get_network_profile(_request: web.Request) -> web.Response:
+        return web.json_response(controller.network_profile.snapshot())
+
+    async def update_network_profile(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            return web.json_response({"error": "invalid json body"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"error": "expected json object"}, status=400)
+        try:
+            snap = controller.network_profile.replace(body)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        await ws_hub.broadcast_immediate({"type": "network_profile.changed", "network_profile": snap})
+        return web.json_response(snap)
+
+    async def export_rules_bundle_handler(request: web.Request) -> web.Response:
+        sections: list[str] | None = None
+        include_hooks = False
+        if request.can_read_body:
+            raw_body = await request.read()
+            if raw_body.strip():
+                try:
+                    body = json.loads(raw_body.decode("utf-8"))
+                except Exception:  # noqa: BLE001
+                    return web.json_response({"error": "invalid json body"}, status=400)
+                if isinstance(body, dict):
+                    if isinstance(body.get("sections"), list):
+                        sections = [str(s) for s in body["sections"]]
+                    include_hooks = bool(body.get("include_hooks", False))
+        bundle = export_rule_bundle(controller, sections=sections, include_hooks=include_hooks)
+        return web.json_response(bundle)
+
+    async def import_rules_bundle_handler(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            return web.json_response({"error": "invalid json body"}, status=400)
+        if not isinstance(body, dict) or not isinstance(body.get("bundle"), dict):
+            return web.json_response({"error": "field 'bundle' (object) is required"}, status=400)
+        mode = str(body.get("mode", "merge"))
+        allow_hooks = bool(body.get("allow_hooks", False))
+        try:
+            result = import_rule_bundle(controller, body["bundle"], mode=mode, allow_hooks=allow_hooks)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+
+        snaps = result["snapshots"]
+        if "ssl_rules" in snaps:
+            await ws_hub.broadcast_immediate({"type": "ssl_rules.changed", "ssl_rules": snaps["ssl_rules"]})
+        if "rewrite_rules" in snaps:
+            await ws_hub.broadcast_immediate({"type": "rewrite_rules.changed", "rewrite_rules": snaps["rewrite_rules"]})
+        if "breakpoints" in snaps:
+            await ws_hub.broadcast_immediate({"type": "breakpoints.changed", "breakpoints": snaps["breakpoints"]})
+        if "host_mapping" in snaps:
+            await ws_hub.broadcast_immediate({"type": "host_mapping.changed", "host_mapping": snaps["host_mapping"]})
+        if "network_profile" in snaps:
+            await ws_hub.broadcast_immediate({"type": "network_profile.changed", "network_profile": snaps["network_profile"]})
+        if "decrypt_hooks" in snaps:
+            await ws_hub.broadcast_immediate({"type": "hooks.changed", "decrypt_hooks": snaps["decrypt_hooks"]})
+        return web.json_response(result)
+
+    async def send_ws_frame(request: web.Request) -> web.Response:
+        flow_id = request.match_info["flow_id"]
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            return web.json_response({"error": "invalid json body"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"error": "expected json object"}, status=400)
+        direction = str(body.get("direction", "to_server")).strip().lower()
+        if direction not in ("to_server", "to_client"):
+            return web.json_response({"error": "direction must be 'to_server' or 'to_client'"}, status=400)
+        opcode = str(body.get("opcode", "text")).strip().lower()
+        if opcode not in ("text", "binary"):
+            return web.json_response({"error": "opcode must be 'text' or 'binary'"}, status=400)
+
+        if opcode == "binary":
+            raw_b64 = body.get("base64")
+            if not isinstance(raw_b64, str):
+                return web.json_response({"error": "binary frame requires 'base64' string"}, status=400)
+            try:
+                payload_bytes = base64.b64decode(raw_b64.strip(), validate=True)
+            except Exception:  # noqa: BLE001
+                return web.json_response({"error": "invalid base64 payload"}, status=400)
+        else:
+            text_val = body.get("text")
+            if not isinstance(text_val, str):
+                return web.json_response({"error": "text frame requires 'text' string"}, status=400)
+            payload_bytes = text_val.encode("utf-8")
+
+        try:
+            result = await controller.send_ws_message(
+                flow_id,
+                direction=direction,
+                opcode=opcode,
+                payload_bytes=payload_bytes,
+            )
+        except LookupError as exc:
+            return web.json_response({"error": str(exc)}, status=409)
+        except Exception as exc:  # noqa: BLE001
+            return web.json_response({"error": str(exc)}, status=500)
+        return web.json_response(result)
+
+    async def ws_endpoint(request: web.Request) -> web.WebSocketResponse:
+        return await ws_hub.handle_ws(request)
+
+    app.router.add_get("/api/v1/health", health)
+    app.router.add_post("/api/v1/control/recording", set_recording)
+    app.router.add_post("/api/v1/control/local-capture", set_local_capture)
+    app.router.add_post("/api/v1/control/wireguard", set_wireguard)
+    app.router.add_get("/api/v1/wireguard/config", get_wireguard_config)
+    app.router.add_post("/api/v1/control/cert-portal", set_cert_portal)
+    app.router.add_get("/api/v1/cert/android-hash", get_android_cert_hash)
+    app.router.add_post("/api/v1/control/clear", clear_session)
+    app.router.add_get("/api/v1/ssl-rules", get_ssl_rules)
+    app.router.add_put("/api/v1/ssl-rules", update_ssl_rules)
+    app.router.add_post("/api/v1/ssl-rules/toggle-domain", toggle_ssl_domain)
+    app.router.add_get("/api/v1/rewrite-rules", get_rewrite_rules)
+    app.router.add_put("/api/v1/rewrite-rules", update_rewrite_rules)
+    app.router.add_get("/api/v1/breakpoints", get_breakpoints)
+    app.router.add_put("/api/v1/breakpoints", update_breakpoints)
+    app.router.add_get("/api/v1/breakpoints/paused", list_paused_breakpoints)
+    app.router.add_get("/api/v1/breakpoints/paused/{flow_id}", get_paused_breakpoint)
+    app.router.add_post("/api/v1/breakpoints/paused/{flow_id}/resolve", resolve_paused_breakpoint)
+    app.router.add_post("/api/v1/breakpoints/resume-all", resume_all_breakpoints)
+    app.router.add_post("/api/v1/compose", compose_request)
+    app.router.add_get("/api/v1/proto-schemas", get_proto_schemas)
+    app.router.add_post("/api/v1/proto-schemas", add_proto_schema)
+    app.router.add_delete("/api/v1/proto-schemas/{schema_id}", delete_proto_schema)
+    app.router.add_put("/api/v1/proto-schemas/mappings", update_proto_mappings)
+    app.router.add_get("/api/v1/hooks", get_decrypt_hooks)
+    app.router.add_put("/api/v1/hooks", update_decrypt_hooks)
+    app.router.add_post("/api/v1/hooks/test", test_decrypt_hook)
+    app.router.add_get("/api/v1/host-mapping", get_host_mapping)
+    app.router.add_put("/api/v1/host-mapping", update_host_mapping)
+    app.router.add_post("/api/v1/host-mapping/import-hosts", import_hosts_file)
+    app.router.add_get("/api/v1/network-profile", get_network_profile)
+    app.router.add_put("/api/v1/network-profile", update_network_profile)
+    app.router.add_post("/api/v1/rules-bundle/export", export_rules_bundle_handler)
+    app.router.add_post("/api/v1/rules-bundle/import", import_rules_bundle_handler)
+    app.router.add_get("/api/v1/flows", list_flows)
+    app.router.add_get("/api/v1/flows/facets", get_facets)
+    app.router.add_get("/api/v1/sessions", list_sessions)
+    app.router.add_post("/api/v1/sessions", create_session)
+    app.router.add_patch("/api/v1/sessions/{session_id}", patch_session)
+    app.router.add_delete("/api/v1/sessions/{session_id}", delete_session)
+    app.router.add_get("/api/v1/sessions/{session_id}/export/har", export_har)
+    app.router.add_post("/api/v1/sessions/import/har", import_har)
+    app.router.add_post("/api/v1/storage/prune", prune_storage)
+    app.router.add_put("/api/v1/storage/quotas", update_storage_quotas)
+    app.router.add_get("/api/v1/flows/{flow_id}", get_flow_detail)
+    app.router.add_get("/api/v1/flows/{flow_id}/body/{side}", get_flow_body)
+    app.router.add_get("/api/v1/flows/{flow_id}/events", get_flow_events)
+    app.router.add_get("/api/v1/events/{event_id}/payload", get_event_payload)
+    app.router.add_get("/api/v1/flows/{flow_id}/export/curl", export_curl)
+    app.router.add_get("/api/v1/flows/{flow_id}/export/code", export_code)
+    app.router.add_post("/api/v1/flows/{flow_id}/repeat", repeat_flow)
+    app.router.add_post("/api/v1/flows/{flow_id}/ws/send", send_ws_frame)
+    app.router.add_get("/api/v1/flows/{flow_id}/decode/protobuf/{side}", decode_protobuf)
+    app.router.add_post("/api/v1/flows/{flow_id}/decode/hook/{side}", run_decrypt_hook_on_flow)
+    app.router.add_get("/api/v1/ws", ws_endpoint)

@@ -1,0 +1,1047 @@
+import {
+  AlertCircle,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  Download,
+  FolderOpen,
+  Loader2,
+  QrCode,
+  RefreshCw,
+  Shield,
+  Smartphone,
+  Terminal,
+  Usb,
+  Wifi,
+} from "lucide-react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { QrCodeBox } from "@/components/common/QrCodeBox";
+import { ModalDialog } from "@/components/ui";
+import { useT } from "@/i18n";
+import {
+  adbSetProxy,
+  adbToggleReverse,
+  exportAndroidSystemCert,
+  installCertToIosSimulator,
+  isTauriRuntime,
+  listAdbDevices,
+  listIosSimulators,
+} from "@/services/tauriBridge";
+import { useAppStore } from "@/store/useAppStore";
+import { useLayoutStore } from "@/store/useLayoutStore";
+import type {
+  AdbDeviceList,
+  IosSimulatorList,
+  WireGuardClientConfig,
+} from "@/types/ipc";
+
+type WizardTab = "wifi" | "wireguard" | "devtools";
+
+const ANDROID_NSC_SNIPPET = `<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+  <debug-overrides>
+    <trust-anchors>
+      <certificates src="system" />
+      <certificates src="user" />
+    </trust-anchors>
+  </debug-overrides>
+</network-security-config>`;
+
+export function MobileConnectModal() {
+  const { t } = useT();
+  const open = useLayoutStore((s) => s.mobileModalOpen);
+  const setOpen = useLayoutStore((s) => s.setMobileModalOpen);
+
+  const api = useAppStore((s) => s.api);
+  const connection = useAppStore((s) => s.connection);
+  const lanInterfaces = useAppStore((s) => s.lanInterfaces);
+  const wireguardEnabled = useAppStore((s) => s.wireguardEnabled);
+  const wireguardPort = useAppStore((s) => s.wireguardPort);
+  const certPortalPort = useAppStore((s) => s.certPortalPort);
+  const busyEngine = useAppStore((s) => s.busyEngine);
+  const busyWireguard = useAppStore((s) => s.busyWireguard);
+  const setListenLan = useAppStore((s) => s.setListenLan);
+  const setWireGuard = useAppStore((s) => s.setWireGuard);
+  const setCertPortal = useAppStore((s) => s.setCertPortal);
+  const refreshPlatformState = useAppStore((s) => s.refreshPlatformState);
+  const showToast = useAppStore((s) => s.showToast);
+
+  const [tab, setTab] = useState<WizardTab>("wifi");
+  const [selectedIp, setSelectedIp] = useState<string>("");
+  const [wgPortInput, setWgPortInput] = useState<string>(String(wireguardPort || 51820));
+  const [wgConfig, setWgConfig] = useState<WireGuardClientConfig | null>(null);
+  const [loadingWgConfig, setLoadingWgConfig] = useState(false);
+
+  const [showAndroidNsc, setShowAndroidNsc] = useState(false);
+  const [androidCertHash, setAndroidCertHash] = useState<{
+    hash: string;
+    filename: string;
+  } | null>(null);
+  const [exportingAndroidCert, setExportingAndroidCert] = useState(false);
+
+  const [simList, setSimList] = useState<IosSimulatorList | null>(null);
+  const [loadingSims, setLoadingSims] = useState(false);
+  const [injectingUdid, setInjectingUdid] = useState<string | null>(null);
+  const [injectedUdids, setInjectedUdids] = useState<Record<string, boolean>>({});
+  const [showShutdownSims, setShowShutdownSims] = useState(false);
+
+  const [adbList, setAdbList] = useState<AdbDeviceList | null>(null);
+  const [loadingAdb, setLoadingAdb] = useState(false);
+  const [busyAdbSerial, setBusyAdbSerial] = useState<string | null>(null);
+
+  const listenLan = connection?.listenLan ?? false;
+  const proxyPort = connection?.proxyPort ?? 8888;
+
+  const primaryIface = useMemo(
+    () => lanInterfaces.find((i) => i.isPrimary) ?? lanInterfaces[0] ?? null,
+    [lanInterfaces],
+  );
+
+  // Keep selectedIp synced with detected physical LAN interfaces (clear if all removed)
+  useEffect(() => {
+    if (!open) return;
+    if (selectedIp && lanInterfaces.some((i) => i.ip === selectedIp)) return;
+    setSelectedIp(primaryIface?.ip ?? "");
+  }, [open, lanInterfaces, primaryIface, selectedIp]);
+
+  useEffect(() => {
+    setWgPortInput(String(wireguardPort || 51820));
+  }, [wireguardPort]);
+
+  // Start isolated read-only CertPortalServer while modal is open; stop on close
+  useEffect(() => {
+    if (!open || !api) return;
+    let active = true;
+    const scopedApi = api;
+    void refreshPlatformState();
+    void setCertPortal(true, scopedApi);
+    void scopedApi
+      .getAndroidCertHash()
+      .then((res) => {
+        if (active) setAndroidCertHash({ hash: res.hash, filename: res.filename });
+      })
+      .catch(() => {
+        // CA may still be initializing
+      });
+
+    return () => {
+      active = false;
+      void setCertPortal(false, scopedApi);
+    };
+  }, [open, api, refreshPlatformState, setCertPortal]);
+
+  // Load WireGuard client config whenever WireGuard tab is open or IP/port changes
+  useEffect(() => {
+    if (!open || tab !== "wireguard" || !api || !selectedIp) {
+      setWgConfig(null);
+      setLoadingWgConfig(false);
+      return;
+    }
+    let cancelled = false;
+    setLoadingWgConfig(true);
+    void api
+      .getWireGuardConfig(selectedIp)
+      .then((cfg) => {
+        if (!cancelled) setWgConfig(cfg);
+      })
+      .catch(() => {
+        if (!cancelled) setWgConfig(null);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingWgConfig(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, tab, api, selectedIp, wireguardEnabled, wireguardPort]);
+
+  const refreshDevTools = useCallback(async () => {
+    if (!isTauriRuntime()) return;
+    setLoadingSims(true);
+    setLoadingAdb(true);
+    const [simRes, adbRes] = await Promise.allSettled([
+      listIosSimulators(),
+      listAdbDevices(),
+    ]);
+    if (simRes.status === "fulfilled") setSimList(simRes.value);
+    if (adbRes.status === "fulfilled") setAdbList(adbRes.value);
+    setLoadingSims(false);
+    setLoadingAdb(false);
+  }, []);
+
+  useEffect(() => {
+    if (!open || tab !== "devtools") return;
+    void refreshDevTools();
+  }, [open, tab, refreshDevTools]);
+
+  const activeIp = selectedIp || primaryIface?.ip || "";
+  const certPortalUrl =
+    activeIp && certPortalPort > 0 ? `http://${activeIp}:${certPortalPort}/` : "";
+
+  const copyText = async (text: string, label: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast("success", t("mobile.copiedToast", { label }));
+    } catch {
+      showToast("error", t("mobile.clipboardFailedToast"));
+    }
+  };
+
+  const handleToggleWireGuard = async () => {
+    const parsed = Number.parseInt(wgPortInput.trim(), 10);
+    const port = Number.isFinite(parsed) && parsed >= 1024 && parsed <= 65535 ? parsed : 51820;
+    await setWireGuard(!wireguardEnabled, port);
+  };
+
+  const handleDownloadWgConf = () => {
+    if (!wgConfig) return;
+    const blob = new Blob([`${wgConfig.client_config}\n`], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "glassproxy-wireguard.conf";
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast("success", t("mobile.wgDownloadedToast"));
+  };
+
+  const handleInjectSimCert = async (udid: string, name: string) => {
+    setInjectingUdid(udid);
+    try {
+      await installCertToIosSimulator(udid);
+      setInjectedUdids((prev) => ({ ...prev, [udid]: true }));
+      showToast("success", t("mobile.simInjectedToast", { name }));
+    } catch (err) {
+      const msg =
+        err && typeof err === "object" && "message" in err
+          ? String((err as { message: unknown }).message)
+          : String(err);
+      showToast("error", msg);
+    } finally {
+      setInjectingUdid(null);
+    }
+  };
+
+  const handleAdbReverse = async (serial: string, enable: boolean) => {
+    setBusyAdbSerial(serial);
+    try {
+      const updated = await adbToggleReverse(serial, proxyPort, enable);
+      setAdbList(updated);
+      showToast(
+        "success",
+        enable
+          ? t("mobile.adbReverseOnToast", { port: proxyPort })
+          : t("mobile.adbReverseOffToast", { port: proxyPort }),
+      );
+    } catch (err) {
+      const msg =
+        err && typeof err === "object" && "message" in err
+          ? String((err as { message: unknown }).message)
+          : String(err);
+      showToast("error", msg);
+    } finally {
+      setBusyAdbSerial(null);
+    }
+  };
+
+  const handleAdbSetUsbProxy = async (serial: string, hasReverse: boolean) => {
+    setBusyAdbSerial(serial);
+    try {
+      if (!hasReverse) {
+        await adbToggleReverse(serial, proxyPort, true);
+      }
+      const updated = await adbSetProxy(serial, `127.0.0.1:${proxyPort}`);
+      setAdbList(updated);
+      showToast(
+        "success",
+        t("mobile.adbUsbRoutedToast", { serial, port: proxyPort }),
+      );
+    } catch (err) {
+      const msg =
+        err && typeof err === "object" && "message" in err
+          ? String((err as { message: unknown }).message)
+          : String(err);
+      showToast("error", msg);
+    } finally {
+      setBusyAdbSerial(null);
+    }
+  };
+
+  const handleAdbSetLanProxy = async (serial: string) => {
+    if (!activeIp) return;
+    setBusyAdbSerial(serial);
+    try {
+      const updated = await adbSetProxy(serial, `${activeIp}:${proxyPort}`);
+      setAdbList(updated);
+      showToast(
+        "success",
+        t("mobile.adbLanSetToast", { serial, ip: activeIp, port: proxyPort }),
+      );
+    } catch (err) {
+      const msg =
+        err && typeof err === "object" && "message" in err
+          ? String((err as { message: unknown }).message)
+          : String(err);
+      showToast("error", msg);
+    } finally {
+      setBusyAdbSerial(null);
+    }
+  };
+
+  const handleAdbClearProxy = async (serial: string) => {
+    setBusyAdbSerial(serial);
+    try {
+      const updated = await adbSetProxy(serial, null);
+      setAdbList(updated);
+      showToast("info", t("mobile.adbClearedToast", { serial }));
+    } catch (err) {
+      const msg =
+        err && typeof err === "object" && "message" in err
+          ? String((err as { message: unknown }).message)
+          : String(err);
+      showToast("error", msg);
+    } finally {
+      setBusyAdbSerial(null);
+    }
+  };
+
+  const handleExportAndroidSystemCert = async () => {
+    if (!androidCertHash || exportingAndroidCert) return;
+    setExportingAndroidCert(true);
+    try {
+      const res = await exportAndroidSystemCert(androidCertHash.hash, true);
+      showToast("success", t("mobile.androidCertExportedToast", { filename: res.filename }));
+    } catch (err) {
+      const msg =
+        err && typeof err === "object" && "message" in err
+          ? String((err as { message: unknown }).message)
+          : String(err);
+      showToast("error", msg);
+    } finally {
+      setExportingAndroidCert(false);
+    }
+  };
+
+  const bootedSims = simList?.devices.filter((d) => d.isBooted) ?? [];
+  const shutdownSims = simList?.devices.filter((d) => !d.isBooted) ?? [];
+
+  return (
+    <ModalDialog
+      open={open}
+      onClose={() => setOpen(false)}
+      size="lg"
+      title={t("modal.mobileTitle")}
+      icon={<Smartphone className="h-4 w-4 text-cyan" aria-hidden="true" />}
+      bodyClassName="p-0 flex flex-col max-h-[78vh]"
+    >
+      <div className="flex flex-1 min-h-0 flex-col overflow-hidden">
+
+        {/* Mode Tabs */}
+        <div className="flex shrink-0 items-center gap-1 border-b border-border bg-surface-subtle px-5 pt-2">
+          <button
+            type="button"
+            onClick={() => setTab("wifi")}
+            className={`flex cursor-pointer items-center gap-1.5 border-b-2 px-3 py-2 text-xs font-medium transition-colors ${
+              tab === "wifi"
+                ? "border-accent text-fg"
+                : "border-transparent text-fg-muted hover:text-fg"
+            }`}
+          >
+            <Wifi className="h-3.5 w-3.5 text-cyan" />
+            <span>{t("mobile.tabWifi")}</span>
+            {listenLan && (
+              <span className="rounded-[5px] bg-accent-soft px-1.5 py-0.5 text-[10px] font-mono-code text-fg">
+                {t("mobile.onBadge")}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setTab("wireguard")}
+            className={`flex cursor-pointer items-center gap-1.5 border-b-2 px-3 py-2 text-xs font-medium transition-colors ${
+              tab === "wireguard"
+                ? "border-success text-success"
+                : "border-transparent text-fg-muted hover:text-fg"
+            }`}
+          >
+            <Shield className="h-3.5 w-3.5" />
+            <span>{t("mobile.tabWireguard")}</span>
+            {wireguardEnabled && (
+              <span className="rounded-[5px] bg-success-soft px-1.5 py-0.5 text-[10px] font-mono-code text-success">
+                :{wireguardPort}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setTab("devtools")}
+            className={`flex cursor-pointer items-center gap-1.5 border-b-2 px-3 py-2 text-xs font-medium transition-colors ${
+              tab === "devtools"
+                ? "border-violet text-violet"
+                : "border-transparent text-fg-muted hover:text-fg"
+            }`}
+          >
+            <Terminal className="h-3.5 w-3.5" />
+            <span>{t("mobile.tabDevtools")}</span>
+          </button>
+        </div>
+
+        {/* Body */}
+        <div className="flex-1 overflow-y-auto p-5 space-y-4 text-xs text-fg-secondary">
+          {/* Shared Physical LAN Interface Selector (for Wi-Fi & WireGuard tabs) */}
+          {tab !== "devtools" && (
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-medium text-fg-muted">
+                  {t("mobile.lanHeader")}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void refreshPlatformState()}
+                  className="flex cursor-pointer items-center gap-1 text-[11px] text-fg-muted hover:text-fg"
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  {t("common.refresh")}
+                </button>
+              </div>
+              {lanInterfaces.length === 0 ? (
+                <div className="rounded-[10px] border border-warning/30 bg-warning-soft px-3.5 py-2.5 text-[11px] text-warning">
+                  {t("mobile.noLan")}
+                </div>
+              ) : (
+                <div className="flex flex-wrap gap-1.5">
+                  {lanInterfaces.map((iface) => {
+                    const selected = activeIp === iface.ip;
+                    return (
+                      <button
+                        key={`${iface.name}-${iface.ip}`}
+                        type="button"
+                        onClick={() => setSelectedIp(iface.ip)}
+                        className={`flex cursor-pointer items-center gap-1.5 rounded-[6px] border px-2.5 py-1.5 font-mono-code text-[11px] transition-colors ${
+                          selected
+                            ? "border-border-strong bg-accent-soft text-fg font-medium"
+                            : "border-field-border bg-field text-fg-muted hover:border-border-strong hover:text-fg"
+                        }`}
+                      >
+                        <Wifi className="h-3 w-3 text-cyan" />
+                        <span>{iface.ip}</span>
+                        <span className="rounded-[4px] bg-surface-subtle px-1 text-[10px] text-fg-muted">
+                          {iface.name}
+                        </span>
+                        {iface.isPrimary && (
+                          <span className="rounded-[4px] bg-success-soft px-1 text-[10px] text-success">
+                            {t("mobile.primaryBadge")}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* TAB 1: Wi-Fi HTTP Proxy & CA Setup */}
+          {tab === "wifi" && (
+            <div className="space-y-4">
+              {/* Step 1: Enable LAN Binding */}
+              <div className="flex items-center justify-between gap-4 rounded-[10px] border border-border bg-surface-subtle p-4">
+                <div className="space-y-0.5">
+                  <div className="font-medium text-fg">
+                    {t("mobile.step1Title")}
+                  </div>
+                  <div className="text-[11px] leading-relaxed text-fg-muted">
+                    {t("mobile.step1Desc", { port: proxyPort })}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={busyEngine || !connection}
+                  onClick={() => void setListenLan(!listenLan)}
+                  className={`flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-[6px] px-3 text-xs font-medium transition-colors disabled:opacity-50 ${
+                    listenLan
+                      ? "bg-accent text-accent-fg hover:bg-accent-hover"
+                      : "border border-field-border bg-field text-fg shadow-[var(--gp-shadow-low)] hover:bg-surface-hover"
+                  }`}
+                >
+                  {busyEngine && <Loader2 className="h-3 w-3 animate-spin" />}
+                  <span>
+                    {busyEngine
+                      ? t("mobile.restarting")
+                      : listenLan
+                        ? t("mobile.enabled")
+                        : t("mobile.enableLan")}
+                  </span>
+                </button>
+              </div>
+
+              {/* Step 2: Wi-Fi Manual Proxy Card + QR Cert Portal */}
+              <div className="grid grid-cols-1 gap-4 md:grid-cols-[1fr_auto] rounded-[10px] border border-border bg-surface-subtle p-4">
+                <div className="space-y-3 min-w-0">
+                  <div>
+                    <div className="font-medium text-fg mb-1">
+                      {t("mobile.step2Title")}
+                    </div>
+                    <p className="text-[11px] leading-relaxed text-fg-muted">
+                      {t("mobile.step2Desc")}
+                    </p>
+                  </div>
+
+                  {/* Proxy Address Copy Bar */}
+                  <div className="rounded-[8px] border border-field-border bg-field px-3 py-2.5 flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-[10px] font-medium text-fg-muted">
+                        {t("mobile.manualProxyLabel")}
+                      </div>
+                      <div className="font-mono-code text-xs text-fg truncate mt-0.5">
+                        {activeIp ? `${activeIp}  :  ${proxyPort}` : `127.0.0.1 : ${proxyPort}`}
+                      </div>
+                    </div>
+                    {activeIp && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void copyText(`${activeIp}:${proxyPort}`, t("mobile.copyProxyTarget"))
+                        }
+                        className="flex shrink-0 cursor-pointer items-center gap-1 rounded-[6px] border border-field-border bg-surface-subtle px-2.5 py-1 text-[11px] font-medium text-fg hover:bg-surface-hover"
+                      >
+                        <Copy className="h-3 w-3" />
+                        {t("common.copy")}
+                      </button>
+                    )}
+                  </div>
+
+                  {/* iOS Two-Step Trust Reminder */}
+                  <div className="rounded-[8px] border border-warning/25 bg-warning-soft px-3 py-2.5 text-[11px] leading-relaxed text-warning space-y-1">
+                    <div className="font-medium text-warning">
+                      {t("mobile.iosTrustTitle")}
+                    </div>
+                    <div>{t("mobile.iosTrustStep1")}</div>
+                    <div>{t("mobile.iosTrustStep2")}</div>
+                  </div>
+                </div>
+
+                {/* Offline QR Box for Cert Portal */}
+                <div className="flex flex-col items-center justify-center gap-2 border-t md:border-t-0 md:border-l border-border-subtle pt-3 md:pt-0 md:pl-4">
+                  {busyEngine ? (
+                    <div className="flex h-[148px] w-[148px] flex-col items-center justify-center rounded-[10px] border border-dashed border-border-strong text-center text-[11px] text-fg-muted p-3">
+                      <Loader2 className="h-4 w-4 animate-spin mb-1.5" />
+                      <span>{t("mobile.restartingEngine")}</span>
+                    </div>
+                  ) : certPortalUrl ? (
+                    <>
+                      <QrCodeBox value={certPortalUrl} size={148} alt={t("mobile.certQrAlt")} />
+                      <div className="flex items-center gap-1 text-[10px] font-mono-code text-fg-muted">
+                        <QrCode className="h-3 w-3 text-cyan" />
+                        <span>{certPortalUrl}</span>
+                      </div>
+                    </>
+                  ) : (
+                    <div className="flex h-[148px] w-[148px] flex-col items-center justify-center rounded-[10px] border border-dashed border-border-strong text-center text-[11px] text-fg-muted p-3">
+                      {activeIp ? (
+                        <>
+                          <Loader2 className="h-4 w-4 animate-spin mb-1.5" />
+                          <span>{t("mobile.startingCertPortal")}</span>
+                        </>
+                      ) : (
+                        <span>{t("mobile.connectWifiQr")}</span>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Collapsible Android network_security_config.xml */}
+              <div className="rounded-[10px] border border-border bg-surface-subtle overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() => setShowAndroidNsc((v) => !v)}
+                  className="flex w-full cursor-pointer items-center justify-between px-4 py-2.5 text-left text-[11px] font-medium text-fg hover:bg-surface-hover transition-colors"
+                >
+                  <span className="flex items-center gap-1.5">
+                    {showAndroidNsc ? (
+                      <ChevronDown className="h-3.5 w-3.5 text-fg-muted" />
+                    ) : (
+                      <ChevronRight className="h-3.5 w-3.5 text-fg-muted" />
+                    )}
+                    <span>{t("mobile.androidNscTitle")}</span>
+                  </span>
+                  <span className="text-[10px] text-fg-muted">{t("mobile.androidNscBadge")}</span>
+                </button>
+                {showAndroidNsc && (
+                  <div className="border-t border-border-subtle p-4 space-y-2.5">
+                    <p className="text-[11px] leading-relaxed text-fg-muted">
+                      {t("mobile.androidNscDesc")}
+                    </p>
+                    <div className="relative">
+                      <pre className="overflow-x-auto rounded-[8px] border border-border bg-field p-3 font-mono-code text-[11px] text-success">
+                        {ANDROID_NSC_SNIPPET}
+                      </pre>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void copyText(ANDROID_NSC_SNIPPET, "network_security_config.xml")
+                        }
+                        className="absolute top-2 right-2 flex cursor-pointer items-center gap-1 rounded-[6px] border border-field-border bg-surface-subtle px-2 py-0.5 text-[10px] font-medium text-fg hover:bg-surface-hover"
+                      >
+                        <Copy className="h-3 w-3" />
+                        {t("mobile.copyXml")}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* TAB 2: WireGuard Tunnel (Flutter / All Apps) */}
+          {tab === "wireguard" && (
+            <div className="space-y-4">
+              {/* Toggle Header */}
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-[10px] border border-success/25 bg-success-soft p-4">
+                <div className="space-y-1 min-w-0 flex-1">
+                  <div className="flex items-center gap-2 font-medium text-fg">
+                    <span>{t("mobile.wgTitle")}</span>
+                    <span className="rounded-[5px] border border-success/20 bg-surface/80 px-1.5 py-0.5 text-[10px] font-medium text-success">
+                      {t("mobile.wgBadge")}
+                    </span>
+                  </div>
+                  <div className="text-[11px] leading-relaxed text-fg-secondary">
+                    {t("mobile.wgDesc")}
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  <div className="flex h-7 items-center gap-1.5 rounded-[6px] border border-field-border bg-field px-2.5">
+                    <span className="text-[10px] font-mono-code text-fg-muted">UDP</span>
+                    <input
+                      type="text"
+                      value={wgPortInput}
+                      disabled={wireguardEnabled || busyWireguard}
+                      onChange={(e) => setWgPortInput(e.target.value.replace(/[^0-9]/g, ""))}
+                      className="w-12 bg-transparent font-mono-code text-xs text-fg focus:outline-none disabled:text-fg-muted"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    disabled={busyWireguard || !connection}
+                    onClick={() => void handleToggleWireGuard()}
+                    className={`flex h-7 cursor-pointer items-center gap-1.5 rounded-[6px] px-3 text-xs font-medium transition-colors disabled:opacity-50 ${
+                      wireguardEnabled
+                        ? "bg-accent text-accent-fg hover:bg-accent-hover"
+                        : "border border-field-border bg-field text-fg shadow-[var(--gp-shadow-low)] hover:bg-surface-hover"
+                    }`}
+                  >
+                    {busyWireguard && <Loader2 className="h-3 w-3 animate-spin" />}
+                    <span>
+                      {busyWireguard
+                        ? t("mobile.wgApplying")
+                        : wireguardEnabled
+                          ? t("mobile.wgActiveStop")
+                          : t("mobile.wgStart")}
+                    </span>
+                  </button>
+                </div>
+              </div>
+
+              {/* WireGuard QR & Config Card */}
+              <div className="grid grid-cols-1 gap-4 md:grid-cols-[auto_1fr] rounded-[10px] border border-border bg-surface-subtle p-4">
+                <div className="flex flex-col items-center justify-center gap-2">
+                  {loadingWgConfig ? (
+                    <div className="flex h-[176px] w-[176px] items-center justify-center rounded-[10px] border border-border bg-field">
+                      <Loader2 className="h-5 w-5 animate-spin text-success" />
+                    </div>
+                  ) : wgConfig ? (
+                    <QrCodeBox
+                      value={wgConfig.client_config}
+                      size={176}
+                      alt={t("mobile.wgQrAlt")}
+                    />
+                  ) : (
+                    <div className="flex h-[176px] w-[176px] items-center justify-center rounded-[10px] border border-dashed border-border-strong p-3 text-center text-[11px] text-fg-muted">
+                      {t("mobile.wgSelectLanQr")}
+                    </div>
+                  )}
+                  <span className="text-[10px] text-fg-muted">
+                    {t("mobile.wgScanHint")}
+                  </span>
+                </div>
+
+                <div className="flex flex-col justify-between space-y-3 min-w-0">
+                  <div className="space-y-1.5">
+                    <div className="font-medium text-fg">{t("mobile.wgHowToTitle")}</div>
+                    <ol className="list-decimal pl-4 space-y-1 text-[11px] leading-relaxed text-fg-muted">
+                      <li>{t("mobile.wgStep1", { port: wireguardPort })}</li>
+                      <li>{t("mobile.wgStep2")}</li>
+                      <li>{t("mobile.wgStep3")}</li>
+                      <li>{t("mobile.wgStep4")}</li>
+                    </ol>
+                  </div>
+
+                  {wgConfig && (
+                    <div className="space-y-2">
+                      <pre className="max-h-28 overflow-auto rounded-[8px] border border-border bg-field p-2.5 font-mono-code text-[10px] leading-relaxed text-fg-secondary">
+                        {wgConfig.client_config}
+                      </pre>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void copyText(wgConfig.client_config, "WireGuard .conf")}
+                          className="flex cursor-pointer items-center gap-1 rounded-[6px] border border-field-border bg-field px-2.5 py-1 text-[11px] font-medium text-fg shadow-[var(--gp-shadow-low)] hover:bg-surface-hover"
+                        >
+                          <Copy className="h-3 w-3" />
+                          {t("mobile.wgCopyConf")}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleDownloadWgConf}
+                          className="flex cursor-pointer items-center gap-1 rounded-[6px] border border-field-border bg-field px-2.5 py-1 text-[11px] font-medium text-fg shadow-[var(--gp-shadow-low)] hover:bg-surface-hover"
+                        >
+                          <Download className="h-3 w-3" />
+                          {t("mobile.wgDownloadConf")}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* TAB 3: Developer Tools (iOS Simulators & Android ADB) */}
+          {tab === "devtools" && (
+            <div className="space-y-4">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] text-fg-muted">
+                  {t("mobile.devtoolsIntro")}
+                </span>
+                <button
+                  type="button"
+                  disabled={loadingSims || loadingAdb}
+                  onClick={() => void refreshDevTools()}
+                  className="flex cursor-pointer items-center gap-1.5 rounded-[6px] border border-field-border bg-field px-2.5 py-1 text-[11px] font-medium text-fg shadow-[var(--gp-shadow-low)] hover:bg-surface-hover disabled:opacity-50"
+                >
+                  <RefreshCw
+                    className={`h-3 w-3 ${loadingSims || loadingAdb ? "animate-spin" : ""}`}
+                  />
+                  {t("mobile.refreshDevices")}
+                </button>
+              </div>
+
+              {/* Section A: iOS Simulators */}
+              <div className="rounded-[10px] border border-border bg-surface-subtle p-4 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <div className="font-medium text-fg flex items-center gap-2">
+                    <Smartphone className="h-3.5 w-3.5 text-violet" />
+                    <span>{t("mobile.simTitle")}</span>
+                  </div>
+                  {simList?.supported && simList.available && (
+                    <span className="text-[11px] font-mono-code text-fg-muted">
+                      {t("mobile.simStats", {
+                        booted: bootedSims.length,
+                        total: simList.devices.length,
+                      })}
+                    </span>
+                  )}
+                </div>
+
+                {loadingSims && !simList ? (
+                  <div className="flex items-center gap-2 py-2 text-fg-muted">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    <span>{t("mobile.simScanning")}</span>
+                  </div>
+                ) : !simList?.supported ? (
+                  <div className="text-[11px] text-fg-muted">
+                    {t("mobile.simMacOnly")}
+                  </div>
+                ) : !simList.available ? (
+                  <div className="flex items-start gap-2 rounded-[8px] border border-warning/30 bg-warning-soft p-2.5 text-[11px] text-warning">
+                    <AlertCircle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+                    <span>{simList.error ?? t("mobile.simUnavailable")}</span>
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    <p className="text-[11px] leading-relaxed text-fg-muted">
+                      {t("mobile.simDesc")}
+                    </p>
+
+                    {bootedSims.length === 0 ? (
+                      <div className="rounded-[8px] border border-border-subtle bg-field px-3 py-2.5 text-[11px] text-fg-muted">
+                        {t("mobile.simNoneBooted")}
+                      </div>
+                    ) : (
+                      <div className="space-y-1.5">
+                        {bootedSims.map((sim) => {
+                          const busy = injectingUdid === sim.udid;
+                          const done = Boolean(injectedUdids[sim.udid]);
+                          return (
+                            <div
+                              key={sim.udid}
+                              className="flex items-center justify-between rounded-[8px] border border-border bg-field px-3 py-2"
+                            >
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-2">
+                                  <span className="h-2 w-2 rounded-full bg-success" />
+                                  <span className="font-medium text-fg">{sim.name}</span>
+                                  <span className="rounded-[5px] bg-surface-subtle px-1.5 py-0.5 text-[10px] text-fg-secondary">
+                                    {sim.runtime}
+                                  </span>
+                                </div>
+                                <div className="font-mono-code text-[10px] text-fg-muted mt-0.5">
+                                  {sim.udid}
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => void handleInjectSimCert(sim.udid, sim.name)}
+                                className={`flex shrink-0 cursor-pointer items-center gap-1.5 rounded-[6px] px-2.5 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 ${
+                                  done
+                                    ? "border border-success/25 bg-success-soft text-success"
+                                    : "bg-accent text-accent-fg hover:bg-accent-hover"
+                                }`}
+                              >
+                                {busy ? (
+                                  <Loader2 className="h-3 w-3 animate-spin" />
+                                ) : done ? (
+                                  <Check className="h-3 w-3" />
+                                ) : (
+                                  <Shield className="h-3 w-3" />
+                                )}
+                                <span>
+                                  {busy
+                                    ? t("mobile.simInjecting")
+                                    : done
+                                      ? t("mobile.simInjected")
+                                      : t("mobile.simInjectBtn")}
+                                </span>
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {shutdownSims.length > 0 && (
+                      <div>
+                        <button
+                          type="button"
+                          onClick={() => setShowShutdownSims((v) => !v)}
+                          className="flex cursor-pointer items-center gap-1 text-[11px] text-fg-muted hover:text-fg-secondary"
+                        >
+                          {showShutdownSims ? (
+                            <ChevronDown className="h-3 w-3" />
+                          ) : (
+                            <ChevronRight className="h-3 w-3" />
+                          )}
+                          <span>
+                            {showShutdownSims
+                              ? t("mobile.simHideShutdown", { count: shutdownSims.length })
+                              : t("mobile.simShowShutdown", { count: shutdownSims.length })}
+                          </span>
+                        </button>
+                        {showShutdownSims && (
+                          <div className="mt-1.5 max-h-32 overflow-y-auto space-y-1">
+                            {shutdownSims.map((sim) => (
+                              <div
+                                key={sim.udid}
+                                className="flex items-center justify-between rounded-[6px] border border-border-subtle bg-field px-2.5 py-1 text-[11px] text-fg-muted"
+                              >
+                                <span>
+                                  {sim.name}{" "}
+                                  <span className="text-fg-muted">({sim.runtime})</span>
+                                </span>
+                                <span className="text-[10px]">{t("mobile.simShutdownBadge")}</span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* Section B: Android ADB Toolkit */}
+              <div className="rounded-[10px] border border-border bg-surface-subtle p-4 space-y-3">
+                <div className="flex items-center justify-between">
+                  <div className="font-medium text-fg flex items-center gap-2">
+                    <Usb className="h-3.5 w-3.5 text-success" />
+                    <span>{t("mobile.adbTitle")}</span>
+                  </div>
+                  {adbList?.available && (
+                    <span className="text-[11px] font-mono-code text-fg-muted">
+                      {t("mobile.adbConnectedCount", { count: adbList.devices.length })}
+                    </span>
+                  )}
+                </div>
+
+                {loadingAdb && !adbList ? (
+                  <div className="flex items-center gap-2 py-2 text-fg-muted">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    <span>{t("mobile.adbQuerying")}</span>
+                  </div>
+                ) : !adbList?.available ? (
+                  <div className="flex items-start gap-2 rounded-[8px] border border-border-subtle bg-field p-2.5 text-[11px] text-fg-muted">
+                    <AlertCircle className="h-3.5 w-3.5 shrink-0 mt-0.5 text-fg-muted" />
+                    <span>{adbList?.error ?? t("mobile.adbNotFound")}</span>
+                  </div>
+                ) : adbList.devices.length === 0 ? (
+                  <div className="rounded-[8px] border border-border-subtle bg-field px-3 py-2.5 text-[11px] text-fg-muted">
+                    {t("mobile.adbNone")}
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    {adbList.devices.map((dev) => {
+                      const ready = dev.state === "device";
+                      const hasReverse = dev.reversePorts.includes(proxyPort);
+                      const busy = busyAdbSerial === dev.serial;
+                      return (
+                        <div
+                          key={dev.serial}
+                          className="rounded-[8px] border border-border bg-field p-3 space-y-2.5"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-2">
+                              <span
+                                className={`h-2 w-2 rounded-full ${
+                                  ready ? "bg-success" : "bg-warning"
+                                }`}
+                              />
+                              <span className="font-medium text-fg">
+                                {dev.model ?? dev.device ?? dev.serial}
+                              </span>
+                              <span className="font-mono-code text-[10px] text-fg-muted">
+                                {dev.serial}
+                              </span>
+                              {!ready && (
+                                <span className="rounded-[5px] bg-warning-soft px-1.5 py-0.5 text-[10px] text-warning">
+                                  {dev.state}
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex items-center gap-1.5 text-[10px] font-mono-code">
+                              {hasReverse && (
+                                <span className="rounded-[5px] bg-cyan-soft px-1.5 py-0.5 text-cyan">
+                                  reverse :{proxyPort}
+                                </span>
+                              )}
+                              {dev.currentProxy ? (
+                                <span className="rounded-[5px] bg-success-soft px-1.5 py-0.5 text-success">
+                                  {t("mobile.adbProxySet", { proxy: dev.currentProxy })}
+                                </span>
+                              ) : (
+                                <span className="rounded-[5px] bg-surface-subtle px-1.5 py-0.5 text-fg-muted">
+                                  {t("mobile.adbProxyNone")}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          {ready && (
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => void handleAdbSetUsbProxy(dev.serial, hasReverse)}
+                                className="flex cursor-pointer items-center gap-1 rounded-[6px] bg-accent px-2.5 py-1 text-[11px] font-medium text-accent-fg hover:bg-accent-hover disabled:opacity-50"
+                              >
+                                {busy ? (
+                                  <Loader2 className="h-3 w-3 animate-spin" />
+                                ) : (
+                                  <Usb className="h-3 w-3" />
+                                )}
+                                <span>{t("mobile.adbRouteUsb", { port: proxyPort })}</span>
+                              </button>
+
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => void handleAdbReverse(dev.serial, !hasReverse)}
+                                className="cursor-pointer rounded-[6px] border border-field-border bg-surface-subtle px-2.5 py-1 text-[11px] font-medium text-fg hover:bg-surface-hover disabled:opacity-50"
+                              >
+                                {hasReverse
+                                  ? t("mobile.adbRemoveReverse")
+                                  : t("mobile.adbAddReverse", { port: proxyPort })}
+                              </button>
+
+                              {activeIp && (
+                                <button
+                                  type="button"
+                                  disabled={busy || !listenLan}
+                                  title={
+                                    listenLan
+                                      ? t("mobile.adbSetWifiTitle", { ip: activeIp, port: proxyPort })
+                                      : t("mobile.adbEnableLanHint")
+                                  }
+                                  onClick={() => void handleAdbSetLanProxy(dev.serial)}
+                                  className="cursor-pointer rounded-[6px] border border-field-border bg-surface-subtle px-2.5 py-1 text-[11px] font-medium text-fg hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50"
+                                >
+                                  {t("mobile.adbSetWifiBtn", { ip: activeIp, port: proxyPort })}
+                                  {!listenLan ? t("mobile.adbEnableLanFirstSuffix") : ""}
+                                </button>
+                              )}
+
+                              {dev.currentProxy && (
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => void handleAdbClearProxy(dev.serial)}
+                                  className="cursor-pointer rounded-[6px] border border-danger/25 bg-danger-soft px-2.5 py-1 text-[11px] font-medium text-danger hover:opacity-90 disabled:opacity-50"
+                                >
+                                  {t("mobile.adbClearProxy")}
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {/* Android System CA Export (<hash>.0) */}
+                <div className="border-t border-border-subtle pt-3 flex flex-wrap items-center justify-between gap-2">
+                  <div className="space-y-0.5">
+                    <div className="font-medium text-fg flex items-center gap-1.5">
+                      <CheckCircle2 className="h-3.5 w-3.5 text-cyan" />
+                      <span>
+                        {t("mobile.androidCertTitle", {
+                          filename: androidCertHash?.filename ?? "<hash>.0",
+                        })}
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-fg-muted">
+                      {t("mobile.androidCertDesc")}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={!androidCertHash || exportingAndroidCert}
+                    onClick={() => void handleExportAndroidSystemCert()}
+                    className="flex shrink-0 cursor-pointer items-center gap-1.5 rounded-[6px] border border-field-border bg-field px-2.5 py-1.5 text-[11px] font-medium text-fg shadow-[var(--gp-shadow-low)] hover:bg-surface-hover disabled:opacity-50"
+                  >
+                    {exportingAndroidCert ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <FolderOpen className="h-3 w-3 text-cyan" />
+                    )}
+                    <span>
+                      {t("mobile.androidCertExportBtn", {
+                        filename: androidCertHash?.filename ?? ".0",
+                      })}
+                    </span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </ModalDialog>
+  );
+}

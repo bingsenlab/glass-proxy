@@ -1,0 +1,722 @@
+@import "tailwindcss";
+
+@theme inline {
+  --color-canvas: var(--gp-canvas);
+  --color-surface: var(--gp-surface);
+  --color-surface-subtle: var(--gp-surface-subtle);
+  --color-surface-elevated: var(--gp-surface-elevated);
+  --color-surface-hover: var(--gp-surface-hover);
+  --color-surface-active: var(--gp-surface-active);
+  --color-field: var(--gp-field);
+  --color-glass: var(--gp-glass);
+  --color-border: var(--gp-border);
+  --color-border-subtle: var(--gp-border-subtle);
+  --color-border-strong: var(--gp-border-strong);
+  --color-field-border: var(--gp-field-border);
+  --color-fg: var(--gp-fg);
+  --color-fg-secondary: var(--gp-fg-secondary);
+  --color-fg-muted: var(--gp-fg-muted);
+  --color-accent: var(--gp-accent);
+  --color-accent-hover: var(--gp-accent-hover);
+  --color-accent-fg: var(--gp-accent-fg);
+  --color-accent-soft: var(--gp-accent-soft);
+  --color-success: var(--gp-success);
+  --color-success-soft: var(--gp-success-soft);
+  --color-warning: var(--gp-warning);
+  --color-warning-soft: var(--gp-warning-soft);
+  --color-danger: var(--gp-danger);
+  --color-danger-soft: var(--gp-danger-soft);
+  --color-violet: var(--gp-violet);
+  --color-violet-soft: var(--gp-violet-soft);
+  --color-orange: var(--gp-orange);
+  --color-orange-soft: var(--gp-orange-soft);
+  --color-cyan: var(--gp-cyan);
+  --color-cyan-soft: var(--gp-cyan-soft);
+}
+
+:root {
+  /* Viewport-wide native theme adaptation; overridden via <meta name="color-scheme"> below */
+  color-scheme: light dark;
+
+  /* Frosted Grid typography (offline-safe system fallbacks for desktop Tauri runtime) */
+  --font-sans: "Inter", "Noto Sans SC", -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", "Microsoft YaHei", sans-serif;
+  --font-mono: "IBM Plex Mono", "SF Mono", "JetBrains Mono", Menlo, Monaco, Consolas, monospace;
+
+  /* Density, geometry & motion tokens (Frosted Grid 4-step radius & motion scale) */
+  --gp-row-height: 30px;
+  --gp-code-size: 12px;
+  --gp-toolbar-height: 44px;
+  --gp-radius-sm: 6px;
+  --gp-radius-md: 10px;
+  --gp-radius-lg: 14px;
+  --gp-radius-xl: 18px;
+  --gp-grid-size: 10px;
+  --gp-glass-filter: blur(16px) saturate(1.2);
+  --gp-motion-state: 180ms cubic-bezier(0.22, 1, 0.36, 1);
+  --gp-motion-enter: 200ms cubic-bezier(0.2, 0.8, 0.2, 1);
+
+  /* Tier 1: Frosted Grid Warm-Graphite Light & Dark Palettes (WCAG AA verified) */
+  --gp-canvas-light: #f6f6f3;
+  --gp-canvas-dark: #121311;
+
+  --gp-surface-light: #f1f1ec;
+  --gp-surface-dark: #181916;
+
+  --gp-surface-subtle-light: #ebebe6;
+  --gp-surface-subtle-dark: #1e1f1b;
+
+  --gp-surface-elevated-light: #f5f5f0;
+  --gp-surface-elevated-dark: #1c1d1a;
+
+  --gp-field-light: #f8f8f5;
+  --gp-field-dark: #161714;
+
+  --gp-glass-light: rgba(240, 240, 235, 0.84);
+  --gp-glass-dark: rgba(30, 31, 27, 0.84);
+
+  --gp-glass-soft-light: rgba(235, 235, 229, 0.68);
+  --gp-glass-soft-dark: rgba(34, 35, 31, 0.68);
+
+  /* Frosted Grid ink-wash interaction fills: 4.5% hover, 8.5% active/selected */
+  --gp-surface-hover-light: rgba(29, 30, 27, 0.05);
+  --gp-surface-hover-dark: rgba(233, 232, 225, 0.06);
+
+  --gp-surface-active-light: rgba(29, 30, 27, 0.09);
+  --gp-surface-active-dark: rgba(233, 232, 225, 0.11);
+
+  /* Hairlines & borders */
+  --gp-border-light: rgba(28, 29, 26, 0.12);
+  --gp-border-dark: rgba(255, 255, 255, 0.09);
+
+  --gp-border-subtle-light: rgba(28, 29, 26, 0.07);
+  --gp-border-subtle-dark: rgba(255, 255, 255, 0.06);
+
+  --gp-border-strong-light: rgba(28, 29, 26, 0.24);
+  --gp-border-strong-dark: rgba(255, 255, 255, 0.22);
+
+  --gp-field-border-light: rgba(28, 29, 26, 0.26);
+  --gp-field-border-dark: rgba(255, 255, 255, 0.22);
+
+  --gp-grid-line-light: rgba(28, 29, 26, 0.045);
+  --gp-grid-line-dark: rgba(255, 255, 255, 0.04);
+
+  /* Typography ink ladder */
+  --gp-fg-light: #1b1c19;
+  --gp-fg-dark: #ecebe5;
+
+  --gp-fg-secondary-light: #4e4f4a;
+  --gp-fg-secondary-dark: #b3b4ad;
+
+  --gp-fg-muted-light: #5f605a;
+  --gp-fg-muted-dark: #90918a;
+
+  /* Ink is the sole primary action, selection, and focus color */
+  --gp-accent-light: #1d1e1b;
+  --gp-accent-dark: #e9e8e1;
+
+  --gp-accent-hover-light: #333530;
+  --gp-accent-hover-dark: #d5d4cc;
+
+  --gp-accent-fg-light: #f7f7f3;
+  --gp-accent-fg-dark: #161714;
+
+  --gp-accent-soft-light: rgba(29, 30, 27, 0.08);
+  --gp-accent-soft-dark: rgba(233, 232, 225, 0.10);
+
+  /* Restrained mineral & botanical status/tone tokens (exact Frosted Grid AA values) */
+  --gp-success-light: #3d6a3b;
+  --gp-success-dark: #94ba8f;
+
+  --gp-success-soft-light: rgba(61, 106, 59, 0.10);
+  --gp-success-soft-dark: rgba(148, 186, 143, 0.13);
+
+  --gp-warning-light: #855816;
+  --gp-warning-dark: #d8b066;
+
+  --gp-warning-soft-light: rgba(133, 88, 22, 0.10);
+  --gp-warning-soft-dark: rgba(216, 176, 102, 0.13);
+
+  --gp-danger-light: #a3392d;
+  --gp-danger-dark: #e48a7d;
+
+  --gp-danger-soft-light: rgba(163, 57, 45, 0.10);
+  --gp-danger-soft-dark: rgba(228, 138, 125, 0.13);
+
+  /* tone-lavender */
+  --gp-violet-light: #5a5085;
+  --gp-violet-dark: #bab1e0;
+
+  --gp-violet-soft-light: rgba(90, 80, 133, 0.10);
+  --gp-violet-soft-dark: rgba(186, 177, 224, 0.13);
+
+  /* warm terracotta for 4xx / subtle highlight */
+  --gp-orange-light: #96491e;
+  --gp-orange-dark: #d99a6c;
+
+  --gp-orange-soft-light: rgba(150, 73, 30, 0.10);
+  --gp-orange-soft-dark: rgba(217, 154, 108, 0.13);
+
+  /* tone-slate */
+  --gp-cyan-light: #3f5277;
+  --gp-cyan-dark: #a3b4d6;
+
+  --gp-cyan-soft-light: rgba(63, 82, 119, 0.10);
+  --gp-cyan-soft-dark: rgba(163, 180, 214, 0.13);
+
+  /* Warm-neutral downward-offset shadows & top-edge glass highlights */
+  --gp-shadow-low: 0 1px 2px rgba(24, 24, 18, 0.06);
+
+  --gp-shadow-light: 0 1px 2px rgba(24, 24, 18, 0.03), 0 18px 48px -18px rgba(24, 24, 18, 0.2), 0 2px 64px rgba(24, 24, 18, 0.035);
+  --gp-shadow-dark: 0 1px 2px rgba(0, 0, 0, 0.22), 0 16px 36px -16px rgba(0, 0, 0, 0.58);
+
+  --gp-shadow-chrome-light: 0 1px 2px rgba(24, 24, 18, 0.04), 0 8px 20px -8px rgba(24, 24, 18, 0.12);
+  --gp-shadow-chrome-dark: 0 1px 2px rgba(0, 0, 0, 0.24), 0 8px 20px -8px rgba(0, 0, 0, 0.42);
+
+  --gp-shadow-high-light: 0 4px 10px rgba(24, 24, 18, 0.05), 0 24px 48px -16px rgba(24, 24, 18, 0.22);
+  --gp-shadow-high-dark: 0 4px 10px rgba(0, 0, 0, 0.3), 0 28px 56px -20px rgba(0, 0, 0, 0.65);
+
+  --gp-highlight-light: inset 0 1px 0 rgba(255, 255, 255, 0.68);
+  --gp-highlight-dark: inset 0 1px 0 rgba(255, 255, 255, 0.07);
+
+  --gp-backdrop-light: rgba(24, 24, 18, 0.26);
+  --gp-backdrop-dark: rgba(0, 0, 0, 0.56);
+
+  --gp-scrollbar-thumb-light: rgba(28, 29, 26, 0.24);
+  --gp-scrollbar-thumb-dark: rgba(236, 235, 229, 0.22);
+
+  /* Tier 2: Semantic tokens (light defaults) */
+  --gp-canvas: var(--gp-canvas-light);
+  --gp-surface: var(--gp-surface-light);
+  --gp-surface-subtle: var(--gp-surface-subtle-light);
+  --gp-surface-elevated: var(--gp-surface-elevated-light);
+  --gp-field: var(--gp-field-light);
+  --gp-glass: var(--gp-glass-light);
+  --gp-glass-soft: var(--gp-glass-soft-light);
+  --gp-surface-hover: var(--gp-surface-hover-light);
+  --gp-surface-active: var(--gp-surface-active-light);
+  --gp-border: var(--gp-border-light);
+  --gp-border-subtle: var(--gp-border-subtle-light);
+  --gp-border-strong: var(--gp-border-strong-light);
+  --gp-field-border: var(--gp-field-border-light);
+  --gp-grid-line: var(--gp-grid-line-light);
+  --gp-fg: var(--gp-fg-light);
+  --gp-fg-secondary: var(--gp-fg-secondary-light);
+  --gp-fg-muted: var(--gp-fg-muted-light);
+  --gp-accent: var(--gp-accent-light);
+  --gp-accent-hover: var(--gp-accent-hover-light);
+  --gp-accent-fg: var(--gp-accent-fg-light);
+  --gp-accent-soft: var(--gp-accent-soft-light);
+  --gp-success: var(--gp-success-light);
+  --gp-success-soft: var(--gp-success-soft-light);
+  --gp-warning: var(--gp-warning-light);
+  --gp-warning-soft: var(--gp-warning-soft-light);
+  --gp-danger: var(--gp-danger-light);
+  --gp-danger-soft: var(--gp-danger-soft-light);
+  --gp-violet: var(--gp-violet-light);
+  --gp-violet-soft: var(--gp-violet-soft-light);
+  --gp-orange: var(--gp-orange-light);
+  --gp-orange-soft: var(--gp-orange-soft-light);
+  --gp-cyan: var(--gp-cyan-light);
+  --gp-cyan-soft: var(--gp-cyan-soft-light);
+  --gp-shadow: var(--gp-shadow-light);
+  --gp-shadow-chrome: var(--gp-shadow-chrome-light);
+  --gp-shadow-high: var(--gp-shadow-high-light);
+  --gp-highlight: var(--gp-highlight-light);
+  --gp-backdrop: var(--gp-backdrop-light);
+  --gp-scrollbar-thumb: var(--gp-scrollbar-thumb-light);
+
+  /* System dark fallback (also updates non-color shadow/highlight tokens) */
+  @media (prefers-color-scheme: dark) {
+    --gp-canvas: var(--gp-canvas-dark);
+    --gp-surface: var(--gp-surface-dark);
+    --gp-surface-subtle: var(--gp-surface-subtle-dark);
+    --gp-surface-elevated: var(--gp-surface-elevated-dark);
+    --gp-field: var(--gp-field-dark);
+    --gp-glass: var(--gp-glass-dark);
+    --gp-glass-soft: var(--gp-glass-soft-dark);
+    --gp-surface-hover: var(--gp-surface-hover-dark);
+    --gp-surface-active: var(--gp-surface-active-dark);
+    --gp-border: var(--gp-border-dark);
+    --gp-border-subtle: var(--gp-border-subtle-dark);
+    --gp-border-strong: var(--gp-border-strong-dark);
+    --gp-field-border: var(--gp-field-border-dark);
+    --gp-grid-line: var(--gp-grid-line-dark);
+    --gp-fg: var(--gp-fg-dark);
+    --gp-fg-secondary: var(--gp-fg-secondary-dark);
+    --gp-fg-muted: var(--gp-fg-muted-dark);
+    --gp-accent: var(--gp-accent-dark);
+    --gp-accent-hover: var(--gp-accent-hover-dark);
+    --gp-accent-fg: var(--gp-accent-fg-dark);
+    --gp-accent-soft: var(--gp-accent-soft-dark);
+    --gp-success: var(--gp-success-dark);
+    --gp-success-soft: var(--gp-success-soft-dark);
+    --gp-warning: var(--gp-warning-dark);
+    --gp-warning-soft: var(--gp-warning-soft-dark);
+    --gp-danger: var(--gp-danger-dark);
+    --gp-danger-soft: var(--gp-danger-soft-dark);
+    --gp-violet: var(--gp-violet-dark);
+    --gp-violet-soft: var(--gp-violet-soft-dark);
+    --gp-orange: var(--gp-orange-dark);
+    --gp-orange-soft: var(--gp-orange-soft-dark);
+    --gp-cyan: var(--gp-cyan-dark);
+    --gp-cyan-soft: var(--gp-cyan-soft-dark);
+    --gp-shadow: var(--gp-shadow-dark);
+    --gp-shadow-chrome: var(--gp-shadow-chrome-dark);
+    --gp-shadow-high: var(--gp-shadow-high-dark);
+    --gp-highlight: var(--gp-highlight-dark);
+    --gp-backdrop: var(--gp-backdrop-dark);
+    --gp-scrollbar-thumb: var(--gp-scrollbar-thumb-dark);
+  }
+
+  /* Modern engines: light-dark() responds dynamically to computed color-scheme */
+  @supports (color: light-dark(white, black)) {
+    --gp-canvas: light-dark(var(--gp-canvas-light), var(--gp-canvas-dark));
+    --gp-surface: light-dark(var(--gp-surface-light), var(--gp-surface-dark));
+    --gp-surface-subtle: light-dark(var(--gp-surface-subtle-light), var(--gp-surface-subtle-dark));
+    --gp-surface-elevated: light-dark(var(--gp-surface-elevated-light), var(--gp-surface-elevated-dark));
+    --gp-field: light-dark(var(--gp-field-light), var(--gp-field-dark));
+    --gp-glass: light-dark(var(--gp-glass-light), var(--gp-glass-dark));
+    --gp-glass-soft: light-dark(var(--gp-glass-soft-light), var(--gp-glass-soft-dark));
+    --gp-surface-hover: light-dark(var(--gp-surface-hover-light), var(--gp-surface-hover-dark));
+    --gp-surface-active: light-dark(var(--gp-surface-active-light), var(--gp-surface-active-dark));
+    --gp-border: light-dark(var(--gp-border-light), var(--gp-border-dark));
+    --gp-border-subtle: light-dark(var(--gp-border-subtle-light), var(--gp-border-subtle-dark));
+    --gp-border-strong: light-dark(var(--gp-border-strong-light), var(--gp-border-strong-dark));
+    --gp-field-border: light-dark(var(--gp-field-border-light), var(--gp-field-border-dark));
+    --gp-grid-line: light-dark(var(--gp-grid-line-light), var(--gp-grid-line-dark));
+    --gp-fg: light-dark(var(--gp-fg-light), var(--gp-fg-dark));
+    --gp-fg-secondary: light-dark(var(--gp-fg-secondary-light), var(--gp-fg-secondary-dark));
+    --gp-fg-muted: light-dark(var(--gp-fg-muted-light), var(--gp-fg-muted-dark));
+    --gp-accent: light-dark(var(--gp-accent-light), var(--gp-accent-dark));
+    --gp-accent-hover: light-dark(var(--gp-accent-hover-light), var(--gp-accent-hover-dark));
+    --gp-accent-fg: light-dark(var(--gp-accent-fg-light), var(--gp-accent-fg-dark));
+    --gp-accent-soft: light-dark(var(--gp-accent-soft-light), var(--gp-accent-soft-dark));
+    --gp-success: light-dark(var(--gp-success-light), var(--gp-success-dark));
+    --gp-success-soft: light-dark(var(--gp-success-soft-light), var(--gp-success-soft-dark));
+    --gp-warning: light-dark(var(--gp-warning-light), var(--gp-warning-dark));
+    --gp-warning-soft: light-dark(var(--gp-warning-soft-light), var(--gp-warning-soft-dark));
+    --gp-danger: light-dark(var(--gp-danger-light), var(--gp-danger-dark));
+    --gp-danger-soft: light-dark(var(--gp-danger-soft-light), var(--gp-danger-soft-dark));
+    --gp-violet: light-dark(var(--gp-violet-light), var(--gp-violet-dark));
+    --gp-violet-soft: light-dark(var(--gp-violet-soft-light), var(--gp-violet-soft-dark));
+    --gp-orange: light-dark(var(--gp-orange-light), var(--gp-orange-dark));
+    --gp-orange-soft: light-dark(var(--gp-orange-soft-light), var(--gp-orange-soft-dark));
+    --gp-cyan: light-dark(var(--gp-cyan-light), var(--gp-cyan-dark));
+    --gp-cyan-soft: light-dark(var(--gp-cyan-soft-light), var(--gp-cyan-soft-dark));
+    --gp-backdrop: light-dark(var(--gp-backdrop-light), var(--gp-backdrop-dark));
+    --gp-scrollbar-thumb: light-dark(var(--gp-scrollbar-thumb-light), var(--gp-scrollbar-thumb-dark));
+  }
+
+  /* Map <meta name="color-scheme"> back to CSS color-scheme & non-color shadows/highlights */
+  &:has(> head > meta[name="color-scheme"][content="dark"]) {
+    color-scheme: dark;
+    --gp-shadow: var(--gp-shadow-dark);
+    --gp-shadow-chrome: var(--gp-shadow-chrome-dark);
+    --gp-shadow-high: var(--gp-shadow-high-dark);
+    --gp-highlight: var(--gp-highlight-dark);
+  }
+
+  &:has(> head > meta[name="color-scheme"][content="light"]) {
+    color-scheme: light;
+    --gp-shadow: var(--gp-shadow-light);
+    --gp-shadow-chrome: var(--gp-shadow-chrome-light);
+    --gp-shadow-high: var(--gp-shadow-high-light);
+    --gp-highlight: var(--gp-highlight-light);
+  }
+
+  /* Native browser UI theming (never animate scrollbar-color due to WebKit flicker bug) */
+  accent-color: var(--gp-accent);
+  scrollbar-color: var(--gp-scrollbar-thumb) transparent;
+}
+
+:root[data-density="compact"] {
+  --gp-row-height: 26px;
+}
+
+:root[data-density="comfortable"] {
+  --gp-row-height: 36px;
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  :root {
+    --gp-glass: var(--gp-surface-elevated);
+    --gp-glass-soft: var(--gp-surface);
+    --gp-glass-filter: none;
+  }
+}
+
+@media (forced-colors: active) {
+  :root {
+    --gp-canvas: Canvas;
+    --gp-surface: Canvas;
+    --gp-surface-subtle: Canvas;
+    --gp-surface-elevated: Canvas;
+    --gp-field: Canvas;
+    --gp-glass: Canvas;
+    --gp-fg: CanvasText;
+    --gp-fg-secondary: CanvasText;
+    --gp-fg-muted: GrayText;
+    --gp-border: ButtonBorder;
+    --gp-border-strong: ButtonText;
+    --gp-accent: Highlight;
+    --gp-accent-fg: HighlightText;
+  }
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    font-family: var(--font-sans);
+    background-color: var(--gp-canvas);
+    color: var(--gp-fg);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  ::selection {
+    background-color: color-mix(in oklab, var(--gp-accent) 18%, transparent);
+    color: var(--gp-fg);
+  }
+
+  /* Frosted Grid focus ring: 1.5px ink ring with 2px offset (keyboard-only) */
+  :where(button, a, input, select, textarea, summary, [tabindex]):focus-visible {
+    outline: 1.5px solid var(--gp-accent);
+    outline-offset: 2px;
+  }
+}
+
+/* Legacy WebKit scrollbar fallback only when standard scrollbar-color is unsupported */
+@supports not (scrollbar-color: auto) {
+  html,
+  body,
+  div,
+  aside,
+  main,
+  pre,
+  textarea {
+    scrollbar-width: auto;
+  }
+
+  ::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: var(--gp-scrollbar-thumb);
+    border-radius: 4px;
+  }
+}
+
+/*
+ * Component primitives live strictly inside @layer components so Tailwind v4
+ * utility classes (p-*, px-*, py-*, rounded-*, w-*, etc.) ALWAYS win cleanly.
+ */
+@layer components {
+  .font-mono-code {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Frosted Grid 10px hairline grid paper backdrop (used on empty workspace / onboarding canvas) */
+  .gp-grid-paper {
+    background-color: var(--gp-canvas);
+    background-image:
+      linear-gradient(to right, var(--gp-grid-line) 1px, transparent 1px),
+      linear-gradient(to bottom, var(--gp-grid-line) 1px, transparent 1px);
+    background-size: var(--gp-grid-size) var(--gp-grid-size);
+    background-position: -0.5px -0.5px;
+  }
+
+  /* Frosted Glass Panel (14px radius, hairline border, soft downward shadow, top inner sheen) */
+  .gp-glass-panel {
+    background-color: var(--gp-glass-soft);
+    -webkit-backdrop-filter: var(--gp-glass-filter);
+    backdrop-filter: var(--gp-glass-filter);
+    border: 1px solid var(--gp-border);
+    border-radius: var(--gp-radius-lg);
+    box-shadow: var(--gp-shadow), var(--gp-highlight);
+  }
+
+  /* Frosted Glass Floating Menu (Context Menu / Toast) */
+  .gp-glass-floating {
+    background-color: var(--gp-glass);
+    -webkit-backdrop-filter: var(--gp-glass-filter);
+    backdrop-filter: var(--gp-glass-filter);
+    border: 1px solid var(--gp-border);
+    box-shadow: var(--gp-shadow-high), var(--gp-highlight);
+  }
+
+  /* Frosted Grid Paper Halo for text sitting directly on the 10px hairline grid */
+  .gp-paper-halo {
+    text-shadow:
+      0 0 1px var(--gp-canvas),
+      0 0 4px var(--gp-canvas),
+      0 0 10px var(--gp-canvas);
+  }
+
+  /* Frosted Grid Keycap (10px mono, 4px radius, hairline border) */
+  .gp-kbd {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 4px;
+    border: 1px solid var(--gp-border);
+    background-color: var(--gp-field);
+    padding: 1px 5px;
+    font-family: var(--font-mono);
+    font-size: 10px;
+    line-height: 1.4;
+    color: var(--gp-fg-muted);
+    box-shadow: var(--gp-shadow-low);
+  }
+
+  /* Native <dialog> top-layer modal: Frosted Grid 18px radius, warm-graphite surface, shadow-high */
+  dialog.gp-dialog {
+    margin: auto;
+    padding: 0;
+    border: 1px solid var(--gp-border);
+    border-radius: var(--gp-radius-xl);
+    background-color: var(--gp-surface-elevated);
+    color: var(--gp-fg);
+    box-shadow: var(--gp-shadow-high), var(--gp-highlight);
+    max-height: calc(100dvh - 2.5rem);
+    max-width: calc(100vw - 2.5rem);
+    overflow: hidden;
+    opacity: 0;
+    transition-property: opacity, transform, display, overlay;
+    transition-duration: 0.2s;
+    transition-timing-function: cubic-bezier(0.2, 0.8, 0.2, 1);
+    transition-behavior: allow-discrete;
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    dialog.gp-dialog {
+      transform: translateY(8px) scale(0.985);
+    }
+  }
+
+  dialog.gp-dialog[open] {
+    display: flex;
+    flex-direction: column;
+  }
+
+  dialog.gp-dialog:modal {
+    overscroll-behavior: contain;
+  }
+
+  dialog.gp-dialog::backdrop {
+    background-color: transparent;
+    overflow: hidden;
+    overscroll-behavior: contain;
+    transition-property: background-color, backdrop-filter, display, overlay;
+    transition-duration: 0.2s;
+    transition-timing-function: cubic-bezier(0.2, 0.8, 0.2, 1);
+    transition-behavior: allow-discrete;
+  }
+
+  dialog.gp-dialog[open]:where(:not([data-closing])) {
+    opacity: 1;
+
+    @starting-style {
+      opacity: 0;
+    }
+
+    @media (prefers-reduced-motion: no-preference) {
+      transform: translateY(0) scale(1);
+
+      @starting-style {
+        transform: translateY(8px) scale(0.985);
+      }
+    }
+
+    &::backdrop {
+      background-color: var(--gp-backdrop);
+      -webkit-backdrop-filter: blur(4px);
+      backdrop-filter: blur(4px);
+
+      @starting-style {
+        background-color: transparent;
+      }
+    }
+  }
+
+  /* Native [popover] top-layer panel: Frosted Glass 14px radius, clean breathing room, never overrides p-* */
+  [popover].gp-popover {
+    border: 1px solid var(--gp-border);
+    border-radius: var(--gp-radius-lg);
+    background-color: var(--gp-glass);
+    -webkit-backdrop-filter: var(--gp-glass-filter);
+    backdrop-filter: var(--gp-glass-filter);
+    color: var(--gp-fg);
+    box-shadow: var(--gp-shadow-high), var(--gp-highlight);
+    max-height: calc(100dvh - 68px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    opacity: 0;
+    transition-property: opacity, transform, display, overlay;
+    transition-duration: 0.16s;
+    transition-timing-function: cubic-bezier(0.2, 0.8, 0.2, 1);
+    transition-behavior: allow-discrete;
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    [popover].gp-popover {
+      transform: translateY(-4px) scale(0.985);
+    }
+  }
+
+  [popover].gp-popover:where(:popover-open, .\:popover-open):where(:not([data-closing])) {
+    opacity: 1;
+
+    @starting-style {
+      opacity: 0;
+    }
+
+    @media (prefers-reduced-motion: no-preference) {
+      transform: translateY(0) scale(1);
+
+      @starting-style {
+        transform: translateY(-4px) scale(0.985);
+      }
+    }
+  }
+
+  @supports (position-area: block-end) {
+    [popover].gp-popover.gp-popover-start {
+      inset: auto;
+      margin: 8px 0 0 0;
+      position-area: block-end span-inline-end;
+      position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
+    }
+
+    [popover].gp-popover.gp-popover-end {
+      inset: auto;
+      margin: 8px 0 0 0;
+      position-area: block-end span-inline-start;
+      position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
+    }
+  }
+
+  @supports not (position-area: block-end) {
+    [popover].gp-popover {
+      position: fixed;
+      inset: auto;
+      margin: 0;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    dialog.gp-dialog,
+    dialog.gp-dialog::backdrop,
+    [popover].gp-popover {
+      transition-duration: 0.01s;
+    }
+  }
+
+  /* Native HTML switch control: warm-graphite track & crisp ink active state */
+  input.gp-switch[type="checkbox"] {
+    appearance: none;
+    -webkit-appearance: none;
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    width: 34px;
+    height: 20px;
+    flex-shrink: 0;
+    margin: 0;
+    border-radius: 9999px;
+    border: 1px solid var(--gp-border-strong);
+    background-color: var(--gp-surface-subtle);
+    cursor: pointer;
+    transition:
+      background-color var(--gp-motion-state),
+      border-color var(--gp-motion-state);
+  }
+
+  input.gp-switch[type="checkbox"]::after {
+    content: "";
+    position: absolute;
+    inset-inline-start: 2px;
+    width: 14px;
+    height: 14px;
+    border-radius: 9999px;
+    background-color: var(--gp-fg-muted);
+    box-shadow: var(--gp-shadow-low);
+    transition:
+      transform var(--gp-motion-state),
+      background-color var(--gp-motion-state);
+  }
+
+  input.gp-switch[type="checkbox"]:checked {
+    background-color: var(--gp-accent);
+    border-color: var(--gp-accent);
+  }
+
+  input.gp-switch[type="checkbox"]:checked::after {
+    transform: translateX(14px);
+    background-color: var(--gp-accent-fg);
+  }
+
+  input.gp-switch[type="checkbox"]:disabled {
+    opacity: 0.42;
+    cursor: not-allowed;
+  }
+
+  /* Form validation: Frosted Grid error border + soft 3px 16% outer halo */
+  input.gp-field:user-invalid,
+  textarea.gp-field:user-invalid,
+  select.gp-field:user-invalid {
+    border-color: var(--gp-danger);
+    box-shadow: 0 0 0 3px color-mix(in oklab, var(--gp-danger) 16%, transparent);
+  }
+
+  /* Container queries for adaptive FlowTable & FlowInspector panes */
+  .gp-table-container {
+    container-type: inline-size;
+  }
+
+  .gp-inspector-container {
+    container-type: inline-size;
+  }
+
+  .gp-flow-grid {
+    display: grid;
+    grid-template-columns: 48px 66px 76px 56px minmax(150px, 1.15fr) minmax(200px, 2fr) 74px 74px 86px 72px;
+  }
+
+  @container (max-width: 780px) {
+    .gp-flow-grid {
+      grid-template-columns: 44px 62px 72px 54px minmax(130px, 1.1fr) minmax(150px, 2fr) 68px 68px;
+    }
+    .gp-col-type,
+    .gp-col-time {
+      display: none;
+    }
+  }
+
+  @container (max-width: 580px) {
+    .gp-flow-grid {
+      grid-template-columns: 42px 58px 68px minmax(110px, 1fr) minmax(120px, 1.8fr) 64px;
+    }
+    .gp-col-proto,
+    .gp-col-size,
+    .gp-col-type,
+    .gp-col-time {
+      display: none;
+    }
+  }
+
+  @container (max-width: 540px) {
+    .gp-inspector-action-label {
+      display: none;
+    }
+  }
+}

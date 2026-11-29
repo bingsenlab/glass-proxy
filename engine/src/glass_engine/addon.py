@@ -1,0 +1,1638 @@
+"""Core mitmproxy addon capturing HTTP/HTTPS, WebSocket, and streaming SSE traffic."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import ipaddress
+import socket
+import sys
+import time
+import uuid
+import zlib
+from pathlib import Path
+from typing import Any, Callable
+
+import brotli
+from mitmproxy import flow as mitm_flow
+from mitmproxy import http, tls
+from mitmproxy.proxy import layer, layers, server_hooks
+from mitmproxy.proxy.layers import http as http_layer
+
+if sys.version_info >= (3, 14):
+    from compression import zstd as _zstd  # type: ignore[import-not-found]
+else:
+    from backports import zstd as _zstd
+
+# Non-HTTP/HTTPS binary/server-first protocol ports that must bypass HTTP/TLS sniffing as raw TCP
+RAW_TCP_PASSTHROUGH_PORTS = frozenset({
+    22,     # SSH / git+ssh
+    25,     # SMTP
+    53,     # DNS
+    465,    # SMTPS
+    587,    # SMTP submission
+    993,    # IMAPS
+    995,    # POP3S
+    3306,   # MySQL
+    5432,   # PostgreSQL
+    6379,   # Redis
+    27017,  # MongoDB
+})
+
+from .breakpoints import BreakpointManager
+from .config import PREVIEW_CHAR_LIMIT
+from .control.ws_hub import WsHub
+from .host_mapping import HostMappingStore
+from .network_profile import NetworkProfileStore
+from .onboarding import (
+    ONBOARDING_HOSTS,
+    build_ios_mobileconfig,
+    compute_android_subject_hash_old,
+    render_onboarding_html,
+)
+from .rewrite_rules import RewriteRuleStore, compute_remote_target_url
+from .sse_parser import SSEParser
+from .ssl_rules import SslRuleStore
+from .storage.writer import StorageWriter, _sanitize_opt_text, _sanitize_text
+
+
+_MAX_DECODED_BODY_BYTES = 10 * 1024 * 1024  # 10 MiB decompression cap
+_MAX_BUFFERED_RULE_REQUEST_BYTES = 25 * 1024 * 1024  # 25 MiB safety cap for Map Local / Request Breakpoint uploads
+
+
+def _install_per_flow_stream_guard() -> None:
+    """Allow GlassAddon to hold specific Map Local / Breakpoint uploads out of upstream streaming.
+
+    mitmproxy's built-in `HttpStream.check_body_size` re-checks `stream_large_bodies` on every
+    `RequestData` chunk and immediately begins streaming to the original upstream once buffered bytes
+    exceed 5 MiB. Marking a matched flow with `flow.metadata["glass_no_request_stream"] = True` keeps
+    the upload buffered locally (capped at 25 MiB) so zero bytes ever reach the original upstream.
+    """
+    orig = http_layer.HttpStream.check_body_size
+    if getattr(orig, "_glass_guarded", False):
+        return
+
+    def _guarded_check_body_size(self: Any, request: bool) -> Any:
+        flow_obj = getattr(self, "flow", None)
+        if request and flow_obj is not None and flow_obj.metadata.get("glass_no_request_stream"):
+            buf_len = len(getattr(self, "request_body_buf", b""))
+            if buf_len > _MAX_BUFFERED_RULE_REQUEST_BYTES:
+                err_msg = (
+                    f"Request body exceeds GlassProxy buffered rule limit "
+                    f"({_MAX_BUFFERED_RULE_REQUEST_BYTES // (1024 * 1024)} MiB)."
+                )
+                flow_obj.error = mitm_flow.Error(err_msg)
+                yield http_layer.HttpErrorHook(flow_obj)
+                yield http_layer.SendHttp(
+                    http_layer.ResponseProtocolError(
+                        self.stream_id, err_msg, http_layer.ErrorCode.REQUEST_TOO_LARGE
+                    ),
+                    self.context.client,
+                )
+                self.client_state = self.state_errored
+                flow_obj.live = False
+                return True
+            return False
+        return (yield from orig(self, request))
+
+    _guarded_check_body_size._glass_guarded = True  # type: ignore[attr-defined]
+    http_layer.HttpStream.check_body_size = _guarded_check_body_size  # type: ignore[method-assign]
+
+
+def _is_loopback_or_unspecified_ip(raw_ip: str) -> bool:
+    cleaned = raw_ip.strip().strip("[]").split("%", 1)[0]
+    if not cleaned:
+        return False
+    try:
+        addr = ipaddress.ip_address(cleaned)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return addr.is_loopback or addr.is_unspecified
+
+
+def _decompress_zlib_bounded(
+    raw: bytes,
+    *,
+    wbits: int,
+    max_bytes: int,
+    multi_member: bool,
+) -> tuple[bytes, bool]:
+    out_chunks: list[bytes] = []
+    total = 0
+    truncated = False
+    remaining = raw
+    while remaining:
+        decomp = zlib.decompressobj(wbits)
+        pos = 0
+        while pos < len(remaining):
+            if total >= max_bytes:
+                truncated = True
+                break
+            budget = (max_bytes - total) + 1
+            slice_end = min(pos + 65536, len(remaining))
+            chunk = decomp.decompress(remaining[pos:slice_end], budget)
+            pos = slice_end
+            if chunk:
+                if total + len(chunk) > max_bytes:
+                    out_chunks.append(chunk[: max_bytes - total])
+                    total = max_bytes
+                    truncated = True
+                    break
+                out_chunks.append(chunk)
+                total += len(chunk)
+            if decomp.unconsumed_tail:
+                truncated = True
+                break
+            if decomp.eof:
+                remaining = decomp.unused_data + remaining[pos:]
+                break
+        else:
+            if not truncated:
+                budget = (max_bytes - total) + 1
+                tail = decomp.flush(budget)
+                if tail:
+                    if total + len(tail) > max_bytes:
+                        out_chunks.append(tail[: max_bytes - total])
+                        total = max_bytes
+                        truncated = True
+                    else:
+                        out_chunks.append(tail)
+                        total += len(tail)
+            if not truncated and not decomp.eof:
+                raise zlib.error("Truncated compressed stream before EOF")
+            remaining = decomp.unused_data if (not truncated and decomp.eof) else b""
+
+        if truncated or not multi_member:
+            break
+        if remaining and not remaining.startswith(b"\x1f\x8b"):
+            break
+    return b"".join(out_chunks), truncated
+
+
+def _decompress_brotli_bounded(raw: bytes, *, max_bytes: int) -> tuple[bytes, bool]:
+    decomp = brotli.Decompressor()
+    out_chunks: list[bytes] = []
+    total = 0
+    truncated = False
+    pos = 0
+    step = 65536
+    while True:
+        if total >= max_bytes:
+            if not decomp.is_finished():
+                truncated = True
+            break
+        limit = min(65536, (max_bytes - total) + 1)
+        if decomp.can_accept_more_data() and pos < len(raw):
+            slice_end = min(pos + step, len(raw))
+            chunk = decomp.process(raw[pos:slice_end], limit)
+            pos = slice_end
+        else:
+            chunk = decomp.process(b"", limit)
+        if chunk:
+            if total + len(chunk) > max_bytes:
+                out_chunks.append(chunk[: max_bytes - total])
+                total = max_bytes
+                truncated = True
+                break
+            out_chunks.append(chunk)
+            total += len(chunk)
+        if decomp.is_finished():
+            break
+        if not chunk and pos >= len(raw) and decomp.can_accept_more_data():
+            raise ValueError("Truncated brotli stream before finish")
+    return b"".join(out_chunks), truncated
+
+
+def _decompress_zstd_bounded(raw: bytes, *, max_bytes: int) -> tuple[bytes, bool]:
+    out_chunks: list[bytes] = []
+    total = 0
+    truncated = False
+    remaining = raw
+    while remaining:
+        decomp = _zstd.ZstdDecompressor()
+        pos = 0
+        while True:
+            if total >= max_bytes:
+                if not decomp.eof or pos < len(remaining) or decomp.unused_data:
+                    truncated = True
+                break
+            budget = (max_bytes - total) + 1
+            if decomp.needs_input:
+                if pos >= len(remaining):
+                    if not decomp.eof:
+                        raise ValueError("Truncated zstd stream before EOF")
+                    break
+                slice_end = min(pos + 65536, len(remaining))
+                chunk = decomp.decompress(remaining[pos:slice_end], max_length=budget)
+                pos = slice_end
+            else:
+                chunk = decomp.decompress(b"", max_length=budget)
+            if chunk:
+                if total + len(chunk) > max_bytes:
+                    out_chunks.append(chunk[: max_bytes - total])
+                    total = max_bytes
+                    truncated = True
+                    break
+                out_chunks.append(chunk)
+                total += len(chunk)
+            if decomp.eof:
+                remaining = decomp.unused_data + remaining[pos:]
+                break
+        if truncated:
+            break
+        if pos >= len(remaining) and not decomp.eof:
+            break
+    return b"".join(out_chunks), truncated
+
+
+def _decode_single_encoding_bounded(raw: bytes, enc: str, max_bytes: int) -> tuple[bytes, bool]:
+    if enc in ("", "identity"):
+        if len(raw) > max_bytes:
+            return raw[:max_bytes], True
+        return raw, False
+    if enc in ("gzip", "x-gzip"):
+        return _decompress_zlib_bounded(raw, wbits=16 + zlib.MAX_WBITS, max_bytes=max_bytes, multi_member=True)
+    if enc == "deflate":
+        try:
+            return _decompress_zlib_bounded(raw, wbits=zlib.MAX_WBITS, max_bytes=max_bytes, multi_member=False)
+        except zlib.error:
+            return _decompress_zlib_bounded(raw, wbits=-zlib.MAX_WBITS, max_bytes=max_bytes, multi_member=False)
+    if enc == "br":
+        return _decompress_brotli_bounded(raw, max_bytes=max_bytes)
+    if enc == "zstd":
+        return _decompress_zstd_bounded(raw, max_bytes=max_bytes)
+    # Unknown encoding: return bounded raw bytes and flag truncated so callers never misinterpret as decoded plaintext.
+    return raw[:max_bytes], True
+
+
+def _strip_bodyless_response(resp: http.Response, *, request_method: str) -> None:
+    """Enforce RFC 9110 no-body semantics AFTER Content-Encoding has run in Response.make.
+
+    - 204 / 304 / 1xx carry zero raw_content bytes; 204 & 1xx also drop Content-Length / Transfer-Encoding.
+    - HEAD carries zero raw_content bytes while preserving the encoded GET Content-Length header.
+    """
+    status_code = resp.status_code
+    if status_code in (204, 304) or (100 <= status_code < 200):
+        resp.raw_content = b""
+        if status_code == 204 or (100 <= status_code < 200):
+            resp.headers.pop("content-length", None)
+            resp.headers.pop("transfer-encoding", None)
+    elif request_method.upper() == "HEAD":
+        resp.raw_content = b""
+
+
+def _extract_headers(headers: http.Headers, *, strip_proxy_auth: bool = False) -> list[list[str]]:
+    if strip_proxy_auth:
+        return [[k, v] for k, v in headers.items(multi=True) if k.lower() != "proxy-authorization"]
+    return [[k, v] for k, v in headers.items(multi=True)]
+
+
+def _is_strict_binary(data: bytes) -> bool:
+    if not data:
+        return False
+    if b"\x00" in data:
+        return True
+    try:
+        data.decode("utf-8", errors="strict")
+        return False
+    except UnicodeDecodeError:
+        return True
+
+
+def _normalize_ct(headers: http.Headers) -> str | None:
+    ct = headers.get("content-type")
+    if not ct:
+        return None
+    return ct.strip()
+
+
+def _is_sse_content_type(content_type: str | None) -> bool:
+    if not content_type:
+        return False
+    return "text/event-stream" in content_type.lower()
+
+
+def _client_ip(flow: http.HTTPFlow) -> str:
+    peer = flow.client_conn.peername
+    if peer and len(peer) >= 1:
+        raw = str(peer[0])
+        if raw.startswith("::ffff:"):
+            return raw[len("::ffff:") :]
+        return raw
+    return "127.0.0.1"
+
+
+def _server_ip(flow: http.HTTPFlow) -> str | None:
+    ip = flow.server_conn.ip_address or flow.server_conn.address
+    if ip and len(ip) >= 1:
+        return str(ip[0])
+    return None
+
+
+def _tls_info(flow: http.HTTPFlow) -> tuple[str | None, str | None]:
+    conn = flow.server_conn
+    tls_ver = conn.tls_version
+    alpn_raw = conn.alpn
+    alpn = alpn_raw.decode("ascii", errors="replace") if isinstance(alpn_raw, bytes) else alpn_raw
+    return tls_ver, alpn
+
+
+def _classify_tls_error(message: str) -> str | None:
+    low = message.lower()
+    if any(k in low for k in ("unknown ca", "certificate unknown", "bad certificate", "untrusted")):
+        return "untrusted_ca"
+    if any(k in low for k in ("pinning", "tlsv1 alert", "alert handshake failure", "eof occurred in violation")):
+        return "ssl_pinning"
+    if any(k in low for k in ("tls", "ssl", "handshake", "certificate")):
+        return "protocol_error"
+    return None
+
+
+def _safe_decode_body(message: http.Message) -> tuple[bytes, int, str | None, bool]:
+    raw = message.raw_content
+    if raw is None:
+        return b"", 0, message.headers.get("content-encoding"), False
+    raw_len = len(raw)
+    encoding = message.headers.get("content-encoding")
+    enc_parts = [p.strip().lower() for p in (encoding or "").split(",") if p.strip()]
+    if not enc_parts or enc_parts == ["identity"]:
+        if raw_len > _MAX_DECODED_BODY_BYTES:
+            return raw[:_MAX_DECODED_BODY_BYTES], raw_len, encoding, True
+        return raw, raw_len, encoding, False
+
+    current = raw
+    was_truncated = False
+    try:
+        # HTTP Content-Encoding chains are decoded in reverse application order.
+        for enc in reversed(enc_parts):
+            current, step_trunc = _decode_single_encoding_bounded(current, enc, _MAX_DECODED_BODY_BYTES)
+            if step_trunc:
+                was_truncated = True
+                break
+        return current, raw_len, encoding, was_truncated
+    except Exception:  # noqa: BLE001
+        # Corrupt or unsupported compressed payload: never allocate unbounded via message.get_content();
+        # return bounded raw bytes marked truncated so replay/breakpoint will not corrupt or mis-decode it.
+        return raw[:_MAX_DECODED_BODY_BYTES], raw_len, encoding, True
+
+
+def _content_length_hint(headers: http.Headers) -> int:
+    val = headers.get("content-length")
+    if val and val.isdigit():
+        return int(val)
+    return 0
+
+
+class GlassAddon:
+    """mitmproxy addon bridging network traffic to SQLite WAL storage and WebSocket hub."""
+
+    def __init__(
+        self,
+        *,
+        session_id: str,
+        writer: StorageWriter,
+        ws_hub: WsHub,
+        ssl_rules: SslRuleStore | None = None,
+        rewrite_rules: RewriteRuleStore | None = None,
+        breakpoints: BreakpointManager | None = None,
+        host_mapping: HostMappingStore | None = None,
+        network_profile: NetworkProfileStore | None = None,
+        certs_dir: Path | None = None,
+        get_proxy_port: Callable[[], int] | None = None,
+        control_port: int = 0,
+        on_running: Callable[[], None] | None = None,
+    ) -> None:
+        self.session_id = session_id
+        self.writer = writer
+        self.ws_hub = ws_hub
+        self.ssl_rules = ssl_rules
+        self.rewrite_rules = rewrite_rules
+        self.breakpoints = breakpoints
+        self.host_mapping = host_mapping
+        self.network_profile = network_profile
+        self._certs_dir = certs_dir
+        self._get_proxy_port = get_proxy_port
+        self._control_port = control_port
+        self.recording = True
+        self._on_running = on_running
+        self._flow_seq: dict[str, int] = {}
+        self._flow_event_seq: dict[str, int] = {}
+        self._sse_states: dict[str, dict[str, Any]] = {}
+        self._active_ws_flows: dict[str, http.HTTPFlow] = {}
+        self._loop: asyncio.AbstractEventLoop | None = None
+        _install_per_flow_stream_guard()
+
+    def _is_flow_active_session(self, flow: http.HTTPFlow) -> bool:
+        return (not flow.metadata.get("glass_ignored")) and flow.metadata.get("glass_session_id") == self.session_id
+
+    def _is_blocked_control_target(self, host: str, port: int) -> bool:
+        if self._control_port <= 0 or port != self._control_port:
+            return False
+        h = host.strip().lower().strip("[]")
+        if h in ("localhost", "localhost.localdomain") or h.endswith(".localhost"):
+            return True
+        return _is_loopback_or_unspecified_ip(h)
+
+    async def server_connect(self, data: server_hooks.ServerConnectionHookData) -> None:
+        if not data.server.address:
+            return
+        host = str(data.server.address[0])
+        port = int(data.server.address[1])
+
+        # Apply Host / DNS Mapping BEFORE the control-port loopback check so mapped targets
+        # can never bypass control-plane isolation, while preserving TLS SNI for HTTPS vhosts.
+        if self.host_mapping is not None:
+            mapped = self.host_mapping.match(host, port)
+            if mapped is not None:
+                new_host, new_port = mapped
+                if data.server.sni is None:
+                    data.server.sni = host
+                data.server.address = (new_host, new_port)
+                host, port = new_host, new_port
+
+        if self._control_port <= 0 or port != self._control_port:
+            return
+        if self._is_blocked_control_target(host, port):
+            data.server.error = "Access to GlassProxy local control plane via proxy is forbidden"
+            return
+        # Resolve DNS aliases so hostnames resolving to 127.0.0.1/::1 cannot reach the loopback control plane.
+        try:
+            loop = asyncio.get_running_loop()
+            infos = await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+            for _family, _type, _proto, _canon, sockaddr in infos:
+                if sockaddr and _is_loopback_or_unspecified_ip(str(sockaddr[0])):
+                    data.server.error = "Access to GlassProxy local control plane via proxy is forbidden"
+                    return
+        except OSError:
+            pass
+
+    def server_connected(self, data: server_hooks.ServerConnectionHookData) -> None:
+        if self._control_port <= 0 or not data.server.peername:
+            return
+        peer_ip = str(data.server.peername[0])
+        peer_port = int(data.server.peername[1])
+        if peer_port == self._control_port and _is_loopback_or_unspecified_ip(peer_ip):
+            data.server.error = "Access to GlassProxy local control plane via proxy is forbidden"
+
+    def _cleanup_flow_state(self, flow_id: str) -> None:
+        self._flow_seq.pop(flow_id, None)
+        self._flow_event_seq.pop(flow_id, None)
+        self._sse_states.pop(flow_id, None)
+        self._active_ws_flows.pop(flow_id, None)
+
+    def get_active_ws_flow(self, flow_id: str) -> http.HTTPFlow | None:
+        flow = self._active_ws_flows.get(flow_id)
+        if flow is None or flow.websocket is None or flow.websocket.timestamp_end is not None:
+            self._active_ws_flows.pop(flow_id, None)
+            return None
+        return flow
+
+    @staticmethod
+    def _add_tag(flow: http.HTTPFlow, tag: str) -> None:
+        tags: list[str] = flow.metadata.setdefault("glass_tags", [])
+        if tag not in tags:
+            tags.append(tag)
+
+    @staticmethod
+    def _apply_headers_edit(msg: http.Message, headers_list: list[Any], *, body_changed: bool) -> None:
+        msg.headers.clear()
+        for pair in headers_list:
+            if isinstance(pair, (list, tuple)) and len(pair) >= 2:
+                k = str(pair[0]).strip()
+                v = str(pair[1])
+                if not k:
+                    continue
+                if body_changed and k.lower() in ("content-length", "transfer-encoding"):
+                    continue
+                msg.headers.add(k, v)
+
+    @staticmethod
+    def _apply_body_edit(msg: http.Message, new_bytes: bytes) -> None:
+        try:
+            msg.content = new_bytes
+        except Exception:  # noqa: BLE001
+            # Fallback if existing Content-Encoding header is unsupported/corrupt
+            if "content-encoding" in msg.headers:
+                del msg.headers["content-encoding"]
+            msg.raw_content = new_bytes
+            msg.headers["content-length"] = str(len(new_bytes))
+
+    def _apply_request_modifications(self, flow: http.HTTPFlow, mods: dict[str, Any]) -> bool:
+        changed = False
+        orig_host = flow.request.headers.get("host")
+        url_changed = False
+        if isinstance(mods.get("method"), str) and mods["method"].strip():
+            new_m = mods["method"].strip().upper()
+            if new_m != flow.request.method:
+                flow.request.method = new_m
+                changed = True
+        if isinstance(mods.get("url"), str) and mods["url"].strip():
+            new_url = mods["url"].strip()
+            if new_url != flow.request.pretty_url:
+                flow.request.url = new_url
+                url_changed = True
+                changed = True
+
+        body_changed = ("body_text" in mods and mods["body_text"] is not None) or (
+            "body_base64" in mods and mods["body_base64"] is not None
+        )
+        if isinstance(mods.get("headers"), list):
+            new_host_from_url = flow.request.headers.get("host")
+            self._apply_headers_edit(flow.request, mods["headers"], body_changed=body_changed)
+            if url_changed and new_host_from_url and orig_host and flow.request.headers.get("host") == orig_host:
+                flow.request.headers["host"] = new_host_from_url
+            changed = True
+
+        if body_changed:
+            if mods.get("body_base64") is not None:
+                new_bytes = base64.b64decode(str(mods["body_base64"]))
+            else:
+                new_bytes = str(mods.get("body_text", "")).encode("utf-8")
+            self._apply_body_edit(flow.request, new_bytes)
+            changed = True
+        return changed
+
+    def _apply_response_modifications(self, flow: http.HTTPFlow, mods: dict[str, Any]) -> bool:
+        res = flow.response
+        if res is None:
+            return False
+        changed = False
+        if isinstance(mods.get("status_code"), int) and 100 <= mods["status_code"] <= 599:
+            if mods["status_code"] != res.status_code:
+                res.status_code = mods["status_code"]
+                changed = True
+        if isinstance(mods.get("reason"), str):
+            res.reason = mods["reason"]
+            changed = True
+
+        body_changed = ("body_text" in mods and mods["body_text"] is not None) or (
+            "body_base64" in mods and mods["body_base64"] is not None
+        )
+        if isinstance(mods.get("headers"), list):
+            self._apply_headers_edit(res, mods["headers"], body_changed=body_changed)
+            changed = True
+
+        if body_changed:
+            if mods.get("body_base64") is not None:
+                new_bytes = base64.b64decode(str(mods["body_base64"]))
+            else:
+                new_bytes = str(mods.get("body_text", "")).encode("utf-8")
+            self._apply_body_edit(res, new_bytes)
+            changed = True
+        return changed
+
+    def running(self) -> None:
+        try:
+            self._loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._loop = None
+        if self._on_running is not None:
+            self._on_running()
+
+    def set_recording(self, enabled: bool) -> None:
+        self.recording = enabled
+
+    def reset_session_state(self, new_session_id: str) -> None:
+        self.session_id = new_session_id
+        self._flow_seq.clear()
+        self._flow_event_seq.clear()
+        self._sse_states.clear()
+        self._active_ws_flows.clear()
+
+    def _get_or_alloc_seq(self, flow_id: str) -> int:
+        seq = self._flow_seq.get(flow_id)
+        if seq is None:
+            seq = self.writer.alloc_seq_id()
+            self._flow_seq[flow_id] = seq
+        return seq
+
+    def _build_record(
+        self,
+        flow: http.HTTPFlow,
+        *,
+        state: str,
+        protocol: str | None = None,
+        ended_at_ms: int | None = None,
+        req_size_bytes: int | None = None,
+        res_size_bytes: int | None = None,
+        is_req_streamed: bool = False,
+        is_res_streamed: bool = False,
+        tls_error_category: str | None = None,
+        error_message: str | None = None,
+    ) -> dict[str, Any]:
+        req = flow.request
+        res = flow.response
+        seq_id = self._get_or_alloc_seq(flow.id)
+
+        started_ms = int((req.timestamp_start or time.time()) * 1000)
+        duration_ms: int | None = None
+        if ended_at_ms is not None:
+            duration_ms = max(0, ended_at_ms - started_ms)
+
+        scheme = (req.scheme or "http").lower()
+        proto = protocol
+        if proto is None:
+            if flow.metadata.get("glass_is_sse"):
+                proto = "sse"
+            elif flow.websocket is not None or (res is not None and res.status_code == 101 and "websocket" in res.headers.get("upgrade", "").lower()):
+                proto = "wss" if scheme == "https" else "ws"
+            else:
+                proto = "https" if scheme == "https" else "http"
+
+        if req_size_bytes is None:
+            req_size_bytes = len(req.raw_content) if req.raw_content is not None else _content_length_hint(req.headers)
+        if res_size_bytes is None:
+            if res is None:
+                res_size_bytes = 0
+            elif res.raw_content is not None:
+                res_size_bytes = len(res.raw_content)
+            else:
+                res_size_bytes = _content_length_hint(res.headers)
+
+        tls_ver, tls_alpn = _tls_info(flow)
+        return {
+            "seq_id": seq_id,
+            "id": flow.id,
+            "session_id": self.session_id,
+            "protocol": proto,
+            "http_version": req.http_version or "HTTP/1.1",
+            "method": _sanitize_text(req.method),
+            "scheme": _sanitize_text(scheme),
+            "host": _sanitize_text(req.pretty_host or req.host),
+            "port": req.port,
+            "path": _sanitize_text(req.path),
+            "url": _sanitize_text(req.pretty_url),
+            "status_code": res.status_code if res is not None else None,
+            "reason": _sanitize_opt_text(res.reason) if res is not None else None,
+            "state": state,
+            "req_content_type": _sanitize_opt_text(_normalize_ct(req.headers)),
+            "res_content_type": _sanitize_opt_text(_normalize_ct(res.headers)) if res is not None else None,
+            "req_size_bytes": req_size_bytes,
+            "res_size_bytes": res_size_bytes,
+            "started_at_ms": started_ms,
+            "ended_at_ms": ended_at_ms,
+            "duration_ms": duration_ms,
+            "req_headers": _extract_headers(req.headers, strip_proxy_auth=True),
+            "res_headers": _extract_headers(res.headers) if res is not None else [],
+            "client_ip": _sanitize_text(_client_ip(flow)),
+            "server_ip": _sanitize_opt_text(_server_ip(flow)),
+            "tls_version": _sanitize_opt_text(tls_ver),
+            "tls_alpn": _sanitize_opt_text(tls_alpn),
+            "tls_error_category": tls_error_category,
+            "error_message": _sanitize_opt_text(error_message),
+            "is_req_streamed": is_req_streamed,
+            "is_res_streamed": is_res_streamed,
+            "event_count": self._flow_event_seq.get(flow.id, 0),
+            "app_name": None,
+            "tags": list(flow.metadata.get("glass_tags", [])),
+        }
+
+    @staticmethod
+    def _record_to_summary(rec: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "seq_id": rec["seq_id"],
+            "id": rec["id"],
+            "protocol": rec["protocol"],
+            "http_version": rec["http_version"],
+            "method": rec["method"],
+            "scheme": rec["scheme"],
+            "host": rec["host"],
+            "port": rec["port"],
+            "path": rec["path"],
+            "url": rec["url"],
+            "status_code": rec["status_code"],
+            "state": rec["state"],
+            "req_content_type": rec["req_content_type"],
+            "res_content_type": rec["res_content_type"],
+            "req_size_bytes": rec["req_size_bytes"],
+            "res_size_bytes": rec["res_size_bytes"],
+            "started_at_ms": rec["started_at_ms"],
+            "duration_ms": rec["duration_ms"],
+            "client_ip": rec["client_ip"],
+            "tls_error_category": rec["tls_error_category"],
+            "is_req_streamed": rec["is_req_streamed"],
+            "is_res_streamed": rec["is_res_streamed"],
+            "event_count": rec["event_count"],
+            "tags": rec.get("tags", []),
+        }
+
+    def _emit_flow(self, rec: dict[str, Any]) -> None:
+        self.writer.enqueue_upsert_flow(rec)
+        self.ws_hub.publish_flow_upsert(self._record_to_summary(rec))
+
+    def _maybe_serve_onboarding(self, flow: http.HTTPFlow) -> bool:
+        """Intercept http://glass.local (and mitm.it) directly inside proxy for zero-config cert install."""
+        if self._certs_dir is None:
+            return False
+        if (flow.request.scheme or "").lower() != "http":
+            return False
+        host = (flow.request.pretty_host or flow.request.host or "").lower().strip()
+        if host not in ONBOARDING_HOSTS:
+            return False
+
+        pem_path = self._certs_dir / "mitmproxy-ca-cert.pem"
+        cer_path = self._certs_dir / "mitmproxy-ca-cert.cer"
+        if not pem_path.exists():
+            flow.response = http.Response.make(503, b"CA certificate not generated yet", {"Content-Type": "text/plain"})
+            return True
+
+        path = (flow.request.path or "/").split("?", 1)[0]
+        proxy_port = self._get_proxy_port() if self._get_proxy_port else 8888
+        if path == "/glassproxy.mobileconfig":
+            body = build_ios_mobileconfig(pem_path)
+            flow.response = http.Response.make(
+                200,
+                body,
+                {
+                    "Content-Type": "application/x-apple-aspen-config",
+                    "Content-Disposition": 'attachment; filename="glassproxy-ca.mobileconfig"',
+                },
+            )
+        elif path == "/cert.pem":
+            flow.response = http.Response.make(
+                200,
+                pem_path.read_bytes(),
+                {
+                    "Content-Type": "application/x-pem-file",
+                    "Content-Disposition": 'attachment; filename="glassproxy-ca-cert.pem"',
+                },
+            )
+        elif path == "/cert.cer":
+            target = cer_path if cer_path.exists() else pem_path
+            flow.response = http.Response.make(
+                200,
+                target.read_bytes(),
+                {
+                    "Content-Type": "application/x-x509-ca-cert",
+                    "Content-Disposition": 'attachment; filename="glassproxy-ca-cert.cer"',
+                },
+            )
+        elif path == "/android-system-cert":
+            h = compute_android_subject_hash_old(pem_path)
+            flow.response = http.Response.make(
+                200,
+                pem_path.read_bytes(),
+                {
+                    "Content-Type": "application/x-pem-file",
+                    "Content-Disposition": f'attachment; filename="{h}.0"',
+                },
+            )
+        else:
+            h = compute_android_subject_hash_old(pem_path)
+            html = render_onboarding_html(proxy_port, h).encode("utf-8")
+            flow.response = http.Response.make(200, html, {"Content-Type": "text/html; charset=utf-8"})
+
+        flow.metadata["glass_ignored"] = True
+        return True
+
+    # --- HTTP lifecycle hooks ---
+
+    def http_connect(self, flow: http.HTTPFlow) -> None:
+        if self._is_blocked_control_target(flow.request.host, flow.request.port):
+            flow.metadata["glass_ignored"] = True
+            flow.response = http.Response.make(
+                403,
+                b"Access to GlassProxy local control plane via proxy is forbidden",
+                {"Content-Type": "text/plain; charset=utf-8"},
+            )
+
+    def _apply_map_remote_if_matched(self, flow: http.HTTPFlow) -> bool:
+        if flow.metadata.get("glass_map_remote_applied") or self.rewrite_rules is None:
+            return False
+        host = flow.request.pretty_host or flow.request.host
+        mr_rule = self.rewrite_rules.match_map_remote(
+            method=flow.request.method,
+            url=flow.request.pretty_url,
+            host=host,
+            path=flow.request.path,
+        )
+        if mr_rule is None:
+            return False
+        old_host_hdr = flow.request.host_header or flow.request.headers.get("host")
+        new_url = compute_remote_target_url(mr_rule, flow.request.pretty_url)
+        flow.request.url = new_url
+        if mr_rule.preserve_host_header and old_host_hdr:
+            flow.request.host_header = old_host_hdr
+        flow.metadata["glass_map_remote_applied"] = True
+        self._add_tag(flow, "map_remote")
+        return True
+
+    def _forbid_if_control_target(self, flow: http.HTTPFlow) -> bool:
+        if self._is_blocked_control_target(flow.request.host, flow.request.port):
+            flow.metadata["glass_ignored"] = True
+            flow.response = http.Response.make(
+                403,
+                b"Access to GlassProxy local control plane via proxy is forbidden",
+                {"Content-Type": "text/plain; charset=utf-8"},
+            )
+            return True
+        return False
+
+    async def _run_request_breakpoint(self, flow: http.HTTPFlow, bp_rule: Any, *, streamed_headers_only: bool) -> bool:
+        """Pause a request at a breakpoint. Returns `True` if flow was aborted (caller should stop)."""
+        self._add_tag(flow, "breakpoint")
+        host = flow.request.pretty_host or flow.request.host
+        if streamed_headers_only:
+            decoded = b""
+            is_bin = False
+            was_trunc = True
+        else:
+            decoded, _, _, was_trunc = _safe_decode_body(flow.request)
+            is_bin = _is_strict_binary(decoded)
+        seq_id = self._get_or_alloc_seq(flow.id)
+        entry = self.breakpoints.register_paused(
+            flow_id=flow.id,
+            seq_id=seq_id,
+            phase="request",
+            rule=bp_rule,
+            method=flow.request.method,
+            url=flow.request.pretty_url,
+            host=host,
+            path=flow.request.path,
+            status_code=None,
+            reason=None,
+            headers=_extract_headers(flow.request.headers, strip_proxy_auth=True),
+            body_text="" if (is_bin or streamed_headers_only) else decoded.decode("utf-8", errors="replace"),
+            body_is_binary=is_bin,
+            body_is_truncated=was_trunc,
+            body_base64=base64.b64encode(decoded).decode("ascii") if (is_bin and not streamed_headers_only) else None,
+            content_type=_normalize_ct(flow.request.headers),
+        )
+        flow.metadata["glass_req_breakpoint_handled"] = True
+        try:
+            if self._is_flow_active_session(flow):
+                rec = self._build_record(flow, state="paused", is_req_streamed=streamed_headers_only)
+                self._emit_flow(rec)
+            await self.ws_hub.broadcast_immediate({"type": "breakpoint.paused", "item": entry.to_summary()})
+            await entry.event.wait()
+        finally:
+            self.breakpoints.unregister_paused(flow.id, entry=entry)
+
+        decision = entry.decision or {"action": "resume", "modifications": None}
+        action = decision.get("action", "resume")
+        await self.ws_hub.broadcast_immediate(
+            {
+                "type": "breakpoint.resumed",
+                "pause_id": entry.pause_id,
+                "flow_id": flow.id,
+                "phase": "request",
+                "action": action,
+            }
+        )
+        if action == "abort":
+            # Let mitmproxy's `error()` hook emit the terminal error record and clean up `_flow_seq`
+            # exactly once so the same flow never allocates a second seq_id.
+            flow.metadata["glass_aborted_reason"] = "Aborted at request breakpoint"
+            flow.kill()
+            return True
+
+        mods = decision.get("modifications")
+        if isinstance(mods, dict) and mods:
+            if self._apply_request_modifications(flow, mods):
+                self._add_tag(flow, "modified")
+                self._forbid_if_control_target(flow)
+        return False
+
+    async def requestheaders(self, flow: http.HTTPFlow) -> None:
+        if self._forbid_if_control_target(flow):
+            return
+
+        if (flow.request.scheme or "").lower() == "http" and (
+            (flow.request.pretty_host or flow.request.host or "").lower().strip() in ONBOARDING_HOSTS
+        ):
+            flow.metadata["glass_ignored"] = True
+            return
+
+        # 1. Apply Map Remote BEFORE any streaming begins so even >5 MiB fixed or chunked uploads
+        #    are dispatched solely to the rewritten target (0 bytes ever sent to original upstream).
+        if self._apply_map_remote_if_matched(flow):
+            if self._forbid_if_control_target(flow):
+                return
+
+        if not self.recording:
+            flow.metadata["glass_ignored"] = True
+        else:
+            flow.metadata["glass_session_id"] = self.session_id
+
+        host = flow.request.pretty_host or flow.request.host
+        bp_rule = (
+            self.breakpoints.match_rule(
+                phase="request",
+                method=flow.request.method,
+                url=flow.request.pretty_url,
+                host=host,
+                path=flow.request.path,
+            )
+            if self.breakpoints is not None
+            else None
+        )
+        ml_rule = (
+            self.rewrite_rules.match_map_local(
+                method=flow.request.method,
+                url=flow.request.pretty_url,
+                host=host,
+                path=flow.request.path,
+            )
+            if self.rewrite_rules is not None
+            else None
+        )
+
+        # 2. Prevent >5 MiB fixed-length or chunked uploads matching Map Local or Request Breakpoint
+        #    from streaming directly to the original upstream before rewriting/pausing.
+        if bp_rule is not None and flow.request.stream:
+            # Known >5 MiB upload with a matching Request Breakpoint: pause right here BEFORE
+            # `start_request_stream()` opens any upstream connection.
+            if self._is_flow_active_session(flow):
+                rec = self._build_record(flow, state="pending", is_req_streamed=True)
+                self._emit_flow(rec)
+            aborted = await self._run_request_breakpoint(flow, bp_rule, streamed_headers_only=True)
+            if aborted or flow.response is not None:
+                return
+            # If user didn't abort, re-check Map Local after potential URL modification:
+            host = flow.request.pretty_host or flow.request.host
+            if self.rewrite_rules is not None and self.rewrite_rules.match_map_local(
+                method=flow.request.method,
+                url=flow.request.pretty_url,
+                host=host,
+                path=flow.request.path,
+            ) is not None:
+                flow.request.stream = False
+                flow.metadata["glass_no_request_stream"] = True
+        elif bp_rule is not None or ml_rule is not None:
+            # Buffer the request body locally across all incoming chunks (up to 25 MiB cap) so
+            # mitmproxy never falls back to upstream streaming mid-upload.
+            flow.request.stream = False
+            flow.metadata["glass_no_request_stream"] = True
+
+        if not self._is_flow_active_session(flow):
+            return
+        is_req_streamed = bool(flow.request.stream)
+        rec = self._build_record(flow, state="pending", is_req_streamed=is_req_streamed)
+        self._emit_flow(rec)
+
+    async def request(self, flow: http.HTTPFlow) -> None:
+        if flow.response is not None and flow.metadata.get("glass_ignored"):
+            return
+        if self._maybe_serve_onboarding(flow):
+            return
+
+        # 1. Map Remote (fallback for flows injected/constructed without requestheaders)
+        if self._apply_map_remote_if_matched(flow):
+            if self._forbid_if_control_target(flow):
+                return
+
+        host = flow.request.pretty_host or flow.request.host
+
+        # Tag if matched by Host/DNS Mapping
+        if self.host_mapping is not None and self.host_mapping.match(host, flow.request.port) is not None:
+            self._add_tag(flow, "host_mapped")
+
+        # 1.5 Network Throttling / Offline / Chaos injection (per-flow non-blocking async)
+        if self.network_profile is not None and flow.response is None:
+            drop_reason = self.network_profile.should_drop_offline_or_loss()
+            if drop_reason is not None:
+                self._add_tag(flow, "throttled")
+                flow.metadata["glass_aborted_reason"] = drop_reason
+                flow.kill()
+                return
+
+            chaos = self.network_profile.match_chaos(
+                method=flow.request.method,
+                url=flow.request.pretty_url,
+                host=host,
+                path=flow.request.path,
+            )
+            if chaos is not None:
+                self._add_tag(flow, "chaos")
+                if chaos.action == "delay":
+                    if chaos.delay_ms > 0:
+                        await asyncio.sleep(chaos.delay_ms / 1000.0)
+                elif chaos.action == "status":
+                    body_b = chaos.body_text.encode("utf-8", errors="replace")
+                    flow.response = http.Response.make(
+                        chaos.status_code,
+                        body_b,
+                        {
+                            "Content-Type": "application/json; charset=utf-8",
+                            "X-GlassProxy-Chaos": chaos.name,
+                        },
+                    )
+                elif chaos.action == "reset":
+                    flow.metadata["glass_aborted_reason"] = f"Chaos reset ({chaos.name})"
+                    flow.kill()
+                    return
+                elif chaos.action == "timeout":
+                    if chaos.delay_ms > 0:
+                        await asyncio.sleep(min(chaos.delay_ms, 30000) / 1000.0)
+                    flow.metadata["glass_aborted_reason"] = f"Chaos timeout ({chaos.name})"
+                    flow.kill()
+                    return
+
+            if flow.response is None:
+                req_len = len(flow.request.raw_content or b"")
+                delay_s = self.network_profile.compute_request_delay_s(req_len)
+                if delay_s > 0:
+                    self._add_tag(flow, "throttled")
+                    await asyncio.sleep(delay_s)
+
+        # 2. Request Breakpoint (per-flow async pause, non-blocking for other flows)
+        is_req_streamed = bool(flow.request.stream) or flow.request.raw_content is None
+        if (
+            self.breakpoints is not None
+            and not is_req_streamed
+            and not flow.metadata.get("glass_req_breakpoint_handled")
+        ):
+            bp_rule = self.breakpoints.match_rule(
+                phase="request",
+                method=flow.request.method,
+                url=flow.request.pretty_url,
+                host=host,
+                path=flow.request.path,
+            )
+            if bp_rule is not None:
+                aborted = await self._run_request_breakpoint(flow, bp_rule, streamed_headers_only=False)
+                if aborted or (flow.response is not None and flow.metadata.get("glass_ignored")):
+                    return
+                host = flow.request.pretty_host or flow.request.host
+
+        # 3. Map Local (short-circuit response with local file or inline payload)
+        if self.rewrite_rules is not None and flow.response is None:
+            ml_rule = self.rewrite_rules.match_map_local(
+                method=flow.request.method,
+                url=flow.request.pretty_url,
+                host=host,
+                path=flow.request.path,
+            )
+            if ml_rule is not None:
+                status_code, body_bytes, hdrs = await asyncio.to_thread(
+                    self.rewrite_rules.build_map_local_response,
+                    ml_rule,
+                    request_method=flow.request.method,
+                    keep_head_body_for_encoding=True,
+                )
+                resp_headers = http.Headers(
+                    [(k.encode("latin-1", errors="replace"), v.encode("latin-1", errors="replace")) for k, v in hdrs]
+                )
+                resp = http.Response.make(status_code, body_bytes, resp_headers)
+                _strip_bodyless_response(resp, request_method=flow.request.method)
+                flow.response = resp
+                self._add_tag(flow, "map_local")
+
+        # Re-check session membership AFTER all awaits so cleared-session flows never write into the new session!
+        if not self._is_flow_active_session(flow):
+            return
+
+        is_req_streamed = bool(flow.request.stream) or flow.request.raw_content is None
+        rec = self._build_record(flow, state="pending", is_req_streamed=is_req_streamed)
+        self._emit_flow(rec)
+
+        if is_req_streamed:
+            self.writer.enqueue_upsert_body(
+                session_id=self.session_id,
+                seq_id=rec["seq_id"],
+                flow_id=flow.id,
+                side="request",
+                encoding=flow.request.headers.get("content-encoding"),
+                content_type=rec["req_content_type"],
+                decoded_bytes=b"",
+                raw_size_bytes=rec["req_size_bytes"],
+                is_truncated=True,
+            )
+        else:
+            decoded, raw_len, encoding, was_trunc = _safe_decode_body(flow.request)
+            if raw_len > 0:
+                self.writer.enqueue_upsert_body(
+                    session_id=self.session_id,
+                    seq_id=rec["seq_id"],
+                    flow_id=flow.id,
+                    side="request",
+                    encoding=encoding,
+                    content_type=rec["req_content_type"],
+                    decoded_bytes=decoded,
+                    raw_size_bytes=raw_len,
+                    is_truncated=was_trunc,
+                )
+
+    def responseheaders(self, flow: http.HTTPFlow) -> None:
+        if flow.metadata.get("glass_ignored") or flow.metadata.get("glass_session_id") != self.session_id:
+            return
+        res = flow.response
+        if res is None:
+            return
+
+        ct = _normalize_ct(res.headers)
+        if _is_sse_content_type(ct):
+            flow.metadata["glass_is_sse"] = True
+            parser = SSEParser()
+            enc = (res.headers.get("content-encoding") or "").lower().strip()
+            decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS) if enc == "gzip" else None
+            sse_state: dict[str, Any] = {
+                "parser": parser,
+                "decompressor": decompressor,
+                "bytes": 0,
+                "closed": False,
+            }
+            self._sse_states[flow.id] = sse_state
+
+            is_req_streamed = bool(flow.request.stream) or flow.request.raw_content is None
+            rec = self._build_record(
+                flow,
+                state="streaming",
+                protocol="sse",
+                res_size_bytes=0,
+                is_req_streamed=is_req_streamed,
+                is_res_streamed=False,
+            )
+            self._emit_flow(rec)
+
+            def _sse_stream_cb(chunk: bytes) -> bytes:
+                self._handle_sse_chunk(flow, sse_state, chunk)
+                return chunk
+
+            res.stream = _sse_stream_cb
+            return
+
+        if res.stream:
+            is_req_streamed = bool(flow.request.stream) or flow.request.raw_content is None
+            rec = self._build_record(
+                flow,
+                state="streaming",
+                is_req_streamed=is_req_streamed,
+                is_res_streamed=True,
+            )
+            self._emit_flow(rec)
+
+    def _handle_sse_chunk(self, flow: http.HTTPFlow, sse_state: dict[str, Any], chunk: bytes) -> None:
+        if flow.metadata.get("glass_session_id") != self.session_id:
+            return
+        parser: SSEParser = sse_state["parser"]
+        decompressor = sse_state["decompressor"]
+
+        if chunk == b"":
+            if sse_state["closed"]:
+                return
+            sse_state["closed"] = True
+            tail = b""
+            if decompressor is not None:
+                try:
+                    tail = decompressor.flush()
+                except zlib.error:
+                    tail = b""
+            events = parser.feed(tail) if tail else []
+            events.extend(parser.flush())
+            self._record_sse_events(flow, events)
+            ended_ms = int(time.time() * 1000)
+            is_req_streamed = bool(flow.request.stream) or flow.request.raw_content is None
+            rec = self._build_record(
+                flow,
+                state="completed",
+                protocol="sse",
+                ended_at_ms=ended_ms,
+                res_size_bytes=sse_state["bytes"],
+                is_req_streamed=is_req_streamed,
+                is_res_streamed=False,
+            )
+            self._emit_flow(rec)
+            self._cleanup_flow_state(flow.id)
+            return
+
+        sse_state["bytes"] += len(chunk)
+        decoded_chunk = chunk
+        if decompressor is not None:
+            try:
+                decoded_chunk = decompressor.decompress(chunk)
+            except zlib.error:
+                decoded_chunk = chunk
+
+        events = parser.feed(decoded_chunk)
+        if events:
+            self._record_sse_events(flow, events)
+            is_req_streamed = bool(flow.request.stream) or flow.request.raw_content is None
+            rec = self._build_record(
+                flow,
+                state="streaming",
+                protocol="sse",
+                res_size_bytes=sse_state["bytes"],
+                is_req_streamed=is_req_streamed,
+                is_res_streamed=False,
+            )
+            self._emit_flow(rec)
+
+    def _record_sse_events(self, flow: http.HTTPFlow, events: list[Any]) -> None:
+        now_ms = int(time.time() * 1000)
+        for evt in events:
+            seq = self._flow_event_seq.get(flow.id, 0) + 1
+            self._flow_event_seq[flow.id] = seq
+            data_bytes = evt.data.encode("utf-8", errors="replace")
+            self.writer.enqueue_insert_event(
+                session_id=self.session_id,
+                flow_id=flow.id,
+                seq=seq,
+                kind="sse",
+                direction="in",
+                timestamp_ms=now_ms,
+                payload_bytes=data_bytes,
+                content_type="text/plain",
+                sse_event=evt.event,
+                sse_id=evt.event_id,
+                sse_retry=evt.retry,
+            )
+            self.ws_hub.publish_flow_event(
+                flow.id,
+                {
+                    "flow_id": flow.id,
+                    "seq": seq,
+                    "kind": "sse",
+                    "direction": "in",
+                    "timestamp_ms": now_ms,
+                    "sse_event": evt.event,
+                    "sse_id": evt.event_id,
+                    "sse_retry": evt.retry,
+                    "ws_opcode": None,
+                    "size_bytes": len(data_bytes),
+                    "is_binary": False,
+                    "payload_text": evt.data[:PREVIEW_CHAR_LIMIT],
+                },
+            )
+
+    async def response(self, flow: http.HTTPFlow) -> None:
+        res = flow.response
+        if res is None:
+            return
+
+        # SSE streams are finalized via stream callback; ensure cleanup if EOF chunk wasn't delivered
+        if flow.metadata.get("glass_is_sse"):
+            if not self._is_flow_active_session(flow):
+                return
+            sse_state = self._sse_states.get(flow.id)
+            if sse_state is not None and not sse_state["closed"]:
+                self._handle_sse_chunk(flow, sse_state, b"")
+            return
+
+        is_ws_upgrade = flow.websocket is not None or (
+            res.status_code == 101 and "websocket" in res.headers.get("upgrade", "").lower()
+        )
+        is_res_streamed = bool(res.stream) or res.raw_content is None
+
+        # Downlink bandwidth pacing (non-blocking async sleep)
+        if self.network_profile is not None and not is_ws_upgrade:
+            res_len = len(res.raw_content or b"") if not is_res_streamed else 0
+            down_delay = self.network_profile.compute_response_delay_s(res_len)
+            if down_delay > 0:
+                self._add_tag(flow, "throttled")
+                await asyncio.sleep(down_delay)
+
+        # Response Breakpoint (skip SSE / WS / >5MB streamed bodies)
+        if self.breakpoints is not None and not is_ws_upgrade and not is_res_streamed:
+            host = flow.request.pretty_host or flow.request.host
+            bp_rule = self.breakpoints.match_rule(
+                phase="response",
+                method=flow.request.method,
+                url=flow.request.pretty_url,
+                host=host,
+                path=flow.request.path,
+            )
+            if bp_rule is not None:
+                self._add_tag(flow, "breakpoint")
+                decoded, _, _, was_trunc = _safe_decode_body(res)
+                is_bin = _is_strict_binary(decoded)
+                seq_id = self._get_or_alloc_seq(flow.id)
+                entry = self.breakpoints.register_paused(
+                    flow_id=flow.id,
+                    seq_id=seq_id,
+                    phase="response",
+                    rule=bp_rule,
+                    method=flow.request.method,
+                    url=flow.request.pretty_url,
+                    host=host,
+                    path=flow.request.path,
+                    status_code=res.status_code,
+                    reason=res.reason,
+                    headers=_extract_headers(res.headers),
+                    body_text="" if is_bin else decoded.decode("utf-8", errors="replace"),
+                    body_is_binary=is_bin,
+                    body_is_truncated=was_trunc,
+                    body_base64=base64.b64encode(decoded).decode("ascii") if is_bin else None,
+                    content_type=_normalize_ct(res.headers),
+                )
+                try:
+                    if self._is_flow_active_session(flow):
+                        rec = self._build_record(flow, state="paused")
+                        self._emit_flow(rec)
+                    await self.ws_hub.broadcast_immediate({"type": "breakpoint.paused", "item": entry.to_summary()})
+                    await entry.event.wait()
+                finally:
+                    self.breakpoints.unregister_paused(flow.id, entry=entry)
+
+                decision = entry.decision or {"action": "resume", "modifications": None}
+                action = decision.get("action", "resume")
+                await self.ws_hub.broadcast_immediate(
+                    {
+                        "type": "breakpoint.resumed",
+                        "pause_id": entry.pause_id,
+                        "flow_id": flow.id,
+                        "phase": "response",
+                        "action": action,
+                    }
+                )
+                if action == "abort":
+                    flow.metadata["glass_aborted_reason"] = "Aborted at response breakpoint"
+                    flow.metadata["glass_terminal_emitted"] = True
+                    flow.kill()
+                    if self._is_flow_active_session(flow):
+                        rec = self._build_record(
+                            flow,
+                            state="error",
+                            ended_at_ms=int(time.time() * 1000),
+                            error_message="Aborted at response breakpoint",
+                        )
+                        self._emit_flow(rec)
+                        self._cleanup_flow_state(flow.id)
+                    return
+
+                mods = decision.get("modifications")
+                if isinstance(mods, dict) and mods:
+                    if self._apply_response_modifications(flow, mods):
+                        self._add_tag(flow, "modified")
+
+        # Re-check session membership AFTER breakpoint wait so cleared sessions never leak into the new session!
+        if not self._is_flow_active_session(flow):
+            return
+
+        is_req_streamed = bool(flow.request.stream) or flow.request.raw_content is None
+        is_res_streamed = bool(res.stream) or res.raw_content is None
+
+        ended_ms = int((res.timestamp_end or time.time()) * 1000) if not is_ws_upgrade else None
+        state = "streaming" if is_ws_upgrade else "completed"
+        proto = ("wss" if flow.request.scheme == "https" else "ws") if is_ws_upgrade else None
+
+        rec = self._build_record(
+            flow,
+            state=state,
+            protocol=proto,
+            ended_at_ms=ended_ms,
+            is_req_streamed=is_req_streamed,
+            is_res_streamed=is_res_streamed,
+        )
+        self._emit_flow(rec)
+
+        if is_res_streamed:
+            self.writer.enqueue_upsert_body(
+                session_id=self.session_id,
+                seq_id=rec["seq_id"],
+                flow_id=flow.id,
+                side="response",
+                encoding=res.headers.get("content-encoding"),
+                content_type=rec["res_content_type"],
+                decoded_bytes=b"",
+                raw_size_bytes=rec["res_size_bytes"],
+                is_truncated=True,
+            )
+        else:
+            decoded, raw_len, encoding, was_trunc = _safe_decode_body(res)
+            self.writer.enqueue_upsert_body(
+                session_id=self.session_id,
+                seq_id=rec["seq_id"],
+                flow_id=flow.id,
+                side="response",
+                encoding=encoding,
+                content_type=rec["res_content_type"],
+                decoded_bytes=decoded,
+                raw_size_bytes=raw_len,
+                is_truncated=was_trunc,
+            )
+        if not is_ws_upgrade:
+            self._cleanup_flow_state(flow.id)
+
+    def error(self, flow: http.HTTPFlow) -> None:
+        if flow.metadata.get("glass_terminal_emitted") or not self._is_flow_active_session(flow):
+            self._cleanup_flow_state(flow.id)
+            return
+        flow.metadata["glass_terminal_emitted"] = True
+        err_msg = flow.metadata.get("glass_aborted_reason") or (
+            flow.error.msg if flow.error else "Unknown proxy error"
+        )
+        tls_cat = _classify_tls_error(err_msg)
+        ended_ms = int(time.time() * 1000)
+        rec = self._build_record(
+            flow,
+            state="error",
+            ended_at_ms=ended_ms,
+            tls_error_category=tls_cat,
+            error_message=err_msg,
+        )
+        self._emit_flow(rec)
+        self._cleanup_flow_state(flow.id)
+
+    # --- WebSocket lifecycle hooks ---
+
+    def websocket_start(self, flow: http.HTTPFlow) -> None:
+        if flow.metadata.get("glass_ignored") or flow.metadata.get("glass_session_id") != self.session_id:
+            return
+        self._active_ws_flows[flow.id] = flow
+        proto = "wss" if flow.request.scheme == "https" else "ws"
+        rec = self._build_record(flow, state="streaming", protocol=proto)
+        self._emit_flow(rec)
+
+    def websocket_message(self, flow: http.HTTPFlow) -> None:
+        if flow.metadata.get("glass_ignored") or flow.metadata.get("glass_session_id") != self.session_id:
+            return
+        ws = flow.websocket
+        if ws is None or not ws.messages:
+            return
+
+        msg = ws.messages[-1]
+        seq = self._flow_event_seq.get(flow.id, 0) + 1
+        self._flow_event_seq[flow.id] = seq
+        direction = "out" if msg.from_client else "in"
+        ts_ms = int((msg.timestamp or time.time()) * 1000)
+        opcode = "text" if msg.is_text else "binary"
+        raw = msg.content if isinstance(msg.content, bytes) else bytes(msg.content)
+
+        self.writer.enqueue_insert_event(
+            session_id=self.session_id,
+            flow_id=flow.id,
+            seq=seq,
+            kind="ws",
+            direction=direction,
+            timestamp_ms=ts_ms,
+            payload_bytes=raw,
+            content_type="text/plain" if msg.is_text else "application/octet-stream",
+            ws_opcode=opcode,
+        )
+        preview = raw[: PREVIEW_CHAR_LIMIT * 2].decode("utf-8", errors="replace")[:PREVIEW_CHAR_LIMIT] if msg.is_text else f"<{len(raw)} bytes binary>"
+        self.ws_hub.publish_flow_event(
+            flow.id,
+            {
+                "flow_id": flow.id,
+                "seq": seq,
+                "kind": "ws",
+                "direction": direction,
+                "timestamp_ms": ts_ms,
+                "sse_event": None,
+                "sse_id": None,
+                "sse_retry": None,
+                "ws_opcode": opcode,
+                "size_bytes": len(raw),
+                "is_binary": not msg.is_text,
+                "payload_text": preview,
+            },
+        )
+        proto = "wss" if flow.request.scheme == "https" else "ws"
+        rec = self._build_record(flow, state="streaming", protocol=proto)
+        self._emit_flow(rec)
+        # Prevent mitmproxy's in-memory WebSocket message list from growing without bound
+        if len(ws.messages) > 2:
+            del ws.messages[:-1]
+
+    def websocket_end(self, flow: http.HTTPFlow) -> None:
+        if flow.metadata.get("glass_ignored") or flow.metadata.get("glass_session_id") != self.session_id:
+            self._cleanup_flow_state(flow.id)
+            return
+        proto = "wss" if flow.request.scheme == "https" else "ws"
+        ended_ms = int(time.time() * 1000)
+        rec = self._build_record(flow, state="completed", protocol=proto, ended_at_ms=ended_ms)
+        self._emit_flow(rec)
+        self._cleanup_flow_state(flow.id)
+
+    # --- Non-HTTP/TLS protocol protection (prevent SSH / DB deadlocks in Local Capture) ---
+
+    def next_layer(self, data: layer.NextLayer) -> None:
+        # Never force TCP layer on UDP flows (such as WireGuard UDP DNS)
+        if getattr(data.context.client, "transport_protocol", "tcp") != "tcp":
+            return
+        server_addr = data.context.server.address
+        if not server_addr or len(server_addr) < 2:
+            return
+        port = int(server_addr[1])
+        if port in RAW_TCP_PASSTHROUGH_PORTS and isinstance(
+            data.layer,
+            (type(None), layers.ClientTLSLayer, layers.HttpLayer, layers.ServerTLSLayer, layers.DNSLayer),
+        ):
+            # Use ignore=True so raw passthrough TCP streams do not buffer historical messages in RAM.
+            data.layer = layers.TCPLayer(data.context, ignore=True)
+
+    # --- TLS selective interception (Proxyman-style SSL Proxying) ---
+
+    def tls_clienthello(self, data: tls.ClientHelloData) -> None:
+        if self.ssl_rules is None:
+            return
+        server_addr = data.context.server.address
+        fallback_host = str(server_addr[0]) if server_addr else "unknown"
+        port = int(server_addr[1]) if server_addr and len(server_addr) > 1 else 443
+        host = (data.client_hello.sni or fallback_host).strip()
+
+        if self.ssl_rules.should_decrypt(host, port):
+            return
+
+        # Pass-through untouched TCP stream so Apple/Pinning apps never break
+        data.ignore_connection = True
+
+        if not self.recording:
+            return
+
+        peer = data.context.client.peername
+        client_ip = str(peer[0]) if peer else "127.0.0.1"
+        alpn_list = data.client_hello.alpn_protocols or []
+        alpn: str | None = None
+        if alpn_list:
+            first_alpn = alpn_list[0]
+            alpn = first_alpn.decode("ascii", errors="replace") if isinstance(first_alpn, bytes) else str(first_alpn)
+
+        now_ms = int(time.time() * 1000)
+        flow_id = f"tls-pass-{uuid.uuid4().hex[:16]}"
+        seq_id = self.writer.alloc_seq_id()
+        url = f"https://{host}/" if port == 443 else f"https://{host}:{port}/"
+
+        rec = {
+            "seq_id": seq_id,
+            "id": flow_id,
+            "session_id": self.session_id,
+            "protocol": "https",
+            "http_version": "TLS",
+            "method": "CONNECT",
+            "scheme": "https",
+            "host": host,
+            "port": port,
+            "path": "/",
+            "url": url,
+            "status_code": None,
+            "reason": "SSL Pass-through",
+            "state": "passthrough",
+            "req_content_type": None,
+            "res_content_type": None,
+            "req_size_bytes": 0,
+            "res_size_bytes": 0,
+            "started_at_ms": now_ms,
+            "ended_at_ms": now_ms,
+            "duration_ms": 0,
+            "req_headers": [],
+            "res_headers": [],
+            "client_ip": client_ip,
+            "server_ip": fallback_host if fallback_host != host else None,
+            "tls_version": "Encrypted (Pass-through)",
+            "tls_alpn": alpn,
+            "tls_error_category": None,
+            "error_message": None,
+            "is_req_streamed": False,
+            "is_res_streamed": False,
+            "event_count": 0,
+            "app_name": None,
+            "tags": [],
+        }
+        self._emit_flow(rec)
+
+    # --- TLS client failure diagnostic hook ---
+
+    def tls_failed_client(self, data: tls.TlsData) -> None:
+        if not self.recording:
+            return
+        err = data.conn.error or "Client TLS handshake failed"
+        sni = data.conn.sni or (data.context.server.address[0] if data.context.server.address else "unknown")
+        port = data.context.server.address[1] if data.context.server.address else 443
+        peer = data.conn.peername
+        client_ip = str(peer[0]) if peer else "127.0.0.1"
+        now_ms = int(time.time() * 1000)
+        flow_id = f"tls-err-{uuid.uuid4().hex[:16]}"
+        seq_id = self.writer.alloc_seq_id()
+        tls_cat = _classify_tls_error(err) or "untrusted_ca"
+
+        rec = {
+            "seq_id": seq_id,
+            "id": flow_id,
+            "session_id": self.session_id,
+            "protocol": "https",
+            "http_version": "TLS",
+            "method": "CONNECT",
+            "scheme": "https",
+            "host": sni,
+            "port": port,
+            "path": "/",
+            "url": f"https://{sni}:{port}/",
+            "status_code": None,
+            "reason": None,
+            "state": "error",
+            "req_content_type": None,
+            "res_content_type": None,
+            "req_size_bytes": 0,
+            "res_size_bytes": 0,
+            "started_at_ms": now_ms,
+            "ended_at_ms": now_ms,
+            "duration_ms": 0,
+            "req_headers": [],
+            "res_headers": [],
+            "client_ip": client_ip,
+            "server_ip": None,
+            "tls_version": data.conn.tls_version,
+            "tls_alpn": None,
+            "tls_error_category": tls_cat,
+            "error_message": err,
+            "is_req_streamed": False,
+            "is_res_streamed": False,
+            "event_count": 0,
+            "app_name": None,
+            "tags": [],
+        }
+        self._emit_flow(rec)

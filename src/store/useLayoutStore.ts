@@ -1,0 +1,160 @@
+import { create } from "zustand";
+
+export type SplitDirection = "vertical" | "horizontal";
+
+export interface RulesModalPrefill {
+  tab: "local" | "remote";
+  urlPattern: string;
+  name?: string;
+  method?: string;
+}
+
+interface LayoutState {
+  sidebarOpen: boolean;
+  sidebarWidth: number;
+  splitDirection: SplitDirection;
+  inspectorRatio: number;
+  certModalOpen: boolean;
+  mobileModalOpen: boolean;
+  upstreamModalOpen: boolean;
+  localCaptureModalOpen: boolean;
+  sslRulesModalOpen: boolean;
+
+  // Phase 3 modals & debugging workflows
+  rulesModalOpen: boolean;
+  rulesModalPrefill: RulesModalPrefill | null;
+  breakpointsModalOpen: boolean;
+  activePausedFlowId: string | null;
+  composeModalOpen: boolean;
+  composeSourceFlowId: string | null;
+  diffModalOpen: boolean;
+  diffBaseFlowId: string | null;
+  diffCompareFlowId: string | null;
+  protoModalOpen: boolean;
+  hooksModalOpen: boolean;
+
+  // P1 & P2 modals
+  settingsModalOpen: boolean;
+  sessionsModalOpen: boolean;
+  hostMappingModalOpen: boolean;
+  networkModalOpen: boolean;
+  rulesBundleModalOpen: boolean;
+
+  toggleSidebar: () => void;
+  setSidebarWidth: (width: number) => void;
+  toggleSplitDirection: () => void;
+  setInspectorRatio: (ratio: number) => void;
+  setCertModalOpen: (open: boolean) => void;
+  setMobileModalOpen: (open: boolean) => void;
+  setUpstreamModalOpen: (open: boolean) => void;
+  setLocalCaptureModalOpen: (open: boolean) => void;
+  setSslRulesModalOpen: (open: boolean) => void;
+
+  openRulesModal: (prefill?: RulesModalPrefill | null) => void;
+  closeRulesModal: () => void;
+  setBreakpointsModalOpen: (open: boolean) => void;
+  setActivePausedFlowId: (flowId: string | null) => void;
+  openComposeModal: (sourceFlowId?: string | null) => void;
+  closeComposeModal: () => void;
+  setDiffBaseFlowId: (flowId: string | null) => void;
+  openDiffModal: (leftId?: string | null, rightId?: string | null) => void;
+  closeDiffModal: () => void;
+  setProtoModalOpen: (open: boolean) => void;
+  setHooksModalOpen: (open: boolean) => void;
+
+  setSettingsModalOpen: (open: boolean) => void;
+  setSessionsModalOpen: (open: boolean) => void;
+  setHostMappingModalOpen: (open: boolean) => void;
+  setNetworkModalOpen: (open: boolean) => void;
+  setRulesBundleModalOpen: (open: boolean) => void;
+}
+
+export function isAnyModalOpenState(s: LayoutState): boolean {
+  return (
+    s.certModalOpen ||
+    s.mobileModalOpen ||
+    s.upstreamModalOpen ||
+    s.localCaptureModalOpen ||
+    s.sslRulesModalOpen ||
+    s.rulesModalOpen ||
+    s.breakpointsModalOpen ||
+    s.activePausedFlowId !== null ||
+    s.composeModalOpen ||
+    s.diffModalOpen ||
+    s.protoModalOpen ||
+    s.hooksModalOpen ||
+    s.settingsModalOpen ||
+    s.sessionsModalOpen ||
+    s.hostMappingModalOpen ||
+    s.networkModalOpen ||
+    s.rulesBundleModalOpen
+  );
+}
+
+export const useLayoutStore = create<LayoutState>((set) => ({
+  sidebarOpen: true,
+  sidebarWidth: 236,
+  splitDirection: "vertical",
+  inspectorRatio: 0.46,
+  certModalOpen: false,
+  mobileModalOpen: false,
+  upstreamModalOpen: false,
+  localCaptureModalOpen: false,
+  sslRulesModalOpen: false,
+
+  rulesModalOpen: false,
+  rulesModalPrefill: null,
+  breakpointsModalOpen: false,
+  activePausedFlowId: null,
+  composeModalOpen: false,
+  composeSourceFlowId: null,
+  diffModalOpen: false,
+  diffBaseFlowId: null,
+  diffCompareFlowId: null,
+  protoModalOpen: false,
+  hooksModalOpen: false,
+
+  settingsModalOpen: false,
+  sessionsModalOpen: false,
+  hostMappingModalOpen: false,
+  networkModalOpen: false,
+  rulesBundleModalOpen: false,
+
+  toggleSidebar: () => set((s) => ({ sidebarOpen: !s.sidebarOpen })),
+  setSidebarWidth: (width) => set({ sidebarWidth: Math.max(176, Math.min(380, width)) }),
+  toggleSplitDirection: () =>
+    set((s) => ({
+      splitDirection: s.splitDirection === "vertical" ? "horizontal" : "vertical",
+    })),
+  setInspectorRatio: (ratio) => set({ inspectorRatio: Math.max(0.22, Math.min(0.75, ratio)) }),
+  setCertModalOpen: (open) => set({ certModalOpen: open }),
+  setMobileModalOpen: (open) => set({ mobileModalOpen: open }),
+  setUpstreamModalOpen: (open) => set({ upstreamModalOpen: open }),
+  setLocalCaptureModalOpen: (open) => set({ localCaptureModalOpen: open }),
+  setSslRulesModalOpen: (open) => set({ sslRulesModalOpen: open }),
+
+  openRulesModal: (prefill = null) =>
+    set({ rulesModalOpen: true, rulesModalPrefill: prefill }),
+  closeRulesModal: () => set({ rulesModalOpen: false, rulesModalPrefill: null }),
+  setBreakpointsModalOpen: (open) => set({ breakpointsModalOpen: open }),
+  setActivePausedFlowId: (flowId) => set({ activePausedFlowId: flowId }),
+  openComposeModal: (sourceFlowId = null) =>
+    set({ composeModalOpen: true, composeSourceFlowId: sourceFlowId }),
+  closeComposeModal: () => set({ composeModalOpen: false, composeSourceFlowId: null }),
+  setDiffBaseFlowId: (flowId) => set({ diffBaseFlowId: flowId }),
+  openDiffModal: (leftId, rightId) =>
+    set((s) => ({
+      diffModalOpen: true,
+      diffBaseFlowId: leftId !== undefined ? leftId : s.diffBaseFlowId,
+      diffCompareFlowId: rightId !== undefined ? rightId : s.diffCompareFlowId,
+    })),
+  closeDiffModal: () => set({ diffModalOpen: false }),
+  setProtoModalOpen: (open) => set({ protoModalOpen: open }),
+  setHooksModalOpen: (open) => set({ hooksModalOpen: open }),
+
+  setSettingsModalOpen: (open) => set({ settingsModalOpen: open }),
+  setSessionsModalOpen: (open) => set({ sessionsModalOpen: open }),
+  setHostMappingModalOpen: (open) => set({ hostMappingModalOpen: open }),
+  setNetworkModalOpen: (open) => set({ networkModalOpen: open }),
+  setRulesBundleModalOpen: (open) => set({ rulesBundleModalOpen: open }),
+}));

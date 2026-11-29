@@ -1,0 +1,500 @@
+import {
+  FolderOpen,
+  HardDrive,
+  Keyboard,
+  Languages,
+  Monitor,
+  Moon,
+  Palette,
+  Settings,
+  Sliders,
+  Sun,
+} from "lucide-react";
+import { useEffect, useState } from "react";
+import { Button, FormField, Input, ModalDialog, Select, Switch, Tabs } from "@/components/ui";
+import { useT } from "@/i18n";
+import { openDataDir } from "@/services/tauriBridge";
+import { useAppStore } from "@/store/useAppStore";
+import { useLayoutStore } from "@/store/useLayoutStore";
+import {
+  type AppLocale,
+  type CodeFontSize,
+  type ThemeMode,
+  type UiDensity,
+  usePreferencesStore,
+} from "@/store/usePreferencesStore";
+import { formatBytes } from "@/utils/format";
+
+type SettingsTab = "general" | "appearance" | "capture" | "shortcuts";
+
+const STREAM_OPTIONS = ["1m", "2m", "5m", "10m", "20m", "50m"] as const;
+const CODE_FONT_SIZES: CodeFontSize[] = [11, 12, 13, 14];
+
+export function SettingsModal() {
+  const { t } = useT();
+  const open = useLayoutStore((s) => s.settingsModalOpen);
+  const setOpen = useLayoutStore((s) => s.setSettingsModalOpen);
+
+  const appSettings = useAppStore((s) => s.appSettings);
+  const storageStats = useAppStore((s) => s.storageStats);
+  const busyEngine = useAppStore((s) => s.busyEngine);
+  const refreshAppSettings = useAppStore((s) => s.refreshAppSettings);
+  const refreshSessions = useAppStore((s) => s.refreshSessions);
+  const saveAppSettings = useAppStore((s) => s.saveAppSettings);
+  const pruneStorage = useAppStore((s) => s.pruneStorage);
+  const showToast = useAppStore((s) => s.showToast);
+
+  const locale = usePreferencesStore((s) => s.locale);
+  const themeMode = usePreferencesStore((s) => s.themeMode);
+  const systemTheme = usePreferencesStore((s) => s.systemTheme);
+  const density = usePreferencesStore((s) => s.density);
+  const codeFontSize = usePreferencesStore((s) => s.codeFontSize);
+  const platformInfo = usePreferencesStore((s) => s.platformInfo);
+  const setLocale = usePreferencesStore((s) => s.setLocale);
+  const setThemeMode = usePreferencesStore((s) => s.setThemeMode);
+  const setDensity = usePreferencesStore((s) => s.setDensity);
+  const setCodeFontSize = usePreferencesStore((s) => s.setCodeFontSize);
+
+  const [tab, setTab] = useState<SettingsTab>("general");
+  const [proxyPort, setProxyPort] = useState("8888");
+  const [listenLan, setListenLan] = useState(false);
+  const [closeToTray, setCloseToTray] = useState(false);
+  const [streamLargeBodies, setStreamLargeBodies] = useState("5m");
+  const [maxSessions, setMaxSessions] = useState("20");
+  const [maxStorageMb, setMaxStorageMb] = useState("1024");
+
+  useEffect(() => {
+    if (open) {
+      void refreshAppSettings();
+      void refreshSessions();
+    }
+  }, [open, refreshAppSettings, refreshSessions]);
+
+  useEffect(() => {
+    if (!appSettings) return;
+    setProxyPort(String(appSettings.proxyPort));
+    setListenLan(appSettings.listenLan);
+    setCloseToTray(appSettings.closeToTray);
+    setStreamLargeBodies(appSettings.streamLargeBodies);
+    setMaxSessions(String(appSettings.maxSessions));
+    setMaxStorageMb(String(appSettings.maxStorageMb));
+  }, [appSettings, open]);
+
+  const parsedPort = Number(proxyPort);
+  const parsedMaxSessions = Number(maxSessions);
+  const parsedMaxStorageMb = Number(maxStorageMb);
+
+  const engineRestartNeeded =
+    appSettings != null &&
+    (parsedPort !== appSettings.proxyPort ||
+      listenLan !== appSettings.listenLan ||
+      streamLargeBodies !== appSettings.streamLargeBodies);
+
+  const hasBackendChanges =
+    appSettings != null &&
+    (engineRestartNeeded ||
+      closeToTray !== appSettings.closeToTray ||
+      parsedMaxSessions !== appSettings.maxSessions ||
+      parsedMaxStorageMb !== appSettings.maxStorageMb);
+
+  const handleSaveBackend = async () => {
+    if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
+      showToast("error", t("settings.errPortRange"));
+      return;
+    }
+    if (!Number.isInteger(parsedMaxSessions) || parsedMaxSessions < 1 || parsedMaxSessions > 200) {
+      showToast("error", t("settings.errMaxSessions"));
+      return;
+    }
+    if (
+      !Number.isInteger(parsedMaxStorageMb) ||
+      parsedMaxStorageMb < 50 ||
+      parsedMaxStorageMb > 51200
+    ) {
+      showToast("error", t("settings.errMaxStorage"));
+      return;
+    }
+    await saveAppSettings({
+      proxyPort: parsedPort,
+      listenLan,
+      closeToTray,
+      streamLargeBodies,
+      maxSessions: parsedMaxSessions,
+      maxStorageMb: parsedMaxStorageMb,
+    });
+  };
+
+  const modKey = platformInfo.os === "macos" ? "⌘" : "Ctrl";
+  const currentSystemLabel =
+    systemTheme === "dark" ? t("settings.themeDark") : t("settings.themeLight");
+
+  const quotaBytes = (storageStats?.max_storage_mb ?? 1024) * 1024 * 1024;
+  const usedBytes = storageStats?.total_bytes ?? 0;
+  const usagePct = Math.min(100, Math.round((usedBytes / Math.max(1, quotaBytes)) * 100));
+
+  const shortcuts: { keys: string; desc: string }[] = [
+    { keys: `${modKey} + ,`, desc: t("settings.shortcutSettings") },
+    { keys: `${modKey} + F / /`, desc: t("settings.shortcutSearch") },
+    { keys: `${modKey} + K`, desc: t("settings.shortcutClear") },
+    { keys: `${modKey} + E`, desc: t("settings.shortcutRecord") },
+    { keys: `${modKey} + Shift + P`, desc: t("settings.shortcutProxy") },
+    { keys: "↑ / ↓", desc: t("settings.shortcutNav") },
+    { keys: "Esc", desc: t("settings.shortcutEscape") },
+  ];
+
+  return (
+    <ModalDialog
+      open={open}
+      onClose={() => setOpen(false)}
+      title={t("settings.title")}
+      icon={<Settings className="h-4 w-4 text-accent" aria-hidden="true" />}
+      size="lg"
+      footer={
+        tab === "general" || tab === "capture" ? (
+          <div className="flex w-full items-center justify-between gap-2">
+            <span className="text-[11px] text-fg-muted">
+              {engineRestartNeeded ? t("settings.proxyPortHelp") : ""}
+            </span>
+            <div className="flex items-center gap-2">
+              <Button variant="ghost" size="sm" onClick={() => setOpen(false)}>
+                {t("common.close")}
+              </Button>
+              <Button
+                variant="primary"
+                size="sm"
+                disabled={!hasBackendChanges}
+                loading={busyEngine}
+                onClick={() => void handleSaveBackend()}
+              >
+                {engineRestartNeeded
+                  ? t("settings.applyEngineChanges")
+                  : t("settings.saveChanges")}
+              </Button>
+            </div>
+          </div>
+        ) : undefined
+      }
+    >
+      <div className="space-y-4">
+        <Tabs<SettingsTab>
+          activeId={tab}
+          onChange={setTab}
+          items={[
+            {
+              id: "general",
+              icon: <Sliders className="h-3.5 w-3.5" aria-hidden="true" />,
+              label: t("settings.tabGeneral"),
+            },
+            {
+              id: "appearance",
+              icon: <Palette className="h-3.5 w-3.5" aria-hidden="true" />,
+              label: t("settings.tabAppearance"),
+            },
+            {
+              id: "capture",
+              icon: <HardDrive className="h-3.5 w-3.5" aria-hidden="true" />,
+              label: t("settings.tabCapture"),
+            },
+            {
+              id: "shortcuts",
+              icon: <Keyboard className="h-3.5 w-3.5" aria-hidden="true" />,
+              label: t("settings.tabShortcuts"),
+            },
+          ]}
+        />
+
+        {tab === "general" && (
+          <div className="space-y-4">
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <FormField
+                label={t("settings.proxyPort")}
+                htmlFor="settings-proxy-port"
+                hint={t("settings.proxyPortHelp")}
+              >
+                <Input
+                  id="settings-proxy-port"
+                  type="number"
+                  min={1}
+                  max={65535}
+                  value={proxyPort}
+                  onChange={(e) => setProxyPort(e.target.value)}
+                  className="font-mono-code"
+                />
+              </FormField>
+
+              <FormField label={t("settings.dataDir")}>
+                <div className="flex items-center gap-2">
+                  <Input
+                    readOnly
+                    value={appSettings?.dataDir ?? "—"}
+                    className="flex-1 font-mono-code text-[11px] text-fg-muted"
+                  />
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => void openDataDir().catch((e) => showToast("error", String(e)))}
+                  >
+                    <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>{t("settings.openDataDir")}</span>
+                  </Button>
+                </div>
+              </FormField>
+            </div>
+
+            <div className="space-y-3.5 rounded-[10px] border border-border bg-surface-subtle p-4">
+              <div className="flex items-start justify-between gap-4">
+                <div className="space-y-0.5">
+                  <p className="text-xs font-medium text-fg">{t("settings.listenLan")}</p>
+                  <p className="text-[11px] text-fg-muted">{t("settings.listenLanHelp")}</p>
+                </div>
+                <Switch
+                  checked={listenLan}
+                  onChange={setListenLan}
+                  ariaLabel={t("settings.listenLan")}
+                />
+              </div>
+
+              <div className="h-px bg-border-subtle" />
+
+              <div className="flex items-start justify-between gap-4">
+                <div className="space-y-0.5">
+                  <p className="text-xs font-medium text-fg">{t("settings.closeToTray")}</p>
+                  <p className="text-[11px] text-fg-muted">{t("settings.closeToTrayHelp")}</p>
+                </div>
+                <Switch
+                  checked={closeToTray}
+                  onChange={setCloseToTray}
+                  ariaLabel={t("settings.closeToTray")}
+                />
+              </div>
+            </div>
+          </div>
+        )}
+
+        {tab === "appearance" && (
+          <div className="space-y-4">
+            {/* Language Switcher */}
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-[10px] border border-border bg-surface-subtle p-4">
+              <div className="space-y-0.5">
+                <p className="flex items-center gap-1.5 text-xs font-medium text-fg">
+                  <Languages className="h-3.5 w-3.5 text-cyan" aria-hidden="true" />
+                  <span>{t("settings.language")}</span>
+                </p>
+                <p className="text-[11px] text-fg-muted">{t("settings.languageHelp")}</p>
+              </div>
+              <div className="inline-flex rounded-[10px] border border-border bg-field p-0.5">
+                {(
+                  [
+                    { value: "en", label: "English" },
+                    { value: "zh-CN", label: "简体中文" },
+                  ] as { value: AppLocale; label: string }[]
+                ).map((item) => (
+                  <Button
+                    key={item.value}
+                    variant={locale === item.value ? "primary" : "ghost"}
+                    size="xs"
+                    pressed={locale === item.value}
+                    onClick={() => setLocale(item.value)}
+                  >
+                    {item.label}
+                  </Button>
+                ))}
+              </div>
+            </div>
+
+            {/* Tri-State Theme Switcher */}
+            <div className="space-y-2.5 rounded-[10px] border border-border bg-surface-subtle p-4">
+              <p className="text-xs font-medium text-fg">{t("settings.theme")}</p>
+              <div className="grid grid-cols-3 gap-2">
+                {(
+                  [
+                    {
+                      value: "system",
+                      label: t("settings.themeSystem", { current: currentSystemLabel }),
+                      icon: Monitor,
+                    },
+                    { value: "light", label: t("settings.themeLight"), icon: Sun },
+                    { value: "dark", label: t("settings.themeDark"), icon: Moon },
+                  ] as { value: ThemeMode; label: string; icon: typeof Sun }[]
+                ).map((item) => {
+                  const Icon = item.icon;
+                  const active = themeMode === item.value;
+                  return (
+                    <button
+                      key={item.value}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => setThemeMode(item.value)}
+                      className={`flex cursor-pointer items-center justify-center gap-1.5 rounded-[8px] border px-2.5 py-2 text-xs font-medium transition-colors ${
+                        active
+                          ? "border-border-strong bg-accent-soft text-fg"
+                          : "border-field-border bg-field text-fg-secondary hover:bg-surface-hover hover:text-fg"
+                      }`}
+                    >
+                      <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      <span className="truncate">{item.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Density + Code Font Size */}
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <div className="space-y-2.5 rounded-[10px] border border-border bg-surface-subtle p-4">
+                <p className="text-xs font-medium text-fg">{t("settings.density")}</p>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {(
+                    [
+                      { value: "compact", label: t("settings.densityCompact") },
+                      { value: "default", label: t("settings.densityDefault") },
+                      { value: "comfortable", label: t("settings.densityComfortable") },
+                    ] as { value: UiDensity; label: string }[]
+                  ).map((item) => (
+                    <Button
+                      key={item.value}
+                      variant={density === item.value ? "primary" : "secondary"}
+                      size="xs"
+                      pressed={density === item.value}
+                      onClick={() => setDensity(item.value)}
+                    >
+                      {item.label}
+                    </Button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="space-y-2.5 rounded-[10px] border border-border bg-surface-subtle p-4">
+                <p className="text-xs font-medium text-fg">{t("settings.codeFontSize")}</p>
+                <div className="grid grid-cols-4 gap-1.5">
+                  {CODE_FONT_SIZES.map((sz) => (
+                    <Button
+                      key={sz}
+                      variant={codeFontSize === sz ? "primary" : "secondary"}
+                      size="xs"
+                      pressed={codeFontSize === sz}
+                      onClick={() => setCodeFontSize(sz)}
+                      className="font-mono-code"
+                    >
+                      {sz}px
+                    </Button>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {tab === "capture" && (
+          <div className="space-y-4">
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+              <FormField
+                label={t("settings.streamLargeBodies")}
+                htmlFor="settings-stream-threshold"
+                hint={t("settings.streamLargeBodiesHelp")}
+              >
+                <Select
+                  id="settings-stream-threshold"
+                  value={streamLargeBodies}
+                  onChange={(e) => setStreamLargeBodies(e.target.value)}
+                  className="font-mono-code"
+                >
+                  {STREAM_OPTIONS.map((opt) => (
+                    <option key={opt} value={opt}>
+                      {opt.toUpperCase()}iB
+                    </option>
+                  ))}
+                </Select>
+              </FormField>
+
+              <FormField
+                label={t("settings.maxSessions")}
+                htmlFor="settings-max-sessions"
+                hint={t("settings.maxSessionsHelp")}
+              >
+                <Input
+                  id="settings-max-sessions"
+                  type="number"
+                  min={1}
+                  max={200}
+                  value={maxSessions}
+                  onChange={(e) => setMaxSessions(e.target.value)}
+                  className="font-mono-code"
+                />
+              </FormField>
+
+              <FormField
+                label={t("settings.maxStorageMb")}
+                htmlFor="settings-max-storage"
+                hint={t("settings.maxStorageMbHelp")}
+              >
+                <Input
+                  id="settings-max-storage"
+                  type="number"
+                  min={50}
+                  max={51200}
+                  value={maxStorageMb}
+                  onChange={(e) => setMaxStorageMb(e.target.value)}
+                  className="font-mono-code"
+                />
+              </FormField>
+            </div>
+
+            {storageStats && (
+              <div className="rounded-[10px] border border-border bg-surface-subtle p-4 space-y-2.5">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-medium text-fg">{t("settings.storageUsage")}</span>
+                  <span className="font-mono-code text-[11px] text-fg-secondary">
+                    {t("settings.storageSummary", {
+                      used: formatBytes(storageStats.total_bytes),
+                      maxMb: storageStats.max_storage_mb,
+                      sessions: storageStats.session_count,
+                      maxSessions: storageStats.max_sessions,
+                      flows: storageStats.flow_count,
+                    })}
+                  </span>
+                </div>
+                <div className="h-1.5 w-full overflow-hidden rounded-[3px] border border-border-subtle bg-field">
+                  <div
+                    style={{ width: `${usagePct}%` }}
+                    className={`h-full rounded-[2px] transition-all ${
+                      usagePct > 85 ? "bg-danger" : usagePct > 65 ? "bg-warning" : "bg-accent"
+                    }`}
+                  />
+                </div>
+                <div className="flex items-center justify-between text-[11px] text-fg-muted">
+                  <span className="font-mono-code">
+                    SQLite: {formatBytes(storageStats.db_bytes)} · Blobs:{" "}
+                    {formatBytes(storageStats.blob_bytes)}
+                  </span>
+                  <Button variant="secondary" size="xs" onClick={() => void pruneStorage()}>
+                    {t("settings.pruneNow")}
+                  </Button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {tab === "shortcuts" && (
+          <div className="overflow-hidden rounded-[10px] border border-border bg-surface">
+            <table className="w-full text-xs">
+              <tbody className="divide-y divide-border-subtle">
+                {shortcuts.map((row) => (
+                  <tr key={row.keys} className="hover:bg-surface-hover">
+                    <td className="px-4 py-2.5 text-fg">{row.desc}</td>
+                    <td className="px-4 py-2.5 text-right">
+                      <kbd className="gp-kbd px-2 py-0.5 text-[11px] text-fg-secondary">
+                        {row.keys}
+                      </kbd>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    </ModalDialog>
+  );
+}

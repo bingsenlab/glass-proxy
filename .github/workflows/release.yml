@@ -1,0 +1,323 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional version label for manual builds"
+        required: false
+        default: "dev-snapshot"
+
+permissions:
+  contents: write
+
+jobs:
+  verify-version:
+    name: Verify Manifest Versions
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Check version synchronization
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            node scripts/check-version.mjs --tag "${GITHUB_REF_NAME}"
+          else
+            node scripts/check-version.mjs
+          fi
+          VERSION=$(node -e 'console.log(JSON.parse(require("fs").readFileSync("src-tauri/tauri.conf.json","utf8")).version)')
+          IS_PRE="false"
+          if [[ "${VERSION}" == *-* ]]; then
+            IS_PRE="true"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=${IS_PRE}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release version=${VERSION} (prerelease=${IS_PRE})"
+
+  build:
+    name: Build Installer (${{ matrix.platform }})
+    needs: verify-version
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            platform: macos-arm64
+            dmg_arch: aarch64
+          - os: macos-15-intel
+            platform: macos-x64
+            dmg_arch: x64
+          - os: windows-latest
+            platform: windows-x64
+            dmg_arch: x64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build and smoke-test frozen Python sidecar
+        run: pnpm engine:build
+
+      - name: Import Apple Developer ID certificate and API Key (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY_CONTENT: ${{ secrets.APPLE_API_KEY_CONTENT }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${APPLE_CERTIFICATE}" && -n "${APPLE_CERTIFICATE_PASSWORD}" && -n "${APPLE_SIGNING_IDENTITY}" ]]; then
+            KEYCHAIN_PATH="${RUNNER_TEMP}/glassproxy-signing.keychain-db"
+            KEYCHAIN_PASS="$(openssl rand -hex 24)"
+            CERT_PATH="${RUNNER_TEMP}/developer_id.p12"
+
+            printf '%s' "${APPLE_CERTIFICATE}" | base64 --decode > "${CERT_PATH}"
+            chmod 600 "${CERT_PATH}"
+
+            security create-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+            security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
+            security unlock-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+            security import "${CERT_PATH}" -k "${KEYCHAIN_PATH}" -P "${APPLE_CERTIFICATE_PASSWORD}" -T /usr/bin/codesign -T /usr/bin/security
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+            security list-keychains -d user -s "${KEYCHAIN_PATH}" login.keychain-db
+            rm -f "${CERT_PATH}"
+
+            security find-identity -v -p codesigning "${KEYCHAIN_PATH}"
+            echo "HAS_MACOS_SIGNING=true" >> "$GITHUB_ENV"
+            echo "SIGNING_KEYCHAIN_PATH=${KEYCHAIN_PATH}" >> "$GITHUB_ENV"
+
+            if [[ -n "${APPLE_API_KEY}" && -n "${APPLE_API_ISSUER}" && -n "${APPLE_API_KEY_CONTENT}" ]]; then
+              API_KEY_FILE="${RUNNER_TEMP}/AuthKey_${APPLE_API_KEY}.p8"
+              printf '%s\n' "${APPLE_API_KEY_CONTENT}" > "${API_KEY_FILE}"
+              chmod 600 "${API_KEY_FILE}"
+              echo "APPLE_API_KEY_PATH=${API_KEY_FILE}" >> "$GITHUB_ENV"
+              echo "HAS_MACOS_NOTARIZATION=true" >> "$GITHUB_ENV"
+            else
+              echo "::warning::Apple Developer ID certificate is configured, but App Store Connect API Key secrets are incomplete; notarization will be skipped."
+              echo "HAS_MACOS_NOTARIZATION=false" >> "$GITHUB_ENV"
+            fi
+          else
+            echo "::warning::Apple Developer ID signing secrets are not configured; producing ad-hoc unsigned macOS bundle."
+            echo "HAS_MACOS_SIGNING=false" >> "$GITHUB_ENV"
+            echo "HAS_MACOS_NOTARIZATION=false" >> "$GITHUB_ENV"
+          fi
+
+      - name: Recursively sign PyInstaller sidecar binaries (macOS)
+        if: runner.os == 'macOS' && env.HAS_MACOS_SIGNING == 'true'
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: node scripts/sign-engine-macos.mjs --require-signing
+
+      - name: Build Tauri installer bundle (macOS)
+        if: runner.os == 'macOS'
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY_PATH: ${{ env.APPLE_API_KEY_PATH }}
+        run: pnpm tauri build
+
+      - name: Normalize, sign, notarize, verify DMG and checksums (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY_PATH: ${{ env.APPLE_API_KEY_PATH }}
+        run: |
+          ARGS=(--arch "${{ matrix.dmg_arch }}" --out-dir release-artifacts)
+          if [[ "${HAS_MACOS_SIGNING}" == "true" && "${HAS_MACOS_NOTARIZATION}" == "true" ]]; then
+            ARGS+=(--require-signing)
+          fi
+          node scripts/notarize-dmg-macos.mjs "${ARGS[@]}"
+          ls -lh release-artifacts
+
+      - name: Cleanup temporary macOS keychain and API key
+        if: always() && runner.os == 'macOS'
+        shell: bash
+        run: |
+          if [[ -n "${SIGNING_KEYCHAIN_PATH:-}" && -f "${SIGNING_KEYCHAIN_PATH}" ]]; then
+            security delete-keychain "${SIGNING_KEYCHAIN_PATH}" || true
+          fi
+          if [[ -n "${APPLE_API_KEY_PATH:-}" && -f "${APPLE_API_KEY_PATH}" ]]; then
+            rm -f "${APPLE_API_KEY_PATH}"
+          fi
+
+      - name: Build Tauri installer bundle (Windows)
+        if: runner.os == 'Windows'
+        run: pnpm tauri build
+
+      - name: Collect installers and SHA-256 checksums (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release-artifacts | Out-Null
+          Get-ChildItem -Path src-tauri/target/release/bundle -Recurse -Include *.msi,*.exe | ForEach-Object {
+            Copy-Item $_.FullName -Destination release-artifacts/
+          }
+          $checksumLines = Get-ChildItem -Path release-artifacts -File | ForEach-Object {
+            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "$hash  $($_.Name)"
+          }
+          $checksumLines | Set-Content -Path "release-artifacts/SHA256SUMS-${{ matrix.platform }}.txt" -Encoding utf8
+          Get-ChildItem release-artifacts
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: glassproxy-${{ matrix.platform }}
+          path: release-artifacts/*
+
+  publish-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [verify-version, build]
+    runs-on: ubuntu-latest
+    outputs:
+      arm64_sha: ${{ steps.digests.outputs.arm64_sha }}
+      x64_sha: ${{ steps.digests.outputs.x64_sha }}
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-artifacts
+          merge-multiple: true
+
+      - name: Aggregate SHA256SUMS and extract macOS digests
+        id: digests
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ needs.verify-version.outputs.version }}"
+          cat dist-artifacts/SHA256SUMS-*.txt | sort -k2 > dist-artifacts/SHA256SUMS.txt
+          rm -f dist-artifacts/SHA256SUMS-*.txt
+          cat dist-artifacts/SHA256SUMS.txt
+
+          ARM64_SHA=$(awk -v f="GlassProxy_${VERSION}_aarch64.dmg" '$2 == f {print $1}' dist-artifacts/SHA256SUMS.txt)
+          X64_SHA=$(awk -v f="GlassProxy_${VERSION}_x64.dmg" '$2 == f {print $1}' dist-artifacts/SHA256SUMS.txt)
+          if [[ -z "${ARM64_SHA}" || -z "${X64_SHA}" ]]; then
+            echo "Failed to extract macOS DMG SHA-256 digests from SHA256SUMS.txt" >&2
+            exit 1
+          fi
+          echo "arm64_sha=${ARM64_SHA}" >> "$GITHUB_OUTPUT"
+          echo "x64_sha=${X64_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: false
+          prerelease: ${{ needs.verify-version.outputs.is_prerelease == 'true' }}
+          generate_release_notes: true
+          files: dist-artifacts/*
+
+  update-homebrew-tap:
+    if: startsWith(github.ref, 'refs/tags/v') && needs.verify-version.outputs.is_prerelease != 'true'
+    needs: [verify-version, publish-release]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check HOMEBREW_TAP_TOKEN availability
+        id: check
+        shell: bash
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [[ -z "${TAP_TOKEN}" ]]; then
+            echo "::warning::HOMEBREW_TAP_TOKEN secret is not set; skipping automatic bingsenlab/homebrew-tap Cask update."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout glass-proxy scripts
+        if: steps.check.outputs.enabled == 'true'
+        uses: actions/checkout@v4
+        with:
+          path: glass-proxy
+
+      - name: Checkout bingsenlab/homebrew-tap
+        if: steps.check.outputs.enabled == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: bingsenlab/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: homebrew-tap
+
+      - name: Setup Node.js
+        if: steps.check.outputs.enabled == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Render and validate Casks/glass-proxy.rb
+        if: steps.check.outputs.enabled == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          node glass-proxy/scripts/render-homebrew-cask.mjs \
+            --version "${{ needs.verify-version.outputs.version }}" \
+            --arm64-sha "${{ needs.publish-release.outputs.arm64_sha }}" \
+            --x64-sha "${{ needs.publish-release.outputs.x64_sha }}" \
+            --out homebrew-tap/Casks/glass-proxy.rb
+          ruby -c homebrew-tap/Casks/glass-proxy.rb
+
+      - name: Commit and push updated Cask to bingsenlab/homebrew-tap
+        if: steps.check.outputs.enabled == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd homebrew-tap
+          if git diff --quiet Casks/glass-proxy.rb && git ls-files --error-unmatch Casks/glass-proxy.rb >/dev/null 2>&1; then
+            echo "Casks/glass-proxy.rb is already up to date."
+            exit 0
+          fi
+          git config user.name "BingsenLab Release Bot"
+          git config user.email "14737807+LonlyCat@users.noreply.github.com"
+          git add Casks/glass-proxy.rb
+          git commit -m "glass-proxy: bump to v${{ needs.verify-version.outputs.version }}"
+          git push origin HEAD

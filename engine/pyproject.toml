@@ -1,0 +1,39 @@
+[project]
+name = "glass-engine"
+version = "0.1.0"
+description = "GlassProxy mitmproxy sidecar engine with SQLite WAL+FTS5 storage and local control API"
+license = { text = "MIT" }
+authors = [{ name = "BingsenLab" }]
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "mitmproxy>=11.0.0",
+    "aiohttp>=3.10.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/bingsenlab/glass-proxy"
+Repository = "https://github.com/bingsenlab/glass-proxy"
+Issues = "https://github.com/bingsenlab/glass-proxy/issues"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+    "httpx>=0.27.0",
+    "websockets>=13.0",
+]
+build = [
+    "pyinstaller>=6.11.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/glass_engine"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
