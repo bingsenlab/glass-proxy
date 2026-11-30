@@ -512,8 +512,20 @@ mod tests {
         remove_state(&tmp);
         let mock = Arc::new(MockProxyProvider::with_initial("10.1.2.3", 3128, true));
 
-        // PID 1 (launchd on macOS / init on Unix) is always alive and != current PID.
-        let foreign_pid = 1u32;
+        // Pick a live PID distinct from the current process (PID 1 on Unix; a live dummy child on Windows).
+        #[cfg(unix)]
+        let (foreign_pid, _dummy_child): (u32, Option<std::process::Child>) = (1u32, None);
+        #[cfg(windows)]
+        let (foreign_pid, mut _dummy_child) = {
+            let child = std::process::Command::new("cmd")
+                .args(["/C", "more"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn dummy live child process on Windows");
+            (child.id(), Some(child))
+        };
         assert_ne!(foreign_pid, std::process::id());
         save_state_atomic(
             &tmp,
@@ -534,6 +546,11 @@ mod tests {
         // Foreign snapshot must remain untouched on disk
         assert!(tmp.exists());
         assert!(mock.restore_calls.lock().unwrap().is_empty());
+        #[cfg(windows)]
+        if let Some(ref mut child) = _dummy_child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
         remove_state(&tmp);
         let _ = std::fs::remove_file(state_file::state_lock_path(&tmp));
     }
