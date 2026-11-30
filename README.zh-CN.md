@@ -19,7 +19,24 @@
   <p>
     <a href="README.md">English</a> · <strong>简体中文</strong>
   </p>
+
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/screenshot-zh-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/screenshot-light.png" />
+    <img src="docs/assets/screenshot-zh-dark.png" alt="GlassProxy 桌面抓包工作台（实时 HTTPS、GraphQL、SSE 与 WebSocket 调试）" width="100%" />
+  </picture>
 </div>
+
+<details>
+  <summary>查看更多界面截图（深色中文 SSE · 深色英文 JSON · 浅色 GraphQL）</summary>
+  <br />
+  <p><strong>简体中文深色主题 — 零延迟 SSE 事件流解析</strong></p>
+  <img src="docs/assets/screenshot-zh-dark.png" alt="GlassProxy 简体中文深色主题 SSE 视图" width="100%" />
+  <p><strong>英文深色主题 — HTTP/2 JSON 响应检视</strong></p>
+  <img src="docs/assets/screenshot-dark.png" alt="GlassProxy 英文深色主题" width="100%" />
+  <p><strong>浅色主题 — 内置 GraphQL 视图</strong></p>
+  <img src="docs/assets/screenshot-light.png" alt="GlassProxy 浅色主题 GraphQL 视图" width="100%" />
+</details>
 
 ---
 

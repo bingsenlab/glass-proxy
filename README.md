@@ -19,7 +19,24 @@
   <p>
     <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a>
   </p>
+
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/screenshot-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/screenshot-light.png" />
+    <img src="docs/assets/screenshot-dark.png" alt="GlassProxy desktop workbench showing HTTPS, GraphQL, SSE, and WebSocket capture" width="100%" />
+  </picture>
 </div>
+
+<details>
+  <summary>More screenshots (Dark Theme · Light Theme GraphQL · Bilingual SSE Stream)</summary>
+  <br />
+  <p><strong>Dark Theme — HTTP/2 JSON Inspector</strong></p>
+  <img src="docs/assets/screenshot-dark.png" alt="GlassProxy Dark Theme" width="100%" />
+  <p><strong>Light Theme — Built-in GraphQL Viewer</strong></p>
+  <img src="docs/assets/screenshot-light.png" alt="GlassProxy Light Theme with GraphQL Viewer" width="100%" />
+  <p><strong>Bilingual UI (简体中文) — Zero-Delay SSE Stream Inspector</strong></p>
+  <img src="docs/assets/screenshot-zh-dark.png" alt="GlassProxy Simplified Chinese SSE Stream Inspector" width="100%" />
+</details>
 
 ---
 
