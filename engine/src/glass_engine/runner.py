@@ -44,6 +44,47 @@ from .wireguard import (
 
 logger = logging.getLogger("glass_engine")
 
+
+def _install_mitmproxy_close_connection_guard() -> None:
+    """Guard against an upstream mitmproxy ConnectionHandler cancellation race.
+
+    In mitmproxy 12.x (`proxy/server.py`), cancelling `handle_connection()` while it
+    awaits `server_event(DataReceived)` (e.g., aborting a >5 MiB upload at a request
+    breakpoint) unwinds past `writer.close()`, leaving the client TCP socket open until
+    client timeout. Attaching a completion callback ensures `writer.close()` always runs.
+    """
+    from mitmproxy.connection import ConnectionState
+    from mitmproxy.proxy.server import ConnectionHandler
+
+    if getattr(ConnectionHandler.close_connection, "_glass_close_guard", False):
+        return
+
+    orig_close = ConnectionHandler.close_connection
+
+    def _guarded_close_connection(self: Any, connection: Any, half_close: bool = False) -> None:
+        io = self.transports.get(connection)
+        orig_close(self, connection, half_close)
+        if not half_close and connection.state is ConnectionState.CLOSED and io is not None:
+            writer = io.writer
+            handler = io.handler
+            if writer is not None:
+
+                def _ensure_closed(_fut: Any = None) -> None:
+                    try:
+                        if not writer.is_closing():
+                            writer.close()
+                    except Exception:
+                        pass
+                    self.transports.pop(connection, None)
+
+                if handler is not None and not handler.done():
+                    handler.add_done_callback(_ensure_closed)
+                else:
+                    _ensure_closed()
+
+    setattr(_guarded_close_connection, "_glass_close_guard", True)
+    ConnectionHandler.close_connection = _guarded_close_connection  # type: ignore[method-assign]
+
 # Always excluded in "all apps" local transparent capture mode to avoid VPN loops and SSH/git hangs
 DEFAULT_LOCAL_EXCLUDES = (
     "!Surge",
@@ -543,6 +584,7 @@ class EngineRunner:
         t.start()
 
     async def run(self, on_ready: Callable[[dict[str, Any]], None] | None = None) -> None:
+        _install_mitmproxy_close_connection_guard()
         loop = asyncio.get_running_loop()
         self.config.data_dir.mkdir(parents=True, exist_ok=True)
         self.config.certs_dir.mkdir(parents=True, exist_ok=True)

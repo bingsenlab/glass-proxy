@@ -14,6 +14,9 @@ on:
 permissions:
   contents: write
 
+env:
+  UV_PYTHON_PREFERENCE: only-managed
+
 jobs:
   verify-version:
     name: Verify Manifest Versions
@@ -96,6 +99,19 @@ jobs:
 
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
+
+      - name: Configure static OpenSSL for macOS Intel cryptography build
+        if: matrix.platform == 'macos-x64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! brew --prefix openssl@3 >/dev/null 2>&1; then
+            brew install openssl@3
+          fi
+          OPENSSL_PREFIX="$(brew --prefix openssl@3)"
+          echo "OPENSSL_DIR=${OPENSSL_PREFIX}" >> "$GITHUB_ENV"
+          echo "OPENSSL_STATIC=1" >> "$GITHUB_ENV"
+          uv cache clean cryptography || true
 
       - name: Build and smoke-test frozen Python sidecar
         run: pnpm engine:build

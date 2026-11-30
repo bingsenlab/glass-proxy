@@ -67,6 +67,21 @@ function verifyCodesign(filePath) {
   });
 }
 
+function collectFrameworks(dir, out = []) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (entry.isSymbolicLink() || !entry.isDirectory()) {
+      continue;
+    }
+    const fullPath = path.join(dir, entry.name);
+    if (entry.name.endsWith(".framework")) {
+      out.push(fullPath);
+    } else {
+      collectFrameworks(fullPath, out);
+    }
+  }
+  return out;
+}
+
 function main() {
   if (process.platform !== "darwin") {
     console.log("[sign-engine] Non-macOS platform detected; skipping.");
@@ -99,15 +114,18 @@ function main() {
 
   const allFiles = collectFiles(engineDir);
   const machOFiles = allFiles.filter(isMachO);
+  const frameworks = collectFrameworks(engineDir).sort(
+    (a, b) => b.split(path.sep).length - a.split(path.sep).length || a.localeCompare(b),
+  );
   const mainResolved = path.resolve(mainExecutable);
 
-  // Sign deepest nested shared libraries first (inside-out), then the main executable.
+  // Sign deepest nested shared libraries first (inside-out), then any .framework bundles, then main executable.
   const nestedBinaries = machOFiles
     .filter((f) => path.resolve(f) !== mainResolved)
     .sort((a, b) => b.split(path.sep).length - a.split(path.sep).length || a.localeCompare(b));
 
   console.log(
-    `[sign-engine] Signing ${nestedBinaries.length} nested Mach-O libraries + glass-engine with "${identity}"`,
+    `[sign-engine] Signing ${nestedBinaries.length} nested Mach-O libraries, ${frameworks.length} frameworks + glass-engine with "${identity}"`,
   );
 
   for (const bin of nestedBinaries) {
@@ -117,12 +135,19 @@ function main() {
     verifyCodesign(bin);
   }
 
+  for (const fw of frameworks) {
+    const rel = path.relative(engineDir, fw);
+    console.log(`  signing framework ${rel}`);
+    codesign(fw, identity);
+    verifyCodesign(fw);
+  }
+
   console.log("  signing glass-engine (with entitlements.engine.plist)");
   codesign(mainExecutable, identity, engineEntitlements);
   verifyCodesign(mainExecutable);
 
   console.log(
-    `[sign-engine] Successfully signed and verified ${nestedBinaries.length + 1} Mach-O binaries.`,
+    `[sign-engine] Successfully signed and verified ${nestedBinaries.length + 1} Mach-O binaries and ${frameworks.length} frameworks.`,
   );
 }
 

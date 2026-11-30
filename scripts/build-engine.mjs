@@ -25,7 +25,15 @@ const binName = isWin ? "glass-engine.exe" : "glass-engine";
 
 function runSync(cmd, args, opts = {}) {
   console.log(`> ${cmd} ${args.join(" ")}`);
-  execFileSync(cmd, args, { stdio: "inherit", cwd: rootDir, ...opts });
+  const env = {
+    // Prefer uv-managed standalone Python so macOS builds never accidentally pick
+    // `/Library/Frameworks/Python.framework` (which causes symlink notarization issues
+    // and OpenSSL dylib version collisions on Intel runners).
+    UV_PYTHON_PREFERENCE: process.env.UV_PYTHON_PREFERENCE || "only-managed",
+    ...process.env,
+    ...(opts.env || {}),
+  };
+  execFileSync(cmd, args, { stdio: "inherit", cwd: rootDir, ...opts, env });
 }
 
 async function smokeTest(binaryPath) {
