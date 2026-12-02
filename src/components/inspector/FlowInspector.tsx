@@ -319,6 +319,7 @@ export function FlowInspector() {
             flowId={detail.id}
             side="request"
             meta={detail.request_body_meta}
+            headers={detail.req_headers}
             isStreamed={detail.is_req_streamed}
           />
         )}
@@ -331,6 +332,7 @@ export function FlowInspector() {
             flowId={detail.id}
             side="response"
             meta={detail.response_body_meta}
+            headers={detail.res_headers}
             isStreamed={detail.is_res_streamed}
           />
         )}

@@ -130,6 +130,12 @@ export interface AndroidCertExportResult {
   exportedPath: string;
 }
 
+export interface SavedAttachmentResult {
+  savedPath: string;
+  filename: string;
+  sizeBytes: number;
+}
+
 export interface SslRule {
   pattern: string;
   enabled: boolean;

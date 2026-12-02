@@ -1,4 +1,5 @@
 import type {
+  FlowAttachmentsAnalysis,
   FlowBodyPayload,
   FlowDetail,
   FlowEvent,
@@ -297,6 +298,39 @@ export class EngineApiClient {
     return this.request<FlowBodyPayload>(
       `/flows/${encodeURIComponent(flowId)}/body/${side}${suffix}`,
     );
+  }
+
+  getFlowAttachments(
+    flowId: string,
+    side: "request" | "response",
+    signal?: AbortSignal,
+  ): Promise<FlowAttachmentsAnalysis> {
+    return this.request<FlowAttachmentsAnalysis>(
+      `/flows/${encodeURIComponent(flowId)}/attachments/${side}`,
+      signal ? { signal } : undefined,
+    );
+  }
+
+  async fetchFlowAttachmentBlob(
+    flowId: string,
+    side: "request" | "response",
+    attachmentId: string,
+    signal?: AbortSignal,
+  ): Promise<{ blob: Blob; contentType: string }> {
+    const resp = await fetch(
+      `${this.baseUrl}/flows/${encodeURIComponent(flowId)}/attachments/${side}/${encodeURIComponent(attachmentId)}`,
+      {
+        headers: { Authorization: `Bearer ${this.token}` },
+        signal,
+      },
+    );
+    if (!resp.ok) {
+      const text = await resp.text().catch(() => "");
+      throw new Error(`Engine API ${resp.status}: ${text || resp.statusText}`);
+    }
+    const blob = await resp.blob();
+    const contentType = resp.headers.get("Content-Type") || blob.type || "application/octet-stream";
+    return { blob, contentType };
   }
 
   async getFlowEvents(

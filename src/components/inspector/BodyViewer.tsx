@@ -3,8 +3,11 @@ import {
   Binary,
   Check,
   Copy,
+  Download,
   Hexagon,
+  Image as ImageIcon,
   KeyRound,
+  Paperclip,
   RefreshCw,
   Settings2,
   WrapText,
@@ -12,12 +15,19 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui";
 import { useT } from "@/i18n";
+import { isTauriRuntime, saveFlowAttachment } from "@/services/tauriBridge";
 import { useAppStore } from "@/store/useAppStore";
 import { useLayoutStore } from "@/store/useLayoutStore";
-import type { BodyMeta, FlowBodyPayload } from "@/types/flow";
+import type { BodyMeta, FlowAttachmentsAnalysis, FlowBodyPayload } from "@/types/flow";
 import type { DecryptHookRunResult, ProtobufDecodeResult } from "@/types/ipc";
+import {
+  isProtobufContentType,
+  shouldInspectAttachments,
+  triggerBrowserBlobDownload,
+} from "@/utils/attachments";
 import { prettyFormatJsonLossless } from "@/utils/diff";
 import { formatBytes } from "@/utils/format";
+import { AttachmentViewer } from "./AttachmentViewer";
 import { CodeEditorView, type CodeLanguage } from "./CodeEditorView";
 import { detectGraphQLPayload, GraphQLViewer } from "./GraphQLViewer";
 
@@ -25,17 +35,12 @@ interface BodyViewerProps {
   flowId: string;
   side: "request" | "response";
   meta: BodyMeta | null;
+  headers?: [string, string][];
   isStreamed: boolean;
 }
 
-type ViewMode = "pretty" | "raw" | "hex" | "graphql" | "protobuf" | "decrypted";
+type ViewMode = "preview" | "pretty" | "raw" | "hex" | "graphql" | "protobuf" | "decrypted";
 const PAGE_BYTES = 262_144;
-
-function isProtoContentType(ct: string | null | undefined): boolean {
-  if (!ct) return false;
-  const low = ct.split(";")[0]?.trim().toLowerCase() ?? "";
-  return low.startsWith("application/grpc") || low.includes("protobuf");
-}
 
 function detectLanguage(contentType: string | null, content: string): CodeLanguage {
   const ct = (contentType ?? "").toLowerCase();
@@ -50,9 +55,10 @@ function detectLanguage(contentType: string | null, content: string): CodeLangua
   return "plain";
 }
 
-export function BodyViewer({ flowId, side, meta, isStreamed }: BodyViewerProps) {
+export function BodyViewer({ flowId, side, meta, headers, isStreamed }: BodyViewerProps) {
   const { t } = useT();
   const api = useAppStore((s) => s.api);
+  const showToast = useAppStore((s) => s.showToast);
   const protoSchemas = useAppStore((s) => s.protoSchemas);
   const decryptHooks = useAppStore((s) => s.decryptHooks);
   const setProtoModalOpen = useLayoutStore((s) => s.setProtoModalOpen);
@@ -65,6 +71,12 @@ export function BodyViewer({ flowId, side, meta, isStreamed }: BodyViewerProps) 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [quickExporting, setQuickExporting] = useState(false);
+
+  const [attachAnalysis, setAttachAnalysis] = useState<FlowAttachmentsAnalysis | null>(null);
+  const [attachLoading, setAttachLoading] = useState(false);
+  const [attachError, setAttachError] = useState<string | null>(null);
+  const userPickedModeRef = useRef(false);
 
   const [protoSelection, setProtoSelection] = useState<string>("__auto__");
   const [protoResult, setProtoResult] = useState<ProtobufDecodeResult | null>(null);
@@ -76,28 +88,87 @@ export function BodyViewer({ flowId, side, meta, isStreamed }: BodyViewerProps) 
   const [hookLoading, setHookLoading] = useState(false);
   const hookReqSeq = useRef(0);
 
+  const mayHaveAttachments = useMemo(
+    () => !isStreamed && shouldInspectAttachments(meta, headers),
+    [isStreamed, meta, headers],
+  );
+
+  const selectMode = useCallback((next: ViewMode) => {
+    userPickedModeRef.current = true;
+    setMode(next);
+  }, []);
+
   useEffect(() => {
+    userPickedModeRef.current = false;
     setOffset(0);
     setPayload(null);
     setProtoResult(null);
     setHookResult(null);
-    if (isProtoContentType(meta?.content_type)) {
+    setAttachAnalysis(null);
+    setAttachError(null);
+    if (isProtobufContentType(meta?.content_type)) {
       setMode("protobuf");
+    } else if (mayHaveAttachments) {
+      setMode("preview");
     } else if (meta?.is_binary) {
       setMode("hex");
     } else {
       setMode((prev) =>
-        prev === "protobuf" || prev === "hex" || prev === "graphql" ? "pretty" : prev,
+        prev === "protobuf" || prev === "hex" || prev === "graphql" || prev === "preview"
+          ? "pretty"
+          : prev,
       );
     }
-  }, [flowId, side, meta?.content_type, meta?.is_binary]);
+  }, [flowId, side, meta?.content_type, meta?.is_binary, mayHaveAttachments]);
+
+  useEffect(() => {
+    if (!api || !meta || isStreamed || !mayHaveAttachments) {
+      setAttachAnalysis(null);
+      setAttachLoading(false);
+      setAttachError(null);
+      return;
+    }
+
+    const controller = new AbortController();
+    setAttachLoading(true);
+    setAttachError(null);
+
+    api
+      .getFlowAttachments(flowId, side, controller.signal)
+      .then((res) => {
+        if (controller.signal.aborted) return;
+        setAttachAnalysis(res);
+        setAttachLoading(false);
+        if (res.kind === "none" && !userPickedModeRef.current) {
+          setMode(meta.is_binary ? "hex" : "pretty");
+        }
+      })
+      .catch((err) => {
+        if (controller.signal.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+          return;
+        }
+        setAttachError(err instanceof Error ? err.message : t("attach.loadFailed"));
+        setAttachLoading(false);
+      });
+
+    return () => {
+      controller.abort();
+    };
+  }, [api, flowId, side, meta, isStreamed, mayHaveAttachments, t]);
 
   useEffect(() => {
     setOffset(0);
   }, [mode]);
 
   useEffect(() => {
-    if (!api || !meta || isStreamed || mode === "protobuf" || mode === "decrypted") {
+    if (
+      !api ||
+      !meta ||
+      isStreamed ||
+      mode === "preview" ||
+      mode === "protobuf" ||
+      mode === "decrypted"
+    ) {
       return;
     }
 
@@ -246,6 +317,38 @@ export function BodyViewer({ flowId, side, meta, isStreamed }: BodyViewerProps) 
     }
   };
 
+  const handleQuickExport = async () => {
+    if (!api || !attachAnalysis || attachAnalysis.kind === "none") return;
+    if (attachAnalysis.attachments.length !== 1) {
+      selectMode("preview");
+      return;
+    }
+    const target = attachAnalysis.attachments[0];
+    setQuickExporting(true);
+    try {
+      if (isTauriRuntime()) {
+        const res = await saveFlowAttachment({
+          flowId,
+          side,
+          attachmentId: target.id,
+          filename: target.filename,
+        });
+        showToast("success", t("attach.savedToast", { filename: res.filename }));
+      } else {
+        const { blob } = await api.fetchFlowAttachmentBlob(flowId, side, target.id);
+        triggerBrowserBlobDownload(blob, target.filename);
+        showToast("success", t("attach.savedToast", { filename: target.filename }));
+      }
+    } catch (err) {
+      showToast(
+        "error",
+        err instanceof Error ? `${t("attach.saveFailed")}: ${err.message}` : t("attach.saveFailed"),
+      );
+    } finally {
+      setQuickExporting(false);
+    }
+  };
+
   if (isStreamed || meta?.is_truncated) {
     return (
       <div className="flex h-full flex-col items-center justify-center gap-2 p-6 text-center text-xs text-fg-secondary">
@@ -272,12 +375,37 @@ export function BodyViewer({ flowId, side, meta, isStreamed }: BodyViewerProps) 
   const activeHookCount = decryptHooks?.enabled
     ? allHooks.filter((h) => h.enabled).length
     : 0;
+  const hasPreviewableView =
+    (attachAnalysis !== null && attachAnalysis.kind !== "none") ||
+    (attachLoading && mode === "preview");
+  const isMultipartPreview = attachAnalysis?.kind === "multipart";
+  const previewTabLabel =
+    isMultipartPreview && (attachAnalysis?.attachments.length ?? 0) > 0
+      ? `${t("inspector.bodyAttachments")} (${attachAnalysis.attachments.length})`
+      : t("inspector.bodyPreview");
+  const PreviewIcon = isMultipartPreview ? Paperclip : ImageIcon;
 
   return (
     <div className="flex h-full flex-col overflow-hidden bg-canvas">
       {/* Sub-toolbar */}
       <div className="flex min-h-[32px] shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-surface-subtle/60 px-3 py-1 text-[11px]">
         <div className="flex items-center gap-1 min-w-0 flex-wrap">
+          {hasPreviewableView && (
+            <button
+              type="button"
+              aria-pressed={mode === "preview"}
+              onClick={() => selectMode("preview")}
+              className={`flex cursor-pointer items-center gap-1 rounded-[6px] px-2 py-0.5 transition-colors ${
+                mode === "preview"
+                  ? "bg-cyan-soft text-cyan font-medium"
+                  : "text-cyan hover:bg-surface-hover"
+              }`}
+            >
+              <PreviewIcon className="h-3 w-3" aria-hidden="true" />
+              <span>{previewTabLabel}</span>
+            </button>
+          )}
+
           {(
             [
               { id: "pretty", label: t("inspector.bodyPretty") },
@@ -289,7 +417,7 @@ export function BodyViewer({ flowId, side, meta, isStreamed }: BodyViewerProps) 
               key={item.id}
               type="button"
               aria-pressed={mode === item.id}
-              onClick={() => setMode(item.id)}
+              onClick={() => selectMode(item.id)}
               className="cursor-pointer rounded-[6px] px-2 py-0.5 text-fg-muted transition-colors hover:bg-surface-hover hover:text-fg aria-pressed:bg-accent-soft aria-pressed:text-fg aria-pressed:font-medium"
             >
               {item.label}
@@ -300,7 +428,7 @@ export function BodyViewer({ flowId, side, meta, isStreamed }: BodyViewerProps) 
             <button
               type="button"
               aria-pressed={mode === "graphql"}
-              onClick={() => setMode("graphql")}
+              onClick={() => selectMode("graphql")}
               className={`flex cursor-pointer items-center gap-1 rounded-[6px] px-2 py-0.5 transition-colors ${
                 mode === "graphql"
                   ? "bg-violet-soft text-violet font-medium"
@@ -315,11 +443,11 @@ export function BodyViewer({ flowId, side, meta, isStreamed }: BodyViewerProps) 
           <button
             type="button"
             aria-pressed={mode === "protobuf"}
-            onClick={() => setMode("protobuf")}
+            onClick={() => selectMode("protobuf")}
             className={`flex cursor-pointer items-center gap-1 rounded-[6px] px-2 py-0.5 transition-colors ${
               mode === "protobuf"
                 ? "bg-cyan-soft text-cyan font-medium"
-                : isProtoContentType(meta.content_type)
+                : isProtobufContentType(meta.content_type)
                   ? "text-cyan hover:bg-surface-hover"
                   : "text-fg-muted hover:bg-surface-hover hover:text-fg"
             }`}
@@ -331,7 +459,7 @@ export function BodyViewer({ flowId, side, meta, isStreamed }: BodyViewerProps) 
           <button
             type="button"
             aria-pressed={mode === "decrypted"}
-            onClick={() => setMode("decrypted")}
+            onClick={() => selectMode("decrypted")}
             className={`flex cursor-pointer items-center gap-1 rounded-[6px] px-2 py-0.5 transition-colors ${
               mode === "decrypted"
                 ? "bg-success-soft text-success font-medium"
@@ -353,7 +481,18 @@ export function BodyViewer({ flowId, side, meta, isStreamed }: BodyViewerProps) 
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
-          {mode !== "hex" && (
+          {mode !== "preview" && attachAnalysis && attachAnalysis.attachments.length > 0 && (
+            <Button
+              variant="subtle"
+              size="xs"
+              loading={quickExporting}
+              onClick={() => void handleQuickExport()}
+            >
+              <Download className="h-3 w-3" aria-hidden="true" />
+              <span>{t("body.exportBody")}</span>
+            </Button>
+          )}
+          {mode !== "preview" && mode !== "hex" && (
             <button
               type="button"
               aria-pressed={wrapLines}
@@ -364,19 +503,21 @@ export function BodyViewer({ flowId, side, meta, isStreamed }: BodyViewerProps) 
               <WrapText className="h-3.5 w-3.5" aria-hidden="true" />
             </button>
           )}
-          <Button variant="subtle" size="xs" onClick={() => void handleCopy()}>
-            {copied ? (
-              <>
-                <Check className="h-3 w-3 text-success" aria-hidden="true" />
-                <span>{t("common.copied")}</span>
-              </>
-            ) : (
-              <>
-                <Copy className="h-3 w-3" aria-hidden="true" />
-                <span>{t("common.copy")}</span>
-              </>
-            )}
-          </Button>
+          {mode !== "preview" && (
+            <Button variant="subtle" size="xs" onClick={() => void handleCopy()}>
+              {copied ? (
+                <>
+                  <Check className="h-3 w-3 text-success" aria-hidden="true" />
+                  <span>{t("common.copied")}</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="h-3 w-3" aria-hidden="true" />
+                  <span>{t("common.copy")}</span>
+                </>
+              )}
+            </Button>
+          )}
         </div>
       </div>
 
@@ -453,7 +594,21 @@ export function BodyViewer({ flowId, side, meta, isStreamed }: BodyViewerProps) 
 
       {/* Body content */}
       <div className="flex-1 min-h-0 overflow-hidden bg-canvas">
-        {mode === "protobuf" ? (
+        {mode === "preview" ? (
+          attachLoading ? (
+            <div className="flex h-full items-center justify-center text-xs text-fg-muted">
+              {t("attach.loading")}
+            </div>
+          ) : attachError ? (
+            <div className="p-4 text-xs text-danger">{attachError}</div>
+          ) : attachAnalysis && attachAnalysis.kind !== "none" ? (
+            <AttachmentViewer flowId={flowId} side={side} analysis={attachAnalysis} />
+          ) : (
+            <div className="flex h-full items-center justify-center text-xs text-fg-muted">
+              {t("attach.noAttachments")}
+            </div>
+          )
+        ) : mode === "protobuf" ? (
           protoLoading ? (
             <div className="flex h-full items-center justify-center text-xs text-fg-muted">
               {t("body.protoDecoding")}
@@ -527,7 +682,11 @@ export function BodyViewer({ flowId, side, meta, isStreamed }: BodyViewerProps) 
         )}
       </div>
 
-      {mode !== "protobuf" && mode !== "decrypted" && payload && (payload.has_more || offset > 0) && (
+      {mode !== "preview" &&
+        mode !== "protobuf" &&
+        mode !== "decrypted" &&
+        payload &&
+        (payload.has_more || offset > 0) && (
         <div className="flex h-7 shrink-0 items-center justify-between border-t border-border bg-surface-subtle px-3 text-[11px] text-fg-secondary font-mono-code">
           <span>
             {offset.toLocaleString()} – {(offset + payload.returned_bytes).toLocaleString()} /{" "}

@@ -77,6 +77,7 @@ pub fn run() {
             app.manage(cert_provider);
             app.manage(network_provider);
             app.manage(engine);
+            app.manage(commands::export::ExportedFilesRegistry::default());
 
             match tray::init_tray(app) {
                 Ok(tray_state) => {
@@ -152,6 +153,8 @@ pub fn run() {
             commands::window::get_platform_info,
             commands::window::set_window_theme,
             commands::window::open_data_dir,
+            commands::export::save_flow_attachment,
+            commands::export::reveal_exported_file,
             tray::sync_tray_state,
         ])
         .build(tauri::generate_context!())

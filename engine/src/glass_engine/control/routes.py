@@ -10,6 +10,16 @@ from typing import Any, Protocol
 from aiohttp import web
 from mitmproxy.version import VERSION as MITMPROXY_VERSION
 
+from ..attachments import (
+    MAX_ATTACHMENT_BODY_BYTES,
+    MultipartIndexCache,
+    analyze_and_index_body_attachments,
+    build_content_disposition,
+    build_multipart_spans,
+    decode_part_slice,
+    extract_body_attachment,
+    resolve_effective_content_type,
+)
 from ..breakpoints import BreakpointManager, PauseIdMismatchError
 from ..code_export import export_flow_code
 from ..config import BLOB_THRESHOLD_DEFAULT
@@ -112,6 +122,8 @@ def register_routes(
     reader: StorageReader,
     ws_hub: WsHub,
 ) -> None:
+    multipart_index_cache = MultipartIndexCache(max_entries=32)
+
     async def health(_request: web.Request) -> web.Response:
         flow_count = await asyncio.to_thread(reader.count_flows, controller.session_id)
         return web.json_response(
@@ -497,6 +509,184 @@ def register_routes(
         if payload is None:
             return web.json_response({"error": "body not found"}, status=404)
         return web.json_response(payload)
+
+    async def get_flow_attachments(request: web.Request) -> web.Response:
+        flow_id = request.match_info["flow_id"]
+        side = request.match_info["side"]
+        if side not in ("request", "response"):
+            return web.json_response({"error": "side must be 'request' or 'response'"}, status=400)
+
+        await writer.flush()
+        detail = await asyncio.to_thread(reader.get_flow_detail, flow_id)
+        if detail is None:
+            return web.json_response({"error": "flow not found"}, status=404)
+        body_meta = await asyncio.to_thread(reader.get_flow_body_meta, flow_id=flow_id, side=side)
+        if body_meta is None:
+            return web.json_response({"error": "body not found"}, status=404)
+
+        headers_list = detail["req_headers"] if side == "request" else detail["res_headers"]
+        effective_ct = resolve_effective_content_type(body_meta["content_type"], headers_list)
+        if body_meta["is_truncated"] or body_meta["decoded_size_bytes"] > MAX_ATTACHMENT_BODY_BYTES:
+            return web.json_response(
+                {
+                    "flow_id": flow_id,
+                    "side": side,
+                    "kind": "none",
+                    "content_type": effective_ct,
+                    "boundary": None,
+                    "total_bytes": body_meta["decoded_size_bytes"],
+                    "is_truncated": True,
+                    "fields": [],
+                    "attachments": [],
+                }
+            )
+
+        raw_body = await asyncio.to_thread(
+            reader.get_flow_body_raw,
+            flow_id=flow_id,
+            side=side,
+            max_bytes=MAX_ATTACHMENT_BODY_BYTES,
+        )
+        if raw_body is None:
+            return web.json_response({"error": "body not found"}, status=404)
+
+        analysis, spans = await asyncio.to_thread(
+            analyze_and_index_body_attachments,
+            flow_id=flow_id,
+            side=side,
+            data=raw_body["data"],
+            content_type=raw_body["content_type"],
+            is_binary=raw_body["is_binary"],
+            is_truncated=raw_body["is_truncated"],
+            headers=headers_list,
+            url=detail["url"],
+            total_bytes=raw_body["total_bytes"],
+        )
+        if spans is not None and not raw_body["is_truncated"]:
+            cache_key = (flow_id, side, raw_body.get("sha256"), raw_body["total_bytes"])
+            multipart_index_cache.put(cache_key, spans)
+        return web.json_response(analysis)
+
+    async def get_flow_attachment_content(request: web.Request) -> web.Response:
+        flow_id = request.match_info["flow_id"]
+        side = request.match_info["side"]
+        attachment_id = request.match_info["attachment_id"]
+        if side not in ("request", "response"):
+            return web.json_response({"error": "side must be 'request' or 'response'"}, status=400)
+
+        await writer.flush()
+        detail = await asyncio.to_thread(reader.get_flow_detail, flow_id)
+        if detail is None:
+            return web.json_response({"error": "flow not found"}, status=404)
+        body_meta = await asyncio.to_thread(reader.get_flow_body_meta, flow_id=flow_id, side=side)
+        if body_meta is None:
+            return web.json_response({"error": "body not found"}, status=404)
+        if body_meta["is_truncated"] or body_meta["decoded_size_bytes"] > MAX_ATTACHMENT_BODY_BYTES:
+            return web.json_response(
+                {"error": "Cannot export attachment because the stored body is truncated."},
+                status=409,
+            )
+
+        headers_list = detail["req_headers"] if side == "request" else detail["res_headers"]
+        extracted: tuple[bytes, str, str] | None = None
+
+        if attachment_id.startswith("part-") and attachment_id[5:].isdigit():
+            target_idx = int(attachment_id[5:])
+            cache_key = (flow_id, side, body_meta.get("sha256"), body_meta["decoded_size_bytes"])
+            cached_spans = multipart_index_cache.get(cache_key)
+            if cached_spans is not None:
+                if 0 <= target_idx < len(cached_spans):
+                    span = cached_spans[target_idx]
+                    part_len = max(0, span.payload_end - span.payload_start)
+                    sliced = await asyncio.to_thread(
+                        reader.read_flow_body_slice,
+                        flow_id=flow_id,
+                        side=side,
+                        offset=span.payload_start,
+                        limit=part_len,
+                    )
+                    if sliced is None:
+                        return web.json_response({"error": "body not found"}, status=404)
+                    if sliced["is_truncated"] or sliced["total_bytes"] != body_meta["decoded_size_bytes"]:
+                        return web.json_response(
+                            {"error": "Cannot export attachment because the stored body changed or is truncated."},
+                            status=409,
+                        )
+                    extracted = await asyncio.to_thread(decode_part_slice, sliced["data"], span)
+                else:
+                    return web.json_response({"error": "attachment not found"}, status=404)
+            else:
+                raw_body = await asyncio.to_thread(
+                    reader.get_flow_body_raw,
+                    flow_id=flow_id,
+                    side=side,
+                    max_bytes=MAX_ATTACHMENT_BODY_BYTES,
+                )
+                if raw_body is None:
+                    return web.json_response({"error": "body not found"}, status=404)
+                if raw_body["is_truncated"]:
+                    return web.json_response(
+                        {"error": "Cannot export attachment because the stored body is truncated."},
+                        status=409,
+                    )
+                spans = await asyncio.to_thread(
+                    build_multipart_spans,
+                    data=raw_body["data"],
+                    content_type=raw_body["content_type"],
+                    headers=headers_list,
+                    side=side,
+                    url=detail["url"],
+                )
+                if spans is not None:
+                    multipart_index_cache.put(
+                        (flow_id, side, raw_body.get("sha256"), raw_body["total_bytes"]),
+                        spans,
+                    )
+                    if 0 <= target_idx < len(spans):
+                        span = spans[target_idx]
+                        extracted = await asyncio.to_thread(
+                            decode_part_slice,
+                            raw_body["data"][span.payload_start : span.payload_end],
+                            span,
+                        )
+        else:
+            raw_body = await asyncio.to_thread(
+                reader.get_flow_body_raw,
+                flow_id=flow_id,
+                side=side,
+                max_bytes=MAX_ATTACHMENT_BODY_BYTES,
+            )
+            if raw_body is None:
+                return web.json_response({"error": "body not found"}, status=404)
+            if raw_body["is_truncated"]:
+                return web.json_response(
+                    {"error": "Cannot export attachment because the stored body is truncated."},
+                    status=409,
+                )
+            extracted = await asyncio.to_thread(
+                extract_body_attachment,
+                data=raw_body["data"],
+                content_type=raw_body["content_type"],
+                headers=headers_list,
+                attachment_id=attachment_id,
+                side=side,
+                url=detail["url"],
+            )
+
+        if extracted is None:
+            return web.json_response({"error": "attachment not found"}, status=404)
+
+        payload_bytes, detected_mime, filename = extracted
+        safe_mime = detected_mime if "/" in detected_mime and ";" not in detected_mime else "application/octet-stream"
+        return web.Response(
+            body=payload_bytes,
+            content_type=safe_mime,
+            headers={
+                "Content-Disposition": build_content_disposition(filename),
+                "X-Content-Type-Options": "nosniff",
+                "Cache-Control": "no-store",
+            },
+        )
 
     async def get_flow_events(request: web.Request) -> web.Response:
         flow_id = request.match_info["flow_id"]
@@ -1103,6 +1293,8 @@ def register_routes(
     app.router.add_put("/api/v1/storage/quotas", update_storage_quotas)
     app.router.add_get("/api/v1/flows/{flow_id}", get_flow_detail)
     app.router.add_get("/api/v1/flows/{flow_id}/body/{side}", get_flow_body)
+    app.router.add_get("/api/v1/flows/{flow_id}/attachments/{side}", get_flow_attachments)
+    app.router.add_get("/api/v1/flows/{flow_id}/attachments/{side}/{attachment_id}", get_flow_attachment_content)
     app.router.add_get("/api/v1/flows/{flow_id}/events", get_flow_events)
     app.router.add_get("/api/v1/events/{event_id}/payload", get_event_payload)
     app.router.add_get("/api/v1/flows/{flow_id}/export/curl", export_curl)

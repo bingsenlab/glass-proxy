@@ -9,6 +9,7 @@ import type {
   IosSimulatorList,
   LanInterface,
   PlatformInfo,
+  SavedAttachmentResult,
   SyncTrayStateArgs,
   SystemProxyStatus,
   UpdateAppSettingsArgs,
@@ -110,6 +111,19 @@ export async function setWindowTheme(theme: "system" | "light" | "dark"): Promis
 
 export async function openDataDir(): Promise<void> {
   return invoke<void>("open_data_dir");
+}
+
+export async function saveFlowAttachment(args: {
+  flowId: string;
+  side: "request" | "response";
+  attachmentId: string;
+  filename?: string;
+}): Promise<SavedAttachmentResult> {
+  return invoke<SavedAttachmentResult>("save_flow_attachment", { args });
+}
+
+export async function revealExportedFile(path: string): Promise<void> {
+  return invoke<void>("reveal_exported_file", { path });
 }
 
 export async function getAppSettings(): Promise<AppSettings> {
