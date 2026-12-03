@@ -14,6 +14,7 @@ pub struct SidecarHandshakeConfig {
     pub protocol_version: u32,
     pub parent_pid: u32,
     pub session_token: String,
+    pub host_token: String,
     pub data_dir: String,
     pub certs_dir: String,
     pub proxy_guard_state_path: String,

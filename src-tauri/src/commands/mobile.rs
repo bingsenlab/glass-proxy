@@ -20,10 +20,13 @@ pub async fn install_cert_to_ios_simulator(
     udid: String,
     paths: State<'_, AppPaths>,
 ) -> Result<(), AppError> {
-    let cert_path = paths.ca_cert_pem_path();
-    tokio::task::spawn_blocking(move || ios_sim::install_cert_to_simulator(&udid, &cert_path))
-        .await
-        .map_err(|e| AppError::Cert(format!("iOS Simulator cert install task failed: {e}")))?
+    let paths_cloned = paths.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let cert_path = crate::commands::cert::ensure_public_cert_matches_authoritative(&paths_cloned)?;
+        ios_sim::install_cert_to_simulator(&udid, &cert_path)
+    })
+    .await
+    .map_err(|e| AppError::Cert(format!("iOS Simulator cert install task failed: {e}")))?
 }
 
 #[tauri::command]
@@ -67,12 +70,13 @@ pub async fn export_android_system_cert(
     paths: State<'_, AppPaths>,
     cert_provider: State<'_, Arc<dyn CertProvider>>,
 ) -> Result<AndroidCertExportResult, AppError> {
-    let cert_path = paths.ca_cert_pem_path();
+    let paths_cloned = paths.inner().clone();
     let certs_dir = paths.certs_dir.clone();
     let provider = cert_provider.inner().clone();
     let should_reveal = reveal.unwrap_or(true);
 
     tokio::task::spawn_blocking(move || {
+        let cert_path = crate::commands::cert::ensure_public_cert_matches_authoritative(&paths_cloned)?;
         let result = adb::export_android_system_cert(&cert_path, &certs_dir, &hash)?;
         if should_reveal {
             let _ = provider.reveal_cert(&PathBuf::from(&result.exported_path));

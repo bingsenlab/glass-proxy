@@ -20,6 +20,15 @@ from mitmproxy.tools import dump
 
 from .addon import GlassAddon, _install_mitmproxy_quic_ignore_guard
 from .breakpoints import BreakpointManager
+from .ca_bundle import (
+    CaBundleError,
+    build_mitmproxy_certstore,
+    export_ca_bundle as build_ca_export_bundle,
+    get_active_ca_fingerprint,
+    install_ca_bundle as write_ca_bundle_files,
+    parse_and_validate_ca_bundle,
+    sync_derived_ca_files,
+)
 from .composer import execute_composed_request, repeat_existing_flow
 from .config import EngineConfig
 from .control.server import ControlServer
@@ -27,7 +36,11 @@ from .control.ws_hub import WsHub
 from .har import export_session_to_har, parse_har_archive
 from .host_mapping import HostMappingStore
 from .network_profile import NetworkProfileStore
-from .onboarding import CertPortalServer, compute_android_subject_hash_old
+from .onboarding import (
+    CertPortalServer,
+    compute_android_subject_hash_old,
+    load_authoritative_public_cert_pem,
+)
 from .protobuf_codec import ProtoSchemaStore
 from .proxy_recovery import restore_system_proxy_if_dirty
 from .rewrite_rules import RewriteRuleStore
@@ -280,6 +293,7 @@ class EngineRunner:
         self._wireguard_mode_obj: mode_specs.ProxyMode | None = None
         self._modes_lock = asyncio.Lock()
         self._session_lock = asyncio.Lock()
+        self._cert_lock = asyncio.Lock()
         self.ssl_rules = SslRuleStore(config.ssl_rules_path)
         self.rewrite_rules = RewriteRuleStore(config.rewrite_rules_path)
         self.breakpoints = BreakpointManager(config.breakpoints_path)
@@ -453,11 +467,136 @@ class EngineRunner:
         return {"enabled": False, "port": 0}
 
     def get_android_cert_hash(self) -> dict[str, str]:
-        pem = self.config.certs_dir / "mitmproxy-ca-cert.pem"
-        if not pem.exists():
+        pem_bytes = load_authoritative_public_cert_pem(self.config.certs_dir)
+        if pem_bytes is None:
             raise FileNotFoundError("CA certificate not generated yet")
-        h = compute_android_subject_hash_old(pem)
+        pem = self.config.certs_dir / "mitmproxy-ca-cert.pem"
+        h = compute_android_subject_hash_old(pem_bytes)
         return {"hash": h, "filename": f"{h}.0", "pem_path": str(pem)}
+
+    async def export_ca_bundle(
+        self,
+        password: str,
+        *,
+        expected_fingerprint: str | None = None,
+    ) -> tuple[bytes, str]:
+        async with self._cert_lock:
+            return await asyncio.to_thread(
+                build_ca_export_bundle,
+                self.config.certs_dir,
+                password,
+                expected_fingerprint=expected_fingerprint,
+            )
+
+    async def validate_ca_bundle(
+        self,
+        raw: bytes,
+        *,
+        filename: str = "",
+        password: str | None = None,
+    ) -> dict[str, Any]:
+        bundle = await asyncio.to_thread(
+            parse_and_validate_ca_bundle,
+            raw,
+            filename=filename,
+            password=password,
+        )
+        return bundle.to_metadata_dict(imported=False)
+
+    async def import_ca_bundle(
+        self,
+        raw: bytes,
+        *,
+        filename: str = "",
+        password: str | None = None,
+        expected_fingerprint: str | None = None,
+        expected_current_fingerprint: str | None = None,
+    ) -> dict[str, Any]:
+        async with self._cert_lock:
+            # Snapshot mitmproxy options on the event loop so all crypto, disk fsync, and CertStore
+            # construction execute off-loop without stalling active TLS/HTTP traffic.
+            tlsconfig = self._master.addons.get("tlsconfig") if self._master is not None else None
+            should_prepare_store = tlsconfig is not None
+            key_size = 2048
+            passphrase: bytes | None = None
+            custom_certspecs: list[str] = []
+            if self._master is not None:
+                opts = getattr(self._master, "options", None)
+                if opts is not None:
+                    raw_key_size = getattr(opts, "key_size", 2048)
+                    if isinstance(raw_key_size, int) and raw_key_size > 0:
+                        key_size = raw_key_size
+                    raw_pass = getattr(opts, "cert_passphrase", None)
+                    if isinstance(raw_pass, str) and raw_pass:
+                        passphrase = raw_pass.encode("utf-8")
+                    raw_certs = getattr(opts, "certs", None)
+                    if isinstance(raw_certs, (list, tuple)):
+                        custom_certspecs = [str(c) for c in raw_certs]
+
+            expected_fp_upper = expected_fingerprint.strip().upper() if expected_fingerprint else None
+            expected_cur_upper = (
+                expected_current_fingerprint.strip().upper()
+                if expected_current_fingerprint
+                else None
+            )
+
+            def _validate_install_and_build() -> tuple[dict[str, Any], Any]:
+                if expected_cur_upper is not None:
+                    live_fp = get_active_ca_fingerprint(self.config.certs_dir)
+                    if expected_cur_upper == "NONE":
+                        if live_fp is not None:
+                            raise CaBundleError(
+                                "fingerprint_mismatch",
+                                "An active CA certificate was created before import completed. Please confirm and retry.",
+                            )
+                    elif (live_fp or "") != expected_cur_upper:
+                        raise CaBundleError(
+                            "fingerprint_mismatch",
+                            "Active CA certificate changed before import completed. Please confirm and retry.",
+                        )
+
+                bundle = parse_and_validate_ca_bundle(
+                    raw,
+                    filename=filename,
+                    password=password,
+                )
+                if expected_fp_upper and bundle.fingerprint_sha256.upper() != expected_fp_upper:
+                    raise CaBundleError(
+                        "fingerprint_mismatch",
+                        "Certificate fingerprint changed between confirmation and import.",
+                    )
+                prepared_store: list[Any] = []
+
+                def _prepare_certstore() -> None:
+                    prepared_store.clear()
+                    prepared_store.append(
+                        build_mitmproxy_certstore(
+                            self.config.certs_dir,
+                            key_size=key_size,
+                            passphrase=passphrase,
+                            custom_certspecs=custom_certspecs,
+                        )
+                    )
+
+                result = write_ca_bundle_files(
+                    self.config.certs_dir,
+                    bundle,
+                    on_after_replace=_prepare_certstore if should_prepare_store else None,
+                )
+                return result, (prepared_store[0] if prepared_store else None)
+
+            result, new_store = await asyncio.to_thread(_validate_install_and_build)
+
+            # Perform only the pointer swap back on the event loop (sub-microsecond, zero I/O).
+            if self._master is not None:
+                live_tlsconfig = self._master.addons.get("tlsconfig")
+                if live_tlsconfig is not None:
+                    if new_store is not None and hasattr(live_tlsconfig, "certstore"):
+                        live_tlsconfig.certstore = new_store
+                    else:
+                        live_tlsconfig.configure({"confdir"})
+
+            return result
 
     async def clear_session(self) -> str:
         async with self._session_lock:
@@ -779,6 +918,16 @@ class EngineRunner:
         loop = asyncio.get_running_loop()
         self.config.data_dir.mkdir(parents=True, exist_ok=True)
         self.config.certs_dir.mkdir(parents=True, exist_ok=True)
+        # Best-effort crash recovery: ensure derived CA files match authoritative mitmproxy-ca.pem
+        # before serving, without blocking startup when certs_dir is read-only and capture files exist.
+        try:
+            await asyncio.to_thread(sync_derived_ca_files, self.config.certs_dir)
+        except OSError as exc:
+            logger.warning(
+                "Could not synchronize derived CA artifacts in %s (capture will still start if mitmproxy-ca.pem is readable): %s",
+                self.config.certs_dir,
+                exc,
+            )
 
         self._blob_store = BlobStore(self.config.blobs_dir, threshold_bytes=self.config.blob_threshold_bytes)
         self._writer = StorageWriter(self.config.db_path, self._blob_store)

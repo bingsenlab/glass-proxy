@@ -21,6 +21,9 @@ pub enum AppError {
     #[error("Certificate error: {0}")]
     Cert(String),
 
+    #[error("{message}")]
+    CertCoded { code: String, message: String },
+
     #[error("Platform error: {0}")]
     Platform(String),
 
@@ -42,6 +45,13 @@ impl AppError {
         }
     }
 
+    pub fn cert_coded(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::CertCoded {
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+
     pub fn code(&self) -> &str {
         match self {
             Self::Io(_) => "IO_ERROR",
@@ -50,6 +60,7 @@ impl AppError {
             Self::Engine { code, .. } => code.as_str(),
             Self::Proxy(_) => "PROXY_ERROR",
             Self::Cert(_) => "CERT_ERROR",
+            Self::CertCoded { code, .. } => code.as_str(),
             Self::Platform(_) => "PLATFORM_ERROR",
             Self::Config(_) => "CONFIG_ERROR",
         }

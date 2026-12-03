@@ -57,6 +57,7 @@ export function MobileConnectModal() {
 
   const api = useAppStore((s) => s.api);
   const connection = useAppStore((s) => s.connection);
+  const caFingerprint = useAppStore((s) => s.caCert?.fingerprintSha256 ?? null);
   const lanInterfaces = useAppStore((s) => s.lanInterfaces);
   const wireguardEnabled = useAppStore((s) => s.wireguardEnabled);
   const wireguardPort = useAppStore((s) => s.wireguardPort);
@@ -111,27 +112,40 @@ export function MobileConnectModal() {
     setWgPortInput(String(wireguardPort || 51820));
   }, [wireguardPort]);
 
+  // Invalidate per-simulator CA injection markers whenever the active desktop CA changes.
+  useEffect(() => {
+    setInjectedUdids({});
+    setAndroidCertHash(null);
+  }, [caFingerprint]);
+
   // Start isolated read-only CertPortalServer while modal is open; stop on close
   useEffect(() => {
     if (!open || !api) return;
-    let active = true;
     const scopedApi = api;
     void refreshPlatformState();
     void setCertPortal(true, scopedApi);
-    void scopedApi
+
+    return () => {
+      void setCertPortal(false, scopedApi);
+    };
+  }, [open, api, refreshPlatformState, setCertPortal]);
+
+  // Refresh Android subject hash whenever modal opens or the active CA fingerprint changes
+  useEffect(() => {
+    if (!open || !api) return;
+    let active = true;
+    void api
       .getAndroidCertHash()
       .then((res) => {
         if (active) setAndroidCertHash({ hash: res.hash, filename: res.filename });
       })
       .catch(() => {
-        // CA may still be initializing
+        if (active) setAndroidCertHash(null);
       });
-
     return () => {
       active = false;
-      void setCertPortal(false, scopedApi);
     };
-  }, [open, api, refreshPlatformState, setCertPortal]);
+  }, [open, api, caFingerprint]);
 
   // Load WireGuard client config whenever WireGuard tab is open or IP/port changes
   useEffect(() => {
@@ -209,10 +223,13 @@ export function MobileConnectModal() {
   };
 
   const handleInjectSimCert = async (udid: string, name: string) => {
+    const targetFp = caFingerprint;
     setInjectingUdid(udid);
     try {
       await installCertToIosSimulator(udid);
-      setInjectedUdids((prev) => ({ ...prev, [udid]: true }));
+      if ((useAppStore.getState().caCert?.fingerprintSha256 ?? null) === targetFp) {
+        setInjectedUdids((prev) => ({ ...prev, [udid]: true }));
+      }
       showToast("success", t("mobile.simInjectedToast", { name }));
     } catch (err) {
       const msg =
@@ -643,17 +660,18 @@ export function MobileConnectModal() {
               <div className="grid grid-cols-1 gap-4 md:grid-cols-[auto_1fr] rounded-[10px] border border-border bg-surface-subtle p-4">
                 <div className="flex flex-col items-center justify-center gap-2">
                   {loadingWgConfig ? (
-                    <div className="flex h-[176px] w-[176px] items-center justify-center rounded-[10px] border border-border bg-field">
+                    <div className="flex h-[220px] w-[220px] items-center justify-center rounded-[10px] border border-border bg-field">
                       <Loader2 className="h-5 w-5 animate-spin text-success" />
                     </div>
                   ) : wgConfig ? (
                     <QrCodeBox
                       value={wgConfig.client_config}
-                      size={176}
+                      size={220}
+                      errorCorrectionLevel="L"
                       alt={t("mobile.wgQrAlt")}
                     />
                   ) : (
-                    <div className="flex h-[176px] w-[176px] items-center justify-center rounded-[10px] border border-dashed border-border-strong p-3 text-center text-[11px] text-fg-muted">
+                    <div className="flex h-[220px] w-[220px] items-center justify-center rounded-[10px] border border-dashed border-border-strong p-3 text-center text-[11px] text-fg-muted">
                       {t("mobile.wgSelectLanQr")}
                     </div>
                   )}

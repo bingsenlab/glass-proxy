@@ -46,6 +46,8 @@ struct RunningEngine {
     expected_shutdown: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
     connection: EngineConnectionInfo,
+    /// Host-only per-launch token passed strictly over stdin and NEVER exposed to the WebView.
+    host_token: String,
     options: EngineLaunchOptions,
 }
 
@@ -133,6 +135,27 @@ impl EngineManager {
     pub fn current_connection(&self) -> Option<EngineConnectionInfo> {
         let guard = self.state.lock().ok()?;
         guard.as_ref().map(|r| r.connection.clone())
+    }
+
+    pub(crate) fn current_host_credentials(&self) -> Option<(u64, EngineConnectionInfo, String)> {
+        let guard = self.state.lock().ok()?;
+        guard
+            .as_ref()
+            .map(|r| (r.generation, r.connection.clone(), r.host_token.clone()))
+    }
+
+    pub(crate) fn host_credentials_for_generation(
+        &self,
+        expected_generation: u64,
+    ) -> Option<(EngineConnectionInfo, String)> {
+        let guard = self.state.lock().ok()?;
+        guard.as_ref().and_then(|r| {
+            if r.generation == expected_generation {
+                Some((r.connection.clone(), r.host_token.clone()))
+            } else {
+                None
+            }
+        })
     }
 
     fn current_generation_and_connection(&self) -> Option<(u64, EngineConnectionInfo)> {
@@ -594,10 +617,12 @@ impl EngineManager {
         }
 
         let token = generate_session_token();
+        let host_token = generate_session_token();
         let handshake = SidecarHandshakeConfig {
             protocol_version: PROTOCOL_VERSION,
             parent_pid: std::process::id(),
             session_token: token.clone(),
+            host_token: host_token.clone(),
             data_dir: paths.data_dir.to_string_lossy().to_string(),
             certs_dir: paths.certs_dir.to_string_lossy().to_string(),
             proxy_guard_state_path: paths.proxy_guard_state_path.to_string_lossy().to_string(),
@@ -779,6 +804,7 @@ impl EngineManager {
                     expected_shutdown,
                     exited,
                     connection,
+                    host_token,
                     options,
                 })
             }

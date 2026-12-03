@@ -128,8 +128,14 @@ export function AppShell() {
     : null;
 
   const handleDragOver = useCallback((e: React.DragEvent) => {
+    if (e.defaultPrevented) return;
     if (e.dataTransfer?.types?.includes("Files")) {
       e.preventDefault();
+      if (document.querySelector("dialog[open]")) {
+        e.dataTransfer.dropEffect = "none";
+        setHarDragActive(false);
+        return;
+      }
       e.dataTransfer.dropEffect = "copy";
       setHarDragActive(true);
     }
@@ -143,10 +149,14 @@ export function AppShell() {
 
   const handleDrop = useCallback(
     (e: React.DragEvent) => {
+      if (e.defaultPrevented) return;
       e.preventDefault();
       setHarDragActive(false);
+      if (document.querySelector("dialog[open]")) {
+        return;
+      }
       const files = Array.from(e.dataTransfer?.files ?? []);
-      const harFile = files.find((f) => /\.(har|json)$/i.test(f.name)) ?? files[0];
+      const harFile = files.find((f) => /\.(har|json)$/i.test(f.name));
       if (harFile) {
         void importHarFile(harFile);
       }

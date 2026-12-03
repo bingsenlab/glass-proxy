@@ -4,11 +4,13 @@ import { clearDetailCache } from "@/hooks/useFlowDetail";
 import { EngineApiClient } from "@/services/engineApi";
 import { EngineWsClient } from "@/services/engineWs";
 import {
+  exportCaBundle as ipcExportCaBundle,
   getAppSettings,
   getCaCertStatus,
   getEngineConnection,
   getNetworkInterfaces,
   getSystemProxyStatus,
+  importCaBundle as ipcImportCaBundle,
   installCaCert,
   isTauriRuntime,
   restartEngine,
@@ -25,7 +27,9 @@ import type {
   DecryptHooksConfig,
   EngineConnectionInfo,
   EngineCrashInfo,
+  ExportCaBundleResult,
   HostMappingConfig,
+  ImportCaBundleResult,
   LanInterface,
   NetworkProfileConfig,
   PausedBreakpointSummary,
@@ -42,12 +46,17 @@ import { t as tr } from "@/i18n";
 import { formatBytes, hasFreeTextQuery } from "@/utils/format";
 import { useFlowStore } from "./useFlowStore";
 import { useLayoutStore } from "./useLayoutStore";
+import { usePreferencesStore } from "./usePreferencesStore";
 
 export interface ToastNotice {
   id: number;
   tone: "info" | "success" | "warn" | "error";
   message: string;
 }
+
+export type ImportCaBundleActionResult =
+  | { ok: true; result: ImportCaBundleResult; trusted: boolean }
+  | { ok: false; code?: string; error: string };
 
 interface AppStoreState {
   booting: boolean;
@@ -83,6 +92,7 @@ interface AppStoreState {
   busyLocalCapture: boolean;
   busyWireguard: boolean;
   busyCert: boolean;
+  busyCertTransfer: boolean;
   busyEngine: boolean;
   busySessions: boolean;
   toast: ToastNotice | null;
@@ -137,6 +147,8 @@ interface AppStoreState {
   toggleProxy: () => Promise<void>;
   installCert: () => Promise<void>;
   revealCert: () => Promise<void>;
+  exportCaBundle: () => Promise<ExportCaBundleResult | null>;
+  importCaBundle: () => Promise<ImportCaBundleActionResult>;
   refreshPlatformState: () => Promise<void>;
   refreshProxyStatus: (opts?: { notify?: boolean }) => Promise<void>;
   setListenLan: (listenLan: boolean, proxyPort?: number) => Promise<void>;
@@ -155,6 +167,7 @@ let liveFtsTimer: number | null = null;
 let inflightBootstrap: Promise<void> | null = null;
 let crashListenerRegistered = false;
 let toastSeq = 1;
+let caStatusSeq = 0;
 let certPortalDesired = false;
 let certPortalOpSeq = 0;
 let certPortalQueue: Promise<void> = Promise.resolve();
@@ -167,6 +180,14 @@ function extractErrorMessage(err: unknown): string {
   }
   if (err instanceof Error) return err.message;
   return tr("toast.unexpectedError");
+}
+
+function extractErrorCode(err: unknown): string | undefined {
+  if (err && typeof err === "object") {
+    const code = (err as Record<string, unknown>).code;
+    if (typeof code === "string" && code.trim()) return code;
+  }
+  return undefined;
 }
 
 export const useAppStore = create<AppStoreState>((set, get) => {
@@ -362,6 +383,57 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         if (activeWsClient !== ws) return;
         set({ networkProfile });
       },
+      onCaCertChanged: (fingerprintSha256) => {
+        if (activeWsClient !== ws) return;
+        const reqSeq = ++caStatusSeq;
+        const normalizedFp = fingerprintSha256.toUpperCase();
+        if (!isTauriRuntime()) {
+          set((prev) => ({
+            caCert: prev.caCert
+              ? {
+                  ...prev.caCert,
+                  exists: true,
+                  trusted:
+                    prev.caCert.fingerprintSha256?.toUpperCase() === normalizedFp
+                      ? prev.caCert.trusted
+                      : false,
+                  fingerprintSha256: normalizedFp,
+                }
+              : prev.caCert,
+          }));
+          return;
+        }
+        void getCaCertStatus()
+          .then((status) => {
+            if (activeWsClient !== ws || reqSeq !== caStatusSeq) return;
+            if (status.fingerprintSha256?.toUpperCase() === normalizedFp) {
+              set({ caCert: status });
+            } else {
+              set((prev) => ({
+                caCert: {
+                  exists: true,
+                  trusted: false,
+                  certPath: status.certPath || prev.caCert?.certPath || "",
+                  fingerprintSha256: normalizedFp,
+                  platform: status.platform || prev.caCert?.platform || "macos",
+                },
+              }));
+            }
+          })
+          .catch(() => {
+            if (activeWsClient !== ws || reqSeq !== caStatusSeq) return;
+            set((prev) => ({
+              caCert: prev.caCert
+                ? {
+                    ...prev.caCert,
+                    exists: true,
+                    trusted: false,
+                    fingerprintSha256: normalizedFp,
+                  }
+                : null,
+            }));
+          });
+      },
     });
     activeWsClient = ws;
     ws.connect();
@@ -447,6 +519,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     busyLocalCapture: false,
     busyWireguard: false,
     busyCert: false,
+    busyCertTransfer: false,
     busyEngine: false,
     busySessions: false,
     toast: null,
@@ -547,6 +620,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
 
     refreshPlatformState: async () => {
       if (!isTauriRuntime()) return;
+      const certSeq = ++caStatusSeq;
       const [proxyRes, certRes, netRes, settingsRes] = await Promise.allSettled([
         getSystemProxyStatus(),
         getCaCertStatus(),
@@ -555,7 +629,10 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       ]);
       set({
         systemProxy: proxyRes.status === "fulfilled" ? proxyRes.value : get().systemProxy,
-        caCert: certRes.status === "fulfilled" ? certRes.value : get().caCert,
+        caCert:
+          certRes.status === "fulfilled" && certSeq === caStatusSeq
+            ? certRes.value
+            : get().caCert,
         lanInterfaces: netRes.status === "fulfilled" ? netRes.value : get().lanInterfaces,
         appSettings: settingsRes.status === "fulfilled" ? settingsRes.value : get().appSettings,
       });
@@ -1300,14 +1377,37 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     },
 
     installCert: async () => {
-      if (get().busyCert) return;
+      if (get().busyCert || get().busyCertTransfer) return;
       set({ busyCert: true });
       try {
-        const status = await installCaCert();
-        set({ caCert: status, busyCert: false });
+        const installedStatus = await installCaCert();
+        // Allocate sequence AFTER native Keychain / Root Store install finishes so any
+        // refreshPlatformState() fired while waiting for OS auth cannot clobber `trusted: true`.
+        const postSeq = ++caStatusSeq;
+        const installedFp = installedStatus.fingerprintSha256?.toUpperCase() ?? null;
+        const liveFp = get().caCert?.fingerprintSha256?.toUpperCase() ?? null;
+        let effectiveStatus = installedStatus;
+
+        if (liveFp && installedFp && liveFp !== installedFp) {
+          // Another CA replaced the active certificate while the OS auth sheet was open.
+          try {
+            const fresh = await getCaCertStatus();
+            if (postSeq === caStatusSeq) {
+              effectiveStatus = fresh;
+              set({ caCert: fresh, busyCert: false });
+            } else {
+              set({ busyCert: false });
+            }
+          } catch {
+            set({ busyCert: false });
+          }
+        } else {
+          set({ caCert: installedStatus, busyCert: false });
+        }
+
         get().showToast(
-          status.trusted ? "success" : "warn",
-          status.trusted
+          effectiveStatus.trusted ? "success" : "warn",
+          effectiveStatus.trusted
             ? tr("toast.caInstalledTrusted")
             : tr("toast.caInstalledPending"),
         );
@@ -1322,6 +1422,84 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         await revealCaCert();
       } catch (err) {
         get().showToast("error", extractErrorMessage(err));
+      }
+    },
+
+    exportCaBundle: async () => {
+      if (get().busyCert || get().busyCertTransfer) return null;
+      if (!isTauriRuntime()) {
+        get().showToast("error", tr("toast.tauriRuntimeRequired"));
+        return null;
+      }
+      set({ busyCertTransfer: true });
+      try {
+        const locale = usePreferencesStore.getState().locale;
+        const res = await ipcExportCaBundle(locale);
+        set({ busyCertTransfer: false });
+        get().showToast("success", tr("toast.caExported", { filename: res.filename }));
+        return res;
+      } catch (err) {
+        set({ busyCertTransfer: false });
+        if (extractErrorCode(err) !== "user_cancelled") {
+          get().showToast("error", extractErrorMessage(err));
+        }
+        return null;
+      }
+    },
+
+    importCaBundle: async () => {
+      const { busyCert, busyCertTransfer } = get();
+      if (busyCert || busyCertTransfer) {
+        return { ok: false, error: tr("toast.unexpectedError") };
+      }
+      if (!isTauriRuntime()) {
+        const msg = tr("toast.tauriRuntimeRequired");
+        get().showToast("error", msg);
+        return { ok: false, error: msg };
+      }
+      set({ busyCertTransfer: true });
+      try {
+        const locale = usePreferencesStore.getState().locale;
+        const result = await ipcImportCaBundle(locale);
+        const importedFp = result.fingerprint_sha256.toUpperCase();
+        const certSeq = ++caStatusSeq;
+        let verifiedStatus: CaCertStatus | null = null;
+        try {
+          const queried = await getCaCertStatus();
+          if (queried.fingerprintSha256?.toUpperCase() === importedFp) {
+            // Fingerprint matches this import: preserve the verified trust verdict even if
+            // a concurrent `ca_cert.changed` WS event for this same import advanced `caStatusSeq`.
+            verifiedStatus = queried;
+            if (certSeq === caStatusSeq) {
+              set({ caCert: queried });
+            }
+          }
+        } catch {
+          // Fall through to safe untrusted fallback below
+        }
+        if (!verifiedStatus && certSeq === caStatusSeq) {
+          const prev = get().caCert;
+          set({
+            caCert: {
+              exists: true,
+              trusted: false,
+              certPath: prev?.certPath ?? "",
+              fingerprintSha256: importedFp,
+              platform: prev?.platform ?? "macos",
+            },
+          });
+        }
+        set({ busyCertTransfer: false });
+        const trusted = Boolean(verifiedStatus?.trusted);
+        get().showToast(
+          trusted ? "success" : "info",
+          trusted ? tr("toast.caImportedTrusted") : tr("toast.caImportedUntrusted"),
+        );
+        return { ok: true, result, trusted };
+      } catch (err) {
+        set({ busyCertTransfer: false });
+        const code = extractErrorCode(err);
+        return { ok: false, code, error: extractErrorMessage(err) };
       }
     },
 

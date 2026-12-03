@@ -62,6 +62,7 @@ from .onboarding import (
     ONBOARDING_HOSTS,
     build_ios_mobileconfig,
     compute_android_subject_hash_old,
+    load_authoritative_public_cert_pem,
     render_onboarding_html,
 )
 from .rewrite_rules import RewriteRuleStore, compute_remote_target_url
@@ -950,16 +951,15 @@ class GlassAddon:
         if host not in ONBOARDING_HOSTS:
             return False
 
-        pem_path = self._certs_dir / "mitmproxy-ca-cert.pem"
-        cer_path = self._certs_dir / "mitmproxy-ca-cert.cer"
-        if not pem_path.exists():
+        pem_bytes = load_authoritative_public_cert_pem(self._certs_dir)
+        if pem_bytes is None:
             flow.response = http.Response.make(503, b"CA certificate not generated yet", {"Content-Type": "text/plain"})
             return True
 
         path = (flow.request.path or "/").split("?", 1)[0]
         proxy_port = self._get_proxy_port() if self._get_proxy_port else 8888
         if path == "/glassproxy.mobileconfig":
-            body = build_ios_mobileconfig(pem_path)
+            body = build_ios_mobileconfig(pem_bytes)
             flow.response = http.Response.make(
                 200,
                 body,
@@ -971,34 +971,33 @@ class GlassAddon:
         elif path == "/cert.pem":
             flow.response = http.Response.make(
                 200,
-                pem_path.read_bytes(),
+                pem_bytes,
                 {
                     "Content-Type": "application/x-pem-file",
                     "Content-Disposition": 'attachment; filename="glassproxy-ca-cert.pem"',
                 },
             )
         elif path == "/cert.cer":
-            target = cer_path if cer_path.exists() else pem_path
             flow.response = http.Response.make(
                 200,
-                target.read_bytes(),
+                pem_bytes,
                 {
                     "Content-Type": "application/x-x509-ca-cert",
                     "Content-Disposition": 'attachment; filename="glassproxy-ca-cert.cer"',
                 },
             )
         elif path == "/android-system-cert":
-            h = compute_android_subject_hash_old(pem_path)
+            h = compute_android_subject_hash_old(pem_bytes)
             flow.response = http.Response.make(
                 200,
-                pem_path.read_bytes(),
+                pem_bytes,
                 {
                     "Content-Type": "application/x-pem-file",
                     "Content-Disposition": f'attachment; filename="{h}.0"',
                 },
             )
         else:
-            h = compute_android_subject_hash_old(pem_path)
+            h = compute_android_subject_hash_old(pem_bytes)
             html = render_onboarding_html(proxy_port, h).encode("utf-8")
             flow.response = http.Response.make(200, html, {"Content-Type": "text/html; charset=utf-8"})
 

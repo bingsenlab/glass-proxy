@@ -21,6 +21,7 @@ from ..attachments import (
     resolve_effective_content_type,
 )
 from ..breakpoints import BreakpointManager, PauseIdMismatchError
+from ..ca_bundle import CaBundleError, MAX_CA_IMPORT_BYTES
 from ..code_export import export_flow_code
 from ..config import BLOB_THRESHOLD_DEFAULT
 from ..har import MAX_HAR_IMPORT_BYTES
@@ -63,6 +64,28 @@ class EngineController(Protocol):
     def get_wireguard_client_config(self, endpoint_ip: str) -> dict[str, Any]: ...
     async def set_cert_portal(self, enabled: bool) -> dict[str, Any]: ...
     def get_android_cert_hash(self) -> dict[str, str]: ...
+    async def export_ca_bundle(
+        self,
+        password: str,
+        *,
+        expected_fingerprint: str | None = None,
+    ) -> tuple[bytes, str]: ...
+    async def validate_ca_bundle(
+        self,
+        raw: bytes,
+        *,
+        filename: str = "",
+        password: str | None = None,
+    ) -> dict[str, Any]: ...
+    async def import_ca_bundle(
+        self,
+        raw: bytes,
+        *,
+        filename: str = "",
+        password: str | None = None,
+        expected_fingerprint: str | None = None,
+        expected_current_fingerprint: str | None = None,
+    ) -> dict[str, Any]: ...
     async def clear_session(self) -> str: ...
     async def create_new_session(self, name: str | None = None) -> dict[str, Any]: ...
     async def update_session(
@@ -255,6 +278,265 @@ def register_routes(
             return web.json_response(controller.get_android_cert_hash())
         except FileNotFoundError as exc:
             return web.json_response({"error": str(exc)}, status=404)
+
+    def _ca_bundle_error_response(exc: CaBundleError) -> web.Response:
+        if exc.code == "file_too_large":
+            status = 413
+        elif exc.code == "missing_ca":
+            status = 404
+        elif exc.code == "fingerprint_mismatch":
+            status = 409
+        elif exc.code in {
+            "missing_private_key",
+            "missing_certificate",
+            "key_cert_mismatch",
+            "not_ca_cert",
+            "not_root_ca",
+            "cert_expired",
+            "cert_not_yet_valid",
+            "unsupported_key",
+            "mitmproxy_incompatible",
+        }:
+            status = 422
+        else:
+            status = 400
+        return web.json_response({"error": exc.message, "code": exc.code}, status=status)
+
+    async def export_ca_bundle_handler(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            return web.json_response(
+                {"error": "invalid json body", "code": "invalid_format"},
+                status=400,
+            )
+        password = body.get("password") if isinstance(body, dict) else None
+        if not isinstance(password, str):
+            return web.json_response(
+                {"error": "string field 'password' is required", "code": "invalid_password"},
+                status=400,
+            )
+        expected_fp_raw = body.get("expected_fingerprint") if isinstance(body, dict) else None
+        expected_fp: str | None = None
+        if expected_fp_raw is not None:
+            if not isinstance(expected_fp_raw, str):
+                return web.json_response(
+                    {"error": "field 'expected_fingerprint' must be a string", "code": "invalid_format"},
+                    status=400,
+                )
+            expected_fp = expected_fp_raw.strip().upper() or None
+        try:
+            p12_bytes, filename = await controller.export_ca_bundle(
+                password,
+                expected_fingerprint=expected_fp,
+            )
+        except CaBundleError as exc:
+            return _ca_bundle_error_response(exc)
+        except Exception as exc:  # noqa: BLE001
+            return web.json_response({"error": str(exc)}, status=500)
+        return web.Response(
+            body=p12_bytes,
+            content_type="application/x-pkcs12",
+            headers={
+                "Content-Disposition": build_content_disposition(filename),
+                "Cache-Control": "no-store",
+                "Pragma": "no-cache",
+            },
+        )
+
+    async def import_ca_bundle_handler(request: web.Request) -> web.Response:
+        if not request.content_type.startswith("multipart/"):
+            return web.json_response(
+                {"error": "Expected multipart/form-data upload.", "code": "invalid_format"},
+                status=400,
+            )
+        try:
+            reader = await request.multipart()
+        except Exception:  # noqa: BLE001
+            return web.json_response(
+                {"error": "Malformed multipart/form-data payload.", "code": "invalid_format"},
+                status=400,
+            )
+
+        file_bytes: bytes | None = None
+        filename = ""
+        password: str | None = None
+        dry_run = False
+        expected_fingerprint: str | None = None
+        expected_current_fingerprint: str | None = None
+        part_count = 0
+        max_password_field_bytes = 4096
+
+        try:
+            async for part in reader:
+                part_count += 1
+                if part_count > 8:
+                    return web.json_response(
+                        {"error": "Too many multipart fields.", "code": "invalid_format"},
+                        status=400,
+                    )
+                if not hasattr(part, "read_chunk"):
+                    return web.json_response(
+                        {"error": "Nested multipart fields are not supported.", "code": "invalid_format"},
+                        status=400,
+                    )
+                if part.name == "file":
+                    if file_bytes is not None:
+                        return web.json_response(
+                            {"error": "Multiple certificate files are not supported.", "code": "invalid_format"},
+                            status=400,
+                        )
+                    filename = part.filename or ""
+                    buf = bytearray()
+                    while True:
+                        chunk = await part.read_chunk(65536)
+                        if not chunk:
+                            break
+                        buf.extend(chunk)
+                        if len(buf) > MAX_CA_IMPORT_BYTES:
+                            return web.json_response(
+                                {
+                                    "error": f"Certificate file exceeds the {MAX_CA_IMPORT_BYTES // (1024 * 1024)} MiB size limit.",
+                                    "code": "file_too_large",
+                                },
+                                status=413,
+                            )
+                    file_bytes = bytes(buf)
+                elif part.name == "password":
+                    pbuf = bytearray()
+                    while True:
+                        chunk = await part.read_chunk(8192)
+                        if not chunk:
+                            break
+                        pbuf.extend(chunk)
+                        if len(pbuf) > max_password_field_bytes:
+                            return web.json_response(
+                                {"error": "Password field is too long.", "code": "invalid_password"},
+                                status=400,
+                            )
+                    try:
+                        password = pbuf.decode("utf-8")
+                    except UnicodeDecodeError:
+                        return web.json_response(
+                            {"error": "Password must be valid UTF-8.", "code": "invalid_password"},
+                            status=400,
+                        )
+                elif part.name == "dry_run":
+                    dbuf = bytearray()
+                    while True:
+                        chunk = await part.read_chunk(8192)
+                        if not chunk:
+                            break
+                        dbuf.extend(chunk)
+                        if len(dbuf) > 64:
+                            return web.json_response(
+                                {"error": "Invalid dry_run flag.", "code": "invalid_format"},
+                                status=400,
+                            )
+                    try:
+                        flag = dbuf.decode("utf-8").strip().lower()
+                    except UnicodeDecodeError:
+                        return web.json_response(
+                            {"error": "Invalid dry_run flag.", "code": "invalid_format"},
+                            status=400,
+                        )
+                    if flag in ("1", "true"):
+                        dry_run = True
+                    elif flag in ("0", "false"):
+                        dry_run = False
+                    else:
+                        return web.json_response(
+                            {"error": "Invalid dry_run flag; expected 'true', 'false', '1', or '0'.", "code": "invalid_format"},
+                            status=400,
+                        )
+                elif part.name == "expected_fingerprint":
+                    fbuf = bytearray()
+                    while True:
+                        chunk = await part.read_chunk(8192)
+                        if not chunk:
+                            break
+                        fbuf.extend(chunk)
+                        if len(fbuf) > 256:
+                            return web.json_response(
+                                {"error": "Invalid expected_fingerprint field.", "code": "invalid_format"},
+                                status=400,
+                            )
+                    fp_val = fbuf.decode("utf-8", errors="ignore").strip().upper()
+                    expected_fingerprint = fp_val or None
+                elif part.name == "expected_current_fingerprint":
+                    cbuf = bytearray()
+                    while True:
+                        chunk = await part.read_chunk(8192)
+                        if not chunk:
+                            break
+                        cbuf.extend(chunk)
+                        if len(cbuf) > 256:
+                            return web.json_response(
+                                {"error": "Invalid expected_current_fingerprint field.", "code": "invalid_format"},
+                                status=400,
+                            )
+                    cur_val = cbuf.decode("utf-8", errors="ignore").strip().upper()
+                    expected_current_fingerprint = cur_val or None
+                else:
+                    # Drain unknown small parts safely without unbounded buffering
+                    skipped = 0
+                    while True:
+                        chunk = await part.read_chunk(8192)
+                        if not chunk:
+                            break
+                        skipped += len(chunk)
+                        if skipped > 65536:
+                            return web.json_response(
+                                {"error": "Unexpected oversized form field.", "code": "invalid_format"},
+                                status=400,
+                            )
+        except Exception:  # noqa: BLE001
+            return web.json_response(
+                {"error": "Failed to read uploaded multipart certificate payload.", "code": "invalid_format"},
+                status=400,
+            )
+
+        if not file_bytes:
+            return web.json_response(
+                {"error": "Missing certificate file.", "code": "invalid_format"},
+                status=400,
+            )
+
+        try:
+            if dry_run:
+                preview = await controller.validate_ca_bundle(
+                    file_bytes,
+                    filename=filename,
+                    password=password if password else None,
+                )
+                return web.json_response(preview)
+            if not expected_fingerprint:
+                return web.json_response(
+                    {
+                        "error": "Committing a CA import requires 'expected_fingerprint' matching the confirmed certificate.",
+                        "code": "invalid_format",
+                    },
+                    status=400,
+                )
+            result = await controller.import_ca_bundle(
+                file_bytes,
+                filename=filename,
+                password=password if password else None,
+                expected_fingerprint=expected_fingerprint,
+                expected_current_fingerprint=expected_current_fingerprint,
+            )
+        except CaBundleError as exc:
+            return _ca_bundle_error_response(exc)
+        except Exception as exc:  # noqa: BLE001
+            return web.json_response({"error": str(exc)}, status=500)
+
+        await ws_hub.broadcast_immediate(
+            {
+                "type": "ca_cert.changed",
+                "fingerprint_sha256": result["fingerprint_sha256"],
+            }
+        )
+        return web.json_response(result)
 
     async def get_ssl_rules(_request: web.Request) -> web.Response:
         return web.json_response(controller.ssl_rules.snapshot())
@@ -1270,6 +1552,8 @@ def register_routes(
     app.router.add_get("/api/v1/wireguard/config", get_wireguard_config)
     app.router.add_post("/api/v1/control/cert-portal", set_cert_portal)
     app.router.add_get("/api/v1/cert/android-hash", get_android_cert_hash)
+    app.router.add_post("/api/v1/cert/export", export_ca_bundle_handler)
+    app.router.add_post("/api/v1/cert/import", import_ca_bundle_handler)
     app.router.add_post("/api/v1/control/clear", clear_session)
     app.router.add_get("/api/v1/ssl-rules", get_ssl_rules)
     app.router.add_put("/api/v1/ssl-rules", update_ssl_rules)

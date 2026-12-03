@@ -77,6 +77,11 @@ def build_wireguard_client_conf(
 ) -> dict[str, Any]:
     """Render a standard WireGuard client .conf ready for QR scanning on iOS / Android."""
     endpoint = endpoint_ip.strip() or "127.0.0.1"
+    endpoint_host = (
+        f"[{endpoint}]"
+        if ":" in endpoint and not (endpoint.startswith("[") and endpoint.endswith("]"))
+        else endpoint
+    )
     keys = ensure_wireguard_keys(conf_path)
     server_pubkey = mitmproxy_rs.wireguard.pubkey(keys["server_key"])
     client_pubkey = mitmproxy_rs.wireguard.pubkey(keys["client_key"])
@@ -91,13 +96,13 @@ def build_wireguard_client_conf(
         [Peer]
         PublicKey = {server_pubkey}
         AllowedIPs = {allowed_ips}
-        Endpoint = {endpoint}:{port}
+        Endpoint = {endpoint_host}:{port}
         PersistentKeepalive = 25
         """
     ).strip()
 
     return {
-        "endpoint": f"{endpoint}:{port}",
+        "endpoint": f"{endpoint_host}:{port}",
         "port": port,
         "server_public_key": server_pubkey,
         "client_public_key": client_pubkey,

@@ -50,6 +50,7 @@ class EngineConfig:
     protocol_version: int = 1
     parent_pid: int | None = None
     session_token: str = ""
+    host_token: str = ""
     data_dir: Path = field(default_factory=lambda: Path.cwd() / ".glass-proxy-dev" / "data")
     certs_dir: Path = field(default_factory=lambda: Path.cwd() / ".glass-proxy-dev" / "certs")
     proxy_guard_state_path: Path | None = None
@@ -120,6 +121,7 @@ class EngineConfig:
             protocol_version=int(raw.get("protocol_version", 1)),
             parent_pid=parent_pid,
             session_token=str(raw.get("session_token", "")),
+            host_token=str(raw.get("host_token", "")),
             data_dir=Path(raw["data_dir"]) if raw.get("data_dir") else Path.cwd() / ".glass-proxy-dev" / "data",
             certs_dir=Path(raw["certs_dir"]) if raw.get("certs_dir") else Path.cwd() / ".glass-proxy-dev" / "certs",
             proxy_guard_state_path=proxy_guard_state_path,

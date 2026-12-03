@@ -44,6 +44,7 @@ export interface EngineWsHandlers {
   onDecryptHooksChanged?: (config: DecryptHooksConfig) => void;
   onHostMappingChanged?: (config: HostMappingConfig) => void;
   onNetworkProfileChanged?: (config: NetworkProfileConfig) => void;
+  onCaCertChanged?: (fingerprintSha256: string) => void;
 }
 
 const FLUSH_INTERVAL_MS = 50;
@@ -193,6 +194,9 @@ export class EngineWsClient {
           break;
         case "network_profile.changed":
           this.handlers.onNetworkProfileChanged?.(msg.network_profile);
+          break;
+        case "ca_cert.changed":
+          this.handlers.onCaCertChanged?.(msg.fingerprint_sha256);
           break;
         case "heartbeat":
         case "pong":

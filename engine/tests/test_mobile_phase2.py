@@ -55,6 +55,11 @@ def test_wireguard_config_generation_and_spec(tmp_path: Path) -> None:
     assert res1["server_public_key"] == res2["server_public_key"]
     assert res1["client_public_key"] == res2["client_public_key"]
 
+    # IPv6 endpoints must be bracketed per WireGuard client parser rules
+    res_v6 = build_wireguard_client_conf(conf_path=conf_path, endpoint_ip="fd00::10", port=51820)
+    assert res_v6["endpoint"] == "[fd00::10]:51820"
+    assert "Endpoint = [fd00::10]:51820" in res_v6["client_config"]
+
 
 @pytest.mark.asyncio
 async def test_isolated_cert_portal_and_mobileconfig(tmp_path: Path) -> None:

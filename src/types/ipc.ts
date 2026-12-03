@@ -61,6 +61,22 @@ export interface CaCertStatus {
   platform: string;
 }
 
+export interface ExportCaBundleResult {
+  savedPath: string;
+  filename: string;
+  sizeBytes: number;
+  restrictedPermissions: boolean;
+}
+
+export interface ImportCaBundleResult {
+  imported: boolean;
+  fingerprint_sha256: string;
+  subject: string;
+  issuer: string;
+  not_before: string;
+  not_after: string;
+}
+
 export interface LanInterface {
   name: string;
   ip: string;
@@ -530,5 +546,6 @@ export type ServerWsMessage =
   | { type: "hooks.changed"; decrypt_hooks: DecryptHooksConfig }
   | { type: "host_mapping.changed"; host_mapping: HostMappingConfig }
   | { type: "network_profile.changed"; network_profile: NetworkProfileConfig }
+  | { type: "ca_cert.changed"; fingerprint_sha256: string }
   | { type: "heartbeat"; ts_ms: number }
   | { type: "pong"; ts_ms: number };

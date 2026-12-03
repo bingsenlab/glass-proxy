@@ -6,6 +6,8 @@ import type {
   AppSettings,
   CaCertStatus,
   EngineConnectionInfo,
+  ExportCaBundleResult,
+  ImportCaBundleResult,
   IosSimulatorList,
   LanInterface,
   PlatformInfo,
@@ -57,6 +59,14 @@ export async function installCaCert(): Promise<CaCertStatus> {
 
 export async function revealCaCert(): Promise<void> {
   return invoke<void>("reveal_ca_cert");
+}
+
+export async function exportCaBundle(locale?: string): Promise<ExportCaBundleResult> {
+  return invoke<ExportCaBundleResult>("export_ca_bundle", { locale });
+}
+
+export async function importCaBundle(locale?: string): Promise<ImportCaBundleResult> {
+  return invoke<ImportCaBundleResult>("import_ca_bundle", { locale });
 }
 
 export async function getNetworkInterfaces(): Promise<LanInterface[]> {

@@ -206,10 +206,29 @@ fn split_stem_ext(filename: &str) -> (&str, &str) {
     }
 }
 
-fn allocate_unique_file(dir: &Path, filename: &str) -> Result<(PathBuf, String, File), AppError> {
+fn open_unique_file(path: &Path, unix_mode: Option<u32>) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        if let Some(mode) = unix_mode {
+            opts.mode(mode);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = unix_mode;
+    opts.open(path)
+}
+
+pub(crate) fn allocate_unique_file_with_mode(
+    dir: &Path,
+    filename: &str,
+    unix_mode: Option<u32>,
+) -> Result<(PathBuf, String, File), AppError> {
     let safe_name = sanitize_filename(filename);
     let first_path = dir.join(&safe_name);
-    match OpenOptions::new().write(true).create_new(true).open(&first_path) {
+    match open_unique_file(&first_path, unix_mode) {
         Ok(file) => return Ok((first_path, safe_name, file)),
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(err) => return Err(AppError::Io(err)),
@@ -219,11 +238,7 @@ fn allocate_unique_file(dir: &Path, filename: &str) -> Result<(PathBuf, String, 
     for idx in 1..=999u32 {
         let candidate_name = format!("{stem} ({idx}){ext}");
         let candidate_path = dir.join(&candidate_name);
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate_path)
-        {
+        match open_unique_file(&candidate_path, unix_mode) {
             Ok(file) => return Ok((candidate_path, candidate_name, file)),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(AppError::Io(err)),
@@ -236,7 +251,11 @@ fn allocate_unique_file(dir: &Path, filename: &str) -> Result<(PathBuf, String, 
     )))
 }
 
-fn parse_filename_from_content_disposition(header: &str) -> Option<String> {
+fn allocate_unique_file(dir: &Path, filename: &str) -> Result<(PathBuf, String, File), AppError> {
+    allocate_unique_file_with_mode(dir, filename, None)
+}
+
+pub(crate) fn parse_filename_from_content_disposition(header: &str) -> Option<String> {
     for part in header.split(';') {
         let trimmed = part.trim();
         if let Some(rest) = trimmed.strip_prefix("filename=") {
@@ -468,6 +487,29 @@ mod tests {
         assert_eq!(n1, "avatar.jpg");
         assert_eq!(n2, "avatar (1).jpg");
         assert_ne!(p1, p2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn allocates_secret_files_with_0600_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "glass-export-mode-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let (path, name, file) =
+            allocate_unique_file_with_mode(&dir, "glassproxy-ca-deadbeef.p12", Some(0o600))
+                .unwrap();
+        drop(file);
+        assert_eq!(name, "glassproxy-ca-deadbeef.p12");
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "exported CA backup must have 0600 permissions");
 
         let _ = fs::remove_dir_all(&dir);
     }

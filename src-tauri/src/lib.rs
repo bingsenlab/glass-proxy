@@ -142,6 +142,8 @@ pub fn run() {
             commands::cert::get_ca_cert_status,
             commands::cert::install_ca_cert,
             commands::cert::reveal_ca_cert,
+            commands::cert::export_ca_bundle,
+            commands::cert::import_ca_bundle,
             commands::cert::get_network_interfaces,
             commands::cert::open_network_extensions_settings,
             commands::mobile::list_ios_simulators,
