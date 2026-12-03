@@ -12,8 +12,8 @@ import {
   Settings2,
   WrapText,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Button } from "@/components/ui";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { Button, getTabElementId, getTabPanelId, TabPanel, Tabs, type TabOption } from "@/components/ui";
 import { useT } from "@/i18n";
 import { isTauriRuntime, saveFlowAttachment } from "@/services/tauriBridge";
 import { useAppStore } from "@/store/useAppStore";
@@ -40,6 +40,15 @@ interface BodyViewerProps {
 }
 
 type ViewMode = "preview" | "pretty" | "raw" | "hex" | "graphql" | "protobuf" | "decrypted";
+const BODY_MODE_ORDER: readonly ViewMode[] = [
+  "preview",
+  "pretty",
+  "raw",
+  "hex",
+  "graphql",
+  "protobuf",
+  "decrypted",
+];
 const PAGE_BYTES = 262_144;
 
 function detectLanguage(contentType: string | null, content: string): CodeLanguage {
@@ -57,6 +66,7 @@ function detectLanguage(contentType: string | null, content: string): CodeLangua
 
 export function BodyViewer({ flowId, side, meta, headers, isStreamed }: BodyViewerProps) {
   const { t } = useT();
+  const modeTabsId = useId();
   const api = useAppStore((s) => s.api);
   const showToast = useAppStore((s) => s.showToast);
   const protoSchemas = useAppStore((s) => s.protoSchemas);
@@ -385,92 +395,64 @@ export function BodyViewer({ flowId, side, meta, headers, isStreamed }: BodyView
       : t("inspector.bodyPreview");
   const PreviewIcon = isMultipartPreview ? Paperclip : ImageIcon;
 
+  const modeTabs: TabOption<ViewMode>[] = [
+    ...(hasPreviewableView
+      ? [
+          {
+            id: "preview" as const,
+            label: previewTabLabel,
+            icon: <PreviewIcon className="h-3 w-3" aria-hidden="true" />,
+            tone: "cyan" as const,
+            accentIdle: true,
+          },
+        ]
+      : []),
+    { id: "pretty", label: t("inspector.bodyPretty") },
+    { id: "raw", label: t("inspector.bodyRaw") },
+    { id: "hex", label: t("inspector.bodyHex") },
+    ...(graphqlParsed
+      ? [
+          {
+            id: "graphql" as const,
+            label: t("inspector.bodyGraphql"),
+            icon: <Hexagon className="h-3 w-3" aria-hidden="true" />,
+            tone: "violet" as const,
+            accentIdle: true,
+          },
+        ]
+      : []),
+    {
+      id: "protobuf",
+      label: t("inspector.bodyProtobuf"),
+      icon: <Binary className="h-3 w-3" aria-hidden="true" />,
+      tone: "cyan",
+      accentIdle: isProtobufContentType(meta.content_type),
+    },
+    {
+      id: "decrypted",
+      label: t("inspector.bodyDecrypted"),
+      icon: <KeyRound className="h-3 w-3" aria-hidden="true" />,
+      tone: "success",
+      accentIdle: activeHookCount > 0,
+    },
+  ];
+
+  const activeModeInTabs = modeTabs.some((item) => item.id === mode);
+
   return (
     <div className="flex h-full flex-col overflow-hidden bg-canvas">
       {/* Sub-toolbar */}
       <div className="flex min-h-[32px] shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-surface-subtle/60 px-3 py-1 text-[11px]">
         <div className="flex items-center gap-1 min-w-0 flex-wrap">
-          {hasPreviewableView && (
-            <button
-              type="button"
-              aria-pressed={mode === "preview"}
-              onClick={() => selectMode("preview")}
-              className={`flex cursor-pointer items-center gap-1 rounded-[6px] px-2 py-0.5 transition-colors ${
-                mode === "preview"
-                  ? "bg-cyan-soft text-cyan font-medium"
-                  : "text-cyan hover:bg-surface-hover"
-              }`}
-            >
-              <PreviewIcon className="h-3 w-3" aria-hidden="true" />
-              <span>{previewTabLabel}</span>
-            </button>
-          )}
-
-          {(
-            [
-              { id: "pretty", label: t("inspector.bodyPretty") },
-              { id: "raw", label: t("inspector.bodyRaw") },
-              { id: "hex", label: t("inspector.bodyHex") },
-            ] as const
-          ).map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              aria-pressed={mode === item.id}
-              onClick={() => selectMode(item.id)}
-              className="cursor-pointer rounded-[6px] px-2 py-0.5 text-fg-muted transition-colors hover:bg-surface-hover hover:text-fg aria-pressed:bg-accent-soft aria-pressed:text-fg aria-pressed:font-medium"
-            >
-              {item.label}
-            </button>
-          ))}
-
-          {graphqlParsed && (
-            <button
-              type="button"
-              aria-pressed={mode === "graphql"}
-              onClick={() => selectMode("graphql")}
-              className={`flex cursor-pointer items-center gap-1 rounded-[6px] px-2 py-0.5 transition-colors ${
-                mode === "graphql"
-                  ? "bg-violet-soft text-violet font-medium"
-                  : "text-violet hover:bg-surface-hover"
-              }`}
-            >
-              <Hexagon className="h-3 w-3" aria-hidden="true" />
-              <span>{t("inspector.bodyGraphql")}</span>
-            </button>
-          )}
-
-          <button
-            type="button"
-            aria-pressed={mode === "protobuf"}
-            onClick={() => selectMode("protobuf")}
-            className={`flex cursor-pointer items-center gap-1 rounded-[6px] px-2 py-0.5 transition-colors ${
-              mode === "protobuf"
-                ? "bg-cyan-soft text-cyan font-medium"
-                : isProtobufContentType(meta.content_type)
-                  ? "text-cyan hover:bg-surface-hover"
-                  : "text-fg-muted hover:bg-surface-hover hover:text-fg"
-            }`}
-          >
-            <Binary className="h-3 w-3" aria-hidden="true" />
-            <span>{t("inspector.bodyProtobuf")}</span>
-          </button>
-
-          <button
-            type="button"
-            aria-pressed={mode === "decrypted"}
-            onClick={() => selectMode("decrypted")}
-            className={`flex cursor-pointer items-center gap-1 rounded-[6px] px-2 py-0.5 transition-colors ${
-              mode === "decrypted"
-                ? "bg-success-soft text-success font-medium"
-                : activeHookCount > 0
-                  ? "text-success hover:bg-surface-hover"
-                  : "text-fg-muted hover:bg-surface-hover hover:text-fg"
-            }`}
-          >
-            <KeyRound className="h-3 w-3" aria-hidden="true" />
-            <span>{t("inspector.bodyDecrypted")}</span>
-          </button>
+          <Tabs<ViewMode>
+            variant="ghost"
+            size="xs"
+            idPrefix={modeTabsId}
+            ariaLabel={t("inspector.subBody")}
+            activeId={mode}
+            onChange={selectMode}
+            items={modeTabs}
+          />
 
           <span className="ms-2 truncate font-mono-code text-fg-muted">
             {formatBytes(meta.decoded_size_bytes)}
@@ -522,7 +504,7 @@ export function BodyViewer({ flowId, side, meta, headers, isStreamed }: BodyView
       </div>
 
       {mode === "protobuf" && (
-        <div className="flex h-8 shrink-0 items-center justify-between gap-2 border-b border-border bg-cyan-soft/45 px-3 text-[11px]">
+        <div className="gp-panel-enter flex h-8 shrink-0 items-center justify-between gap-2 border-b border-border bg-cyan-soft/45 px-3 text-[11px]">
           <div className="flex items-center gap-2 min-w-0">
             {protoResult?.is_grpc && (
               <span className="rounded-[5px] bg-cyan-soft px-1.5 py-0.5 font-mono-code text-[10px] font-medium text-cyan">
@@ -558,7 +540,7 @@ export function BodyViewer({ flowId, side, meta, headers, isStreamed }: BodyView
       )}
 
       {mode === "decrypted" && (
-        <div className="flex h-8 shrink-0 items-center justify-between gap-2 border-b border-border bg-success-soft/45 px-3 text-[11px]">
+        <div className="gp-panel-enter flex h-8 shrink-0 items-center justify-between gap-2 border-b border-border bg-success-soft/45 px-3 text-[11px]">
           <div className="flex items-center gap-2 min-w-0">
             {hookResult?.hook_name ? (
               <span className="truncate font-mono-code text-[10px] text-success">
@@ -594,6 +576,13 @@ export function BodyViewer({ flowId, side, meta, headers, isStreamed }: BodyView
 
       {/* Body content */}
       <div className="flex-1 min-h-0 overflow-hidden bg-canvas">
+        <TabPanel
+          activeKey={mode}
+          order={BODY_MODE_ORDER}
+          panelId={getTabPanelId(modeTabsId, mode)}
+          labelledBy={activeModeInTabs ? getTabElementId(modeTabsId, mode) : undefined}
+          className="h-full"
+        >
         {mode === "preview" ? (
           attachLoading ? (
             <div className="flex h-full items-center justify-center text-xs text-fg-muted">
@@ -680,6 +669,7 @@ export function BodyViewer({ flowId, side, meta, headers, isStreamed }: BodyView
             wrapLines={mode !== "hex" && wrapLines}
           />
         )}
+        </TabPanel>
       </div>
 
       {mode !== "preview" &&

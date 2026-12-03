@@ -1,6 +1,5 @@
 import {
   Check,
-  ChevronDown,
   ChevronRight,
   Copy,
   Download,
@@ -18,7 +17,7 @@ import {
   ZoomOut,
 } from "lucide-react";
 import { type RefObject, useCallback, useEffect, useRef, useState } from "react";
-import { Badge, Button, ModalDialog } from "@/components/ui";
+import { Badge, Button, Collapsible, ModalDialog, Tabs } from "@/components/ui";
 import { useT } from "@/i18n";
 import type { EngineApiClient } from "@/services/engineApi";
 import { isTauriRuntime, revealExportedFile, saveFlowAttachment } from "@/services/tauriBridge";
@@ -220,25 +219,19 @@ function ImageLightbox({
             )}
           </div>
 
-          <div className="inline-flex items-center gap-0.5 rounded-[7px] border border-border bg-field p-0.5">
-            {(
-              [
-                { id: "checker", label: t("attach.bgChecker") },
-                { id: "dark", label: t("attach.bgDark") },
-                { id: "light", label: t("attach.bgLight") },
-              ] as const
-            ).map((opt) => (
-              <button
-                key={opt.id}
-                type="button"
-                aria-pressed={bg === opt.id}
-                onClick={() => setBg(opt.id)}
-                className="cursor-pointer rounded-[5px] px-2 py-0.5 text-[11px] text-fg-muted transition-colors hover:text-fg aria-pressed:bg-accent-soft aria-pressed:text-fg aria-pressed:font-medium"
-              >
-                {opt.label}
-              </button>
-            ))}
-          </div>
+          <Tabs<LightboxBg>
+            variant="pill"
+            size="xs"
+            asRadioGroup
+            ariaLabel={t("attach.bgChecker")}
+            activeId={bg}
+            onChange={setBg}
+            items={[
+              { id: "checker", label: t("attach.bgChecker") },
+              { id: "dark", label: t("attach.bgDark") },
+              { id: "light", label: t("attach.bgLight") },
+            ]}
+          />
         </div>
       }
     >
@@ -620,20 +613,22 @@ function AttachmentCard({
           <div className="flex items-center justify-between border-b border-border-subtle px-3.5 py-1.5 text-[11px]">
             <button
               type="button"
+              aria-expanded={showTextPreview}
               onClick={() => setShowTextPreview((v) => !v)}
-              className="inline-flex cursor-pointer items-center gap-1 text-fg-secondary hover:text-fg"
+              className="inline-flex cursor-pointer items-center gap-1 text-fg-secondary transition-colors hover:text-fg"
             >
-              {showTextPreview ? (
-                <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
-              ) : (
-                <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
-              )}
+              <ChevronRight
+                className={`h-3.5 w-3.5 transition-transform duration-200 ${
+                  showTextPreview ? "rotate-90" : ""
+                }`}
+                aria-hidden="true"
+              />
               <span>
                 {showTextPreview ? t("attach.textPreviewHide") : t("attach.textPreviewShow")}
               </span>
             </button>
           </div>
-          {showTextPreview && (
+          <Collapsible open={showTextPreview} lazy>
             <div className="h-[220px] overflow-hidden">
               <CodeEditorView
                 value={attachment.text_preview}
@@ -641,7 +636,7 @@ function AttachmentCard({
                 wrapLines
               />
             </div>
-          )}
+          </Collapsible>
         </div>
       ) : (
         <div className="flex items-center justify-between gap-3 bg-canvas/50 px-4 py-4 text-xs text-fg-secondary">
@@ -662,17 +657,19 @@ function AttachmentCard({
         <div className="border-t border-border-subtle bg-surface-subtle/35">
           <button
             type="button"
+            aria-expanded={showHeaders}
             onClick={() => setShowHeaders((v) => !v)}
-            className="flex w-full cursor-pointer items-center gap-1 px-3.5 py-1.5 text-[10px] font-medium text-fg-muted hover:text-fg"
+            className="flex w-full cursor-pointer items-center gap-1 px-3.5 py-1.5 text-[10px] font-medium text-fg-muted transition-colors hover:text-fg"
           >
-            {showHeaders ? (
-              <ChevronDown className="h-3 w-3" aria-hidden="true" />
-            ) : (
-              <ChevronRight className="h-3 w-3" aria-hidden="true" />
-            )}
+            <ChevronRight
+              className={`h-3 w-3 transition-transform duration-200 ${
+                showHeaders ? "rotate-90" : ""
+              }`}
+              aria-hidden="true"
+            />
             <span>{t("attach.partHeaders", { count: attachment.headers.length })}</span>
           </button>
-          {showHeaders && (
+          <Collapsible open={showHeaders}>
             <div className="divide-y divide-border-subtle border-t border-border-subtle bg-canvas px-3.5 py-1 font-mono-code text-[11px]">
               {attachment.headers.map(([k, v], idx) => (
                 <div key={`${k}-${idx}`} className="flex gap-3 py-1">
@@ -681,7 +678,7 @@ function AttachmentCard({
                 </div>
               ))}
             </div>
-          )}
+          </Collapsible>
         </div>
       )}
 

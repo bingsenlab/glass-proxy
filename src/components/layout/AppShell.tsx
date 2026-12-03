@@ -85,8 +85,43 @@ export function AppShell() {
   const dismissToast = useAppStore((s) => s.dismissToast);
 
   const workspaceRef = useRef<HTMLDivElement>(null);
+  const sidebarInnerRef = useRef<HTMLDivElement>(null);
+  const resizeCleanupRef = useRef<(() => void) | null>(null);
+  const [sidebarMounted, setSidebarMounted] = useState(sidebarOpen);
+  const [resizingSidebar, setResizingSidebar] = useState(false);
   const [recheckingProxy, setRecheckingProxy] = useState(false);
   const [harDragActive, setHarDragActive] = useState(false);
+
+  if (sidebarOpen && !sidebarMounted) {
+    setSidebarMounted(true);
+  }
+
+  useEffect(() => {
+    const el = sidebarInnerRef.current;
+    if (el) {
+      el.inert = !sidebarOpen;
+      el.toggleAttribute("inert", !sidebarOpen);
+      if (
+        !sidebarOpen &&
+        el.contains(document.activeElement) &&
+        document.activeElement instanceof HTMLElement
+      ) {
+        document.activeElement.blur();
+      }
+    }
+    if (sidebarOpen) return;
+    const timer = window.setTimeout(() => {
+      setSidebarMounted(false);
+    }, 260);
+    return () => window.clearTimeout(timer);
+  }, [sidebarOpen]);
+
+  useEffect(() => {
+    return () => {
+      resizeCleanupRef.current?.();
+      resizeCleanupRef.current = null;
+    };
+  }, []);
 
   const viewingSession = viewingSessionId
     ? sessions.find((s) => s.id === viewingSessionId) ?? null
@@ -164,17 +199,26 @@ export function AppShell() {
   const startSidebarResize = useCallback(
     (e: React.MouseEvent) => {
       e.preventDefault();
+      resizeCleanupRef.current?.();
+      setResizingSidebar(true);
       const startX = e.clientX;
       const startWidth = sidebarWidth;
       const onMove = (ev: MouseEvent) => {
         setSidebarWidth(startWidth + (ev.clientX - startX));
       };
-      const onUp = () => {
+      const cleanup = () => {
+        setResizingSidebar(false);
         window.removeEventListener("mousemove", onMove);
-        window.removeEventListener("mouseup", onUp);
+        window.removeEventListener("mouseup", cleanup);
+        window.removeEventListener("blur", cleanup);
+        if (resizeCleanupRef.current === cleanup) {
+          resizeCleanupRef.current = null;
+        }
       };
+      resizeCleanupRef.current = cleanup;
       window.addEventListener("mousemove", onMove);
-      window.addEventListener("mouseup", onUp);
+      window.addEventListener("mouseup", cleanup);
+      window.addEventListener("blur", cleanup);
     },
     [sidebarWidth, setSidebarWidth],
   );
@@ -184,6 +228,7 @@ export function AppShell() {
       e.preventDefault();
       const container = workspaceRef.current;
       if (!container) return;
+      resizeCleanupRef.current?.();
       const rect = container.getBoundingClientRect();
 
       const onMove = (ev: MouseEvent) => {
@@ -195,12 +240,18 @@ export function AppShell() {
           setInspectorRatio(fromRight / rect.width);
         }
       };
-      const onUp = () => {
+      const cleanup = () => {
         window.removeEventListener("mousemove", onMove);
-        window.removeEventListener("mouseup", onUp);
+        window.removeEventListener("mouseup", cleanup);
+        window.removeEventListener("blur", cleanup);
+        if (resizeCleanupRef.current === cleanup) {
+          resizeCleanupRef.current = null;
+        }
       };
+      resizeCleanupRef.current = cleanup;
       window.addEventListener("mousemove", onMove);
-      window.addEventListener("mouseup", onUp);
+      window.addEventListener("mouseup", cleanup);
+      window.addEventListener("blur", cleanup);
     },
     [splitDirection, setInspectorRatio],
   );
@@ -223,7 +274,7 @@ export function AppShell() {
 
       {/* Archived / HAR Read-only Viewing Banner */}
       {viewingSessionId && (
-        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-violet/35 bg-violet-soft px-3 py-1.5 text-xs text-violet">
+        <div className="gp-panel-enter flex shrink-0 items-center justify-between gap-3 border-b border-violet/35 bg-violet-soft px-3 py-1.5 text-xs text-violet">
           <div className="flex min-w-0 items-center gap-2">
             <Archive className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
             <span className="truncate font-medium">
@@ -238,7 +289,7 @@ export function AppShell() {
 
       {/* Active Network Throttling / Chaos Warning Banner */}
       {networkProfile?.active && (
-        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-warning/40 bg-warning-soft px-3 py-1 text-xs text-warning">
+        <div className="gp-panel-enter flex shrink-0 items-center justify-between gap-3 border-b border-warning/40 bg-warning-soft px-3 py-1 text-xs text-warning">
           <div className="flex min-w-0 items-center gap-2">
             <Gauge className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
             <span className="font-semibold">{t("banner.throttlingActive")}</span>
@@ -264,7 +315,7 @@ export function AppShell() {
 
       {/* Sidecar Unexpected Crash Recovery Banner */}
       {engineCrash && (
-        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-danger/40 bg-danger-soft px-3 py-2 text-xs text-danger">
+        <div className="gp-panel-enter flex shrink-0 items-center justify-between gap-3 border-b border-danger/40 bg-danger-soft px-3 py-2 text-xs text-danger">
           <div className="flex min-w-0 items-center gap-2">
             <AlertCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
             <div className="min-w-0 leading-snug">
@@ -291,7 +342,7 @@ export function AppShell() {
 
       {/* Live Paused Breakpoints Banner */}
       {pausedBreakpoints.length > 0 && (
-        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-warning/40 bg-warning-soft px-3 py-1.5 text-xs text-warning">
+        <div className="gp-panel-enter flex shrink-0 items-center justify-between gap-3 border-b border-warning/40 bg-warning-soft px-3 py-1.5 text-xs text-warning">
           <div className="flex min-w-0 items-center gap-2">
             <OctagonPause className="h-4 w-4 shrink-0 animate-pulse" aria-hidden="true" />
             <span className="shrink-0 font-semibold">
@@ -343,7 +394,7 @@ export function AppShell() {
 
       {/* Pinned Diff Base Banner */}
       {diffBaseFlow && !diffModalOpen && (
-        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-cyan/25 bg-cyan-soft px-3.5 py-1.5 text-[11px] text-cyan">
+        <div className="gp-panel-enter flex shrink-0 items-center justify-between gap-3 border-b border-cyan/25 bg-cyan-soft px-3.5 py-1.5 text-[11px] text-cyan">
           <div className="flex min-w-0 items-center gap-2">
             <GitCompare className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
             <span className="font-medium">
@@ -374,7 +425,7 @@ export function AppShell() {
 
       {/* Live TUN / System Proxy Conflict Diagnostic Banner */}
       {hasProxyConflict && systemProxy?.diagnostic && (
-        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-warning/25 bg-warning-soft px-3.5 py-1.5 text-xs text-warning">
+        <div className="gp-panel-enter flex shrink-0 items-center justify-between gap-3 border-b border-warning/25 bg-warning-soft px-3.5 py-1.5 text-xs text-warning">
           <div className="flex min-w-0 items-center gap-2">
             <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
             <div className="min-w-0 leading-snug text-fg">
@@ -409,18 +460,36 @@ export function AppShell() {
       )}
 
       <div className="flex flex-1 min-h-0 overflow-hidden">
-        {/* Left Filter Sidebar */}
-        {sidebarOpen && (
-          <>
-            <div style={{ width: sidebarWidth }} className="h-full shrink-0">
-              <FilterSidebar />
-            </div>
-            <div
-              onMouseDown={startSidebarResize}
-              className="w-1 shrink-0 cursor-col-resize bg-transparent hover:bg-border-strong transition-colors"
-            />
-          </>
-        )}
+        {/* Left Filter Sidebar (continuous width + translate transition; unmounts after collapse) */}
+        <div
+          data-open={sidebarOpen}
+          data-resizing={resizingSidebar}
+          aria-hidden={!sidebarOpen}
+          onTransitionEnd={(e) => {
+            if (e.target === e.currentTarget && e.propertyName === "width" && !sidebarOpen) {
+              setSidebarMounted(false);
+            }
+          }}
+          style={{ width: sidebarOpen ? sidebarWidth : 0 }}
+          className="gp-sidebar-shell h-full shrink-0 overflow-hidden"
+        >
+          <div
+            ref={sidebarInnerRef}
+            style={{ width: sidebarWidth }}
+            className="gp-sidebar-inner h-full"
+          >
+            {sidebarMounted && <FilterSidebar />}
+          </div>
+        </div>
+        <div
+          onMouseDown={sidebarOpen ? startSidebarResize : undefined}
+          aria-hidden={!sidebarOpen}
+          className={`shrink-0 transition-[width,opacity,background-color] duration-200 ${
+            sidebarOpen
+              ? "w-1 cursor-col-resize bg-transparent opacity-100 hover:bg-border-strong"
+              : "pointer-events-none w-0 opacity-0"
+          }`}
+        />
 
         {/* Main Split Workspace: Virtual Flow Table + Inspector */}
         <main
@@ -449,7 +518,7 @@ export function AppShell() {
                     ? { height: inspectorPercent }
                     : { width: inspectorPercent }
                 }
-                className="shrink-0 min-w-0 min-h-0 overflow-hidden"
+                className="gp-panel-enter shrink-0 min-w-0 min-h-0 overflow-hidden"
               >
                 <FlowInspector />
               </div>
@@ -496,7 +565,8 @@ export function AppShell() {
       {/* Floating Frosted Glass Toast Notification */}
       {toast && (
         <div
-          className={`gp-glass-floating fixed bottom-10 end-4 z-50 flex max-w-md items-center gap-2.5 rounded-[12px] px-3.5 py-2.5 text-xs ${
+          key={toast.id}
+          className={`gp-glass-floating gp-toast-enter fixed bottom-10 end-4 z-50 flex max-w-md items-center gap-2.5 rounded-[12px] px-3.5 py-2.5 text-xs ${
             toast.tone === "error"
               ? "border-danger/35 text-danger"
               : toast.tone === "warn"

@@ -1,11 +1,13 @@
 import { Binary, FileUp, Link2, Plus, Save, Trash2 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { CodeEditorView } from "@/components/inspector/CodeEditorView";
-import { ModalDialog, Tabs } from "@/components/ui";
+import { ModalDialog, TabPanel, Tabs } from "@/components/ui";
 import { useT } from "@/i18n";
 import { useAppStore } from "@/store/useAppStore";
 import { useLayoutStore } from "@/store/useLayoutStore";
 import type { ProtoMappingRule } from "@/types/ipc";
+
+const PROTO_TAB_ORDER = ["schemas", "mappings"] as const;
 
 const SAMPLE_PROTO = `syntax = "proto3";
 package demo.v1;
@@ -27,6 +29,7 @@ service UserService {
 
 export function ProtoSchemasModal() {
   const { t } = useT();
+  const tabsId = useId();
   const open = useLayoutStore((s) => s.protoModalOpen);
   const setOpen = useLayoutStore((s) => s.setProtoModalOpen);
 
@@ -115,6 +118,8 @@ export function ProtoSchemasModal() {
       icon={<Binary className="h-4 w-4 text-cyan" aria-hidden="true" />}
       headerExtra={
         <Tabs
+          idPrefix={tabsId}
+          ariaLabel={t("modal.protoTitle")}
           activeId={tab}
           onChange={setTab}
           items={[
@@ -129,8 +134,12 @@ export function ProtoSchemasModal() {
       }
       bodyClassName="p-0 flex flex-col h-[72vh]"
     >
-      <div className="flex flex-1 min-h-0 flex-col overflow-hidden">
-
+      <TabPanel
+        activeKey={tab}
+        order={PROTO_TAB_ORDER}
+        idPrefix={tabsId}
+        className="flex flex-1 min-h-0 flex-col overflow-hidden"
+      >
         {tab === "schemas" ? (
           <div className="grid flex-1 min-h-0 grid-cols-[290px_1fr] divide-x divide-border overflow-hidden text-xs">
             {/* Loaded schemas list */}
@@ -358,7 +367,7 @@ export function ProtoSchemasModal() {
             </div>
           </div>
         )}
-      </div>
+      </TabPanel>
     </ModalDialog>
   );
 }

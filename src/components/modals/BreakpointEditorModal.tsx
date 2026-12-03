@@ -10,9 +10,9 @@ import {
   Wand2,
   XOctagon,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { CodeEditorView, type CodeLanguage } from "@/components/inspector/CodeEditorView";
-import { Badge, Button, ModalDialog } from "@/components/ui";
+import { Badge, Button, ModalDialog, TabPanel, Tabs } from "@/components/ui";
 import { useT } from "@/i18n";
 import { useAppStore } from "@/store/useAppStore";
 import { useLayoutStore } from "@/store/useLayoutStore";
@@ -20,6 +20,7 @@ import type { BreakpointModifications, PausedBreakpointDetail } from "@/types/ip
 import { prettyFormatJsonLossless } from "@/utils/diff";
 
 const METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
+const BP_TAB_ORDER = ["body", "headers"] as const;
 
 function guessLang(ct: string | null, body: string): CodeLanguage {
   const low = (ct ?? "").toLowerCase();
@@ -35,6 +36,7 @@ function guessLang(ct: string | null, body: string): CodeLanguage {
 
 export function BreakpointEditorModal() {
   const { t } = useT();
+  const tabsId = useId();
   const activeFlowId = useLayoutStore((s) => s.activePausedFlowId);
   const setActivePausedFlowId = useLayoutStore((s) => s.setActivePausedFlowId);
 
@@ -352,30 +354,22 @@ export function BreakpointEditorModal() {
 
             {/* Sub-tabs */}
             <div className="flex h-9 shrink-0 items-center justify-between border-b border-border px-4 text-xs">
-              <div className="flex items-center gap-1">
-                <button
-                  type="button"
-                  onClick={() => setTab("body")}
-                  className={`cursor-pointer rounded-[6px] px-2.5 py-1 font-medium transition-colors ${
-                    tab === "body"
-                      ? "bg-accent-soft text-fg"
-                      : "text-fg-muted hover:bg-surface-hover hover:text-fg"
-                  }`}
-                >
-                  {t("bpEditor.tabBody")}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setTab("headers")}
-                  className={`cursor-pointer rounded-[6px] px-2.5 py-1 font-medium transition-colors ${
-                    tab === "headers"
-                      ? "bg-accent-soft text-fg"
-                      : "text-fg-muted hover:bg-surface-hover hover:text-fg"
-                  }`}
-                >
-                  {t("bpEditor.tabHeaders", { count: headers.length })}
-                </button>
-              </div>
+              <Tabs<"body" | "headers">
+                variant="ghost"
+                size="sm"
+                idPrefix={tabsId}
+                ariaLabel={
+                  detail.phase === "response"
+                    ? t("bpEditor.responseTitle")
+                    : t("modal.breakpointEditorTitle")
+                }
+                activeId={tab}
+                onChange={setTab}
+                items={[
+                  { id: "body", label: t("bpEditor.tabBody") },
+                  { id: "headers", label: t("bpEditor.tabHeaders", { count: headers.length }) },
+                ]}
+              />
               {tab === "body" && !detail.body_is_binary && !detail.body_is_truncated && (
                 <button
                   type="button"
@@ -390,6 +384,7 @@ export function BreakpointEditorModal() {
 
             {/* Content */}
             <div className="flex-1 min-h-0 overflow-hidden bg-canvas">
+              <TabPanel activeKey={tab} order={BP_TAB_ORDER} idPrefix={tabsId} className="h-full">
               {tab === "body" ? (
                 detail.body_is_binary ? (
                   <div className="flex h-full flex-col items-center justify-center gap-2 p-6 text-xs text-fg-muted">
@@ -470,6 +465,7 @@ export function BreakpointEditorModal() {
                   </button>
                 </div>
               )}
+              </TabPanel>
             </div>
           </div>
         )}

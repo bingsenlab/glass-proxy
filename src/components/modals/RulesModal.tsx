@@ -6,13 +6,15 @@ import {
   Save,
   Trash2,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { CodeEditorView, type CodeLanguage } from "@/components/inspector/CodeEditorView";
-import { Button, ModalDialog, Switch, Tabs } from "@/components/ui";
+import { Button, ModalDialog, Switch, TabPanel, Tabs } from "@/components/ui";
 import { useT } from "@/i18n";
 import { useAppStore } from "@/store/useAppStore";
 import { useLayoutStore } from "@/store/useLayoutStore";
 import type { MapLocalRule, MapRemoteRule } from "@/types/ipc";
+
+const RULES_TAB_ORDER = ["local", "remote"] as const;
 
 const HTTP_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
 
@@ -81,6 +83,7 @@ function langFromContentType(ct: string): CodeLanguage {
 
 export function RulesModal() {
   const { t } = useT();
+  const tabsId = useId();
   const open = useLayoutStore((s) => s.rulesModalOpen);
   const prefill = useLayoutStore((s) => s.rulesModalPrefill);
   const closeRulesModal = useLayoutStore((s) => s.closeRulesModal);
@@ -237,6 +240,8 @@ export function RulesModal() {
       headerExtra={
         <div className="flex items-center gap-3">
           <Tabs
+            idPrefix={tabsId}
+            ariaLabel={t("modal.rulesTitle")}
             activeId={tab}
             onChange={switchTab}
             items={[
@@ -284,7 +289,12 @@ export function RulesModal() {
       <div className="flex flex-1 min-h-0 flex-col overflow-hidden">
 
         {/* Body split: list + editor */}
-        <div className="flex flex-1 min-h-0 overflow-hidden">
+        <TabPanel
+          activeKey={tab}
+          order={RULES_TAB_ORDER}
+          idPrefix={tabsId}
+          className="flex flex-1 min-h-0 overflow-hidden"
+        >
           {/* Left rule list */}
           <div className="flex w-72 shrink-0 flex-col border-r border-border bg-surface-subtle">
             <div className="flex items-center justify-between border-b border-border px-3.5 py-2.5">
@@ -706,7 +716,7 @@ export function RulesModal() {
               </div>
             )}
           </div>
-        </div>
+        </TabPanel>
       </div>
     </ModalDialog>
   );

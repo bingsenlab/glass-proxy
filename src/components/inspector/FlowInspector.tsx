@@ -1,6 +1,13 @@
 import { Check, ChevronDown, Code2, OctagonPause, RotateCw, Send, X } from "lucide-react";
-import { useEffect, useState } from "react";
-import { Button, PopoverPanel } from "@/components/ui";
+import { useEffect, useId, useState } from "react";
+import {
+  Button,
+  getTabElementId,
+  PopoverPanel,
+  TabPanel,
+  Tabs,
+  type TabOption,
+} from "@/components/ui";
 import { useSelectedFlowDetail } from "@/hooks/useFlowDetail";
 import { useT } from "@/i18n";
 import type { CodeExportLang } from "@/services/engineApi";
@@ -28,8 +35,23 @@ type MainTab = "overview" | "request" | "response" | "sse" | "ws";
 type ReqSubTab = "headers" | "query" | "body";
 type ResSubTab = "headers" | "body";
 
+const INSPECTOR_VIEW_ORDER = [
+  "overview",
+  "request:headers",
+  "request:query",
+  "request:body",
+  "response:headers",
+  "response:body",
+  "sse",
+  "ws",
+] as const;
+
 export function FlowInspector() {
   const { t } = useT();
+  const mainTabsId = useId();
+  const reqTabsId = useId();
+  const resTabsId = useId();
+  const inspectorPanelPrefix = useId();
   const selectedFlowId = useFlowStore((s) => s.selectedFlowId);
   const selectFlow = useFlowStore((s) => s.selectFlow);
   const liveEvents = useFlowStore((s) => s.liveEvents);
@@ -106,7 +128,7 @@ export function FlowInspector() {
     }
   };
 
-  const tabs: { id: MainTab; label: string; badge?: number }[] = [
+  const tabs: TabOption<MainTab>[] = [
     { id: "overview", label: t("inspector.tabOverview") },
     { id: "request", label: t("inspector.tabRequest") },
     { id: "response", label: t("inspector.tabResponse") },
@@ -117,6 +139,21 @@ export function FlowInspector() {
       ? [{ id: "ws" as const, label: t("inspector.tabWs"), badge: liveEvents.length || detail.event_count }]
       : []),
   ];
+
+  const panelKey =
+    mainTab === "request"
+      ? `request:${reqSubTab}`
+      : mainTab === "response"
+        ? `response:${resSubTab}`
+        : mainTab;
+
+  const activePanelId = `${inspectorPanelPrefix}-panel-${panelKey}`;
+  const activePanelLabelledBy =
+    mainTab === "request"
+      ? `${getTabElementId(mainTabsId, "request")} ${getTabElementId(reqTabsId, reqSubTab)}`
+      : mainTab === "response"
+        ? `${getTabElementId(mainTabsId, "response")} ${getTabElementId(resTabsId, resSubTab)}`
+        : getTabElementId(mainTabsId, mainTab);
 
   return (
     <div className="gp-inspector-container flex h-full flex-col bg-canvas overflow-hidden">
@@ -235,119 +272,112 @@ export function FlowInspector() {
 
       {/* Main tabs bar */}
       <div className="flex min-h-[36px] shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-surface px-2.5 py-1 select-none">
-        <div role="tablist" className="flex items-center gap-0.5">
-          {tabs.map((tab) => (
-            <button
-              key={tab.id}
-              type="button"
-              role="tab"
-              aria-selected={mainTab === tab.id}
-              onClick={() => setMainTab(tab.id)}
-              className={`flex cursor-pointer items-center gap-1.5 rounded-[6px] px-2.5 py-1 text-xs font-medium transition-colors ${
-                mainTab === tab.id
-                  ? "bg-accent-soft text-fg"
-                  : "text-fg-muted hover:bg-surface-hover hover:text-fg"
-              }`}
-            >
-              <span>{tab.label}</span>
-              {tab.badge != null && tab.badge > 0 && (
-                <span className="rounded-[4px] bg-accent px-1 font-mono-code text-[10px] text-accent-fg">
-                  {tab.badge}
-                </span>
-              )}
-            </button>
-          ))}
-        </div>
+        <Tabs<MainTab>
+          variant="ghost"
+          size="sm"
+          idPrefix={mainTabsId}
+          getPanelId={(id) =>
+            id === "request"
+              ? `${inspectorPanelPrefix}-panel-request:${reqSubTab}`
+              : id === "response"
+                ? `${inspectorPanelPrefix}-panel-response:${resSubTab}`
+                : `${inspectorPanelPrefix}-panel-${id}`
+          }
+          ariaLabel={t("inspector.tabOverview")}
+          activeId={mainTab}
+          onChange={setMainTab}
+          items={tabs}
+        />
 
         {/* Contextual sub-tabs */}
         {mainTab === "request" && (
-          <div className="flex items-center gap-0.5 text-[11px]">
-            {(
-              [
-                { id: "headers", label: t("inspector.subHeaders", { count: detail.req_headers.length }) },
-                { id: "query", label: t("inspector.subQuery", { count: detail.query_params.length }) },
-                { id: "body", label: t("inspector.subBody") },
-              ] as const
-            ).map((sub) => (
-              <button
-                key={sub.id}
-                type="button"
-                aria-pressed={reqSubTab === sub.id}
-                onClick={() => setReqSubTab(sub.id)}
-                className="cursor-pointer rounded-[6px] px-2 py-0.5 text-fg-muted transition-colors hover:bg-surface-hover hover:text-fg aria-pressed:bg-accent-soft aria-pressed:text-fg aria-pressed:font-medium"
-              >
-                {sub.label}
-              </button>
-            ))}
-          </div>
+          <Tabs<ReqSubTab>
+            key="req-sub"
+            variant="ghost"
+            size="xs"
+            idPrefix={reqTabsId}
+            getPanelId={(id) => `${inspectorPanelPrefix}-panel-request:${id}`}
+            ariaLabel={t("inspector.tabRequest")}
+            activeId={reqSubTab}
+            onChange={setReqSubTab}
+            items={[
+              { id: "headers", label: t("inspector.subHeaders", { count: detail.req_headers.length }) },
+              { id: "query", label: t("inspector.subQuery", { count: detail.query_params.length }) },
+              { id: "body", label: t("inspector.subBody") },
+            ]}
+          />
         )}
 
         {mainTab === "response" && (
-          <div className="flex items-center gap-0.5 text-[11px]">
-            {(
-              [
-                { id: "headers", label: t("inspector.subHeaders", { count: detail.res_headers.length }) },
-                { id: "body", label: t("inspector.subBody") },
-              ] as const
-            ).map((sub) => (
-              <button
-                key={sub.id}
-                type="button"
-                aria-pressed={resSubTab === sub.id}
-                onClick={() => setResSubTab(sub.id)}
-                className="cursor-pointer rounded-[6px] px-2 py-0.5 text-fg-muted transition-colors hover:bg-surface-hover hover:text-fg aria-pressed:bg-accent-soft aria-pressed:text-fg aria-pressed:font-medium"
-              >
-                {sub.label}
-              </button>
-            ))}
-          </div>
+          <Tabs<ResSubTab>
+            key="res-sub"
+            variant="ghost"
+            size="xs"
+            idPrefix={resTabsId}
+            getPanelId={(id) => `${inspectorPanelPrefix}-panel-response:${id}`}
+            ariaLabel={t("inspector.tabResponse")}
+            activeId={resSubTab}
+            onChange={setResSubTab}
+            items={[
+              { id: "headers", label: t("inspector.subHeaders", { count: detail.res_headers.length }) },
+              { id: "body", label: t("inspector.subBody") },
+            ]}
+          />
         )}
       </div>
 
       {/* Content viewport */}
       <div className="flex-1 min-h-0 overflow-hidden bg-canvas">
-        {mainTab === "overview" && <OverviewTab detail={detail} />}
+        <TabPanel
+          activeKey={panelKey}
+          order={INSPECTOR_VIEW_ORDER}
+          panelId={activePanelId}
+          labelledBy={activePanelLabelledBy}
+          className="h-full"
+        >
+          {mainTab === "overview" && <OverviewTab detail={detail} />}
 
-        {mainTab === "request" && reqSubTab === "headers" && (
-          <KeyValueTable entries={detail.req_headers} emptyLabel={t("inspector.noReqHeaders")} />
-        )}
-        {mainTab === "request" && reqSubTab === "query" && (
-          <KeyValueTable entries={detail.query_params} emptyLabel={t("inspector.noQueryParams")} />
-        )}
-        {mainTab === "request" && reqSubTab === "body" && (
-          <BodyViewer
-            flowId={detail.id}
-            side="request"
-            meta={detail.request_body_meta}
-            headers={detail.req_headers}
-            isStreamed={detail.is_req_streamed}
-          />
-        )}
+          {mainTab === "request" && reqSubTab === "headers" && (
+            <KeyValueTable entries={detail.req_headers} emptyLabel={t("inspector.noReqHeaders")} />
+          )}
+          {mainTab === "request" && reqSubTab === "query" && (
+            <KeyValueTable entries={detail.query_params} emptyLabel={t("inspector.noQueryParams")} />
+          )}
+          {mainTab === "request" && reqSubTab === "body" && (
+            <BodyViewer
+              flowId={detail.id}
+              side="request"
+              meta={detail.request_body_meta}
+              headers={detail.req_headers}
+              isStreamed={detail.is_req_streamed}
+            />
+          )}
 
-        {mainTab === "response" && resSubTab === "headers" && (
-          <KeyValueTable entries={detail.res_headers} emptyLabel={t("inspector.noResHeaders")} />
-        )}
-        {mainTab === "response" && resSubTab === "body" && (
-          <BodyViewer
-            flowId={detail.id}
-            side="response"
-            meta={detail.response_body_meta}
-            headers={detail.res_headers}
-            isStreamed={detail.is_res_streamed}
-          />
-        )}
+          {mainTab === "response" && resSubTab === "headers" && (
+            <KeyValueTable entries={detail.res_headers} emptyLabel={t("inspector.noResHeaders")} />
+          )}
+          {mainTab === "response" && resSubTab === "body" && (
+            <BodyViewer
+              flowId={detail.id}
+              side="response"
+              meta={detail.response_body_meta}
+              headers={detail.res_headers}
+              isStreamed={detail.is_res_streamed}
+            />
+          )}
 
-        {mainTab === "sse" && (
-          <SseStreamTab events={liveEvents} isStreaming={detail.state === "streaming"} />
-        )}
+          {mainTab === "sse" && (
+            <SseStreamTab events={liveEvents} isStreaming={detail.state === "streaming"} />
+          )}
 
-        {mainTab === "ws" && (
-          <WsMessagesTab
-            flowId={detail.id}
-            events={liveEvents}
-            isStreaming={detail.state === "streaming"}
-          />
-        )}
+          {mainTab === "ws" && (
+            <WsMessagesTab
+              flowId={detail.id}
+              events={liveEvents}
+              isStreaming={detail.state === "streaming"}
+            />
+          )}
+        </TabPanel>
       </div>
     </div>
   );

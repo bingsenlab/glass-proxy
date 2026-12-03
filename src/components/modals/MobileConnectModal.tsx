@@ -2,7 +2,6 @@ import {
   AlertCircle,
   Check,
   CheckCircle2,
-  ChevronDown,
   ChevronRight,
   Copy,
   Download,
@@ -16,9 +15,9 @@ import {
   Usb,
   Wifi,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useState } from "react";
 import { QrCodeBox } from "@/components/common/QrCodeBox";
-import { ModalDialog } from "@/components/ui";
+import { Collapsible, ModalDialog, TabPanel, Tabs } from "@/components/ui";
 import { useT } from "@/i18n";
 import {
   adbSetProxy,
@@ -38,6 +37,7 @@ import type {
 } from "@/types/ipc";
 
 type WizardTab = "wifi" | "wireguard" | "devtools";
+const MOBILE_TAB_ORDER: readonly WizardTab[] = ["wifi", "wireguard", "devtools"];
 
 const ANDROID_NSC_SNIPPET = `<?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
@@ -51,6 +51,7 @@ const ANDROID_NSC_SNIPPET = `<?xml version="1.0" encoding="utf-8"?>
 
 export function MobileConnectModal() {
   const { t } = useT();
+  const tabsId = useId();
   const open = useLayoutStore((s) => s.mobileModalOpen);
   const setOpen = useLayoutStore((s) => s.setMobileModalOpen);
 
@@ -334,67 +335,54 @@ export function MobileConnectModal() {
       size="lg"
       title={t("modal.mobileTitle")}
       icon={<Smartphone className="h-4 w-4 text-cyan" aria-hidden="true" />}
-      bodyClassName="p-0 flex flex-col max-h-[78vh]"
+      bodyClassName="p-0 flex flex-col h-[min(640px,78vh)]"
     >
       <div className="flex flex-1 min-h-0 flex-col overflow-hidden">
-
         {/* Mode Tabs */}
-        <div className="flex shrink-0 items-center gap-1 border-b border-border bg-surface-subtle px-5 pt-2">
-          <button
-            type="button"
-            onClick={() => setTab("wifi")}
-            className={`flex cursor-pointer items-center gap-1.5 border-b-2 px-3 py-2 text-xs font-medium transition-colors ${
-              tab === "wifi"
-                ? "border-accent text-fg"
-                : "border-transparent text-fg-muted hover:text-fg"
-            }`}
-          >
-            <Wifi className="h-3.5 w-3.5 text-cyan" />
-            <span>{t("mobile.tabWifi")}</span>
-            {listenLan && (
-              <span className="rounded-[5px] bg-accent-soft px-1.5 py-0.5 text-[10px] font-mono-code text-fg">
-                {t("mobile.onBadge")}
-              </span>
-            )}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setTab("wireguard")}
-            className={`flex cursor-pointer items-center gap-1.5 border-b-2 px-3 py-2 text-xs font-medium transition-colors ${
-              tab === "wireguard"
-                ? "border-success text-success"
-                : "border-transparent text-fg-muted hover:text-fg"
-            }`}
-          >
-            <Shield className="h-3.5 w-3.5" />
-            <span>{t("mobile.tabWireguard")}</span>
-            {wireguardEnabled && (
-              <span className="rounded-[5px] bg-success-soft px-1.5 py-0.5 text-[10px] font-mono-code text-success">
-                :{wireguardPort}
-              </span>
-            )}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setTab("devtools")}
-            className={`flex cursor-pointer items-center gap-1.5 border-b-2 px-3 py-2 text-xs font-medium transition-colors ${
-              tab === "devtools"
-                ? "border-violet text-violet"
-                : "border-transparent text-fg-muted hover:text-fg"
-            }`}
-          >
-            <Terminal className="h-3.5 w-3.5" />
-            <span>{t("mobile.tabDevtools")}</span>
-          </button>
-        </div>
+        <Tabs<WizardTab>
+          variant="underline"
+          idPrefix={tabsId}
+          ariaLabel={t("modal.mobileTitle")}
+          activeId={tab}
+          onChange={setTab}
+          className="shrink-0 border-b border-border bg-surface-subtle px-5 pt-2"
+          items={[
+            {
+              id: "wifi",
+              icon: <Wifi className="h-3.5 w-3.5 text-cyan" aria-hidden="true" />,
+              label: t("mobile.tabWifi"),
+              tone: "default",
+              badge: listenLan ? (
+                <span className="rounded-[5px] bg-accent-soft px-1.5 py-0.5 text-[10px] font-mono-code text-fg">
+                  {t("mobile.onBadge")}
+                </span>
+              ) : undefined,
+            },
+            {
+              id: "wireguard",
+              icon: <Shield className="h-3.5 w-3.5" aria-hidden="true" />,
+              label: t("mobile.tabWireguard"),
+              tone: "success",
+              badge: wireguardEnabled ? (
+                <span className="rounded-[5px] bg-success-soft px-1.5 py-0.5 text-[10px] font-mono-code text-success">
+                  :{wireguardPort}
+                </span>
+              ) : undefined,
+            },
+            {
+              id: "devtools",
+              icon: <Terminal className="h-3.5 w-3.5" aria-hidden="true" />,
+              label: t("mobile.tabDevtools"),
+              tone: "violet",
+            },
+          ]}
+        />
 
         {/* Body */}
-        <div className="flex-1 overflow-y-auto p-5 space-y-4 text-xs text-fg-secondary">
+        <div className="flex-1 overflow-y-auto p-5 text-xs text-fg-secondary">
           {/* Shared Physical LAN Interface Selector (for Wi-Fi & WireGuard tabs) */}
-          {tab !== "devtools" && (
-            <div className="space-y-2">
+          <Collapsible open={tab !== "devtools"}>
+            <div className="space-y-2 pb-4">
               <div className="flex items-center justify-between">
                 <span className="text-[11px] font-medium text-fg-muted">
                   {t("mobile.lanHeader")}
@@ -443,8 +431,9 @@ export function MobileConnectModal() {
                 </div>
               )}
             </div>
-          )}
+          </Collapsible>
 
+          <TabPanel activeKey={tab} order={MOBILE_TAB_ORDER} idPrefix={tabsId}>
           {/* TAB 1: Wi-Fi HTTP Proxy & CA Setup */}
           {tab === "wifi" && (
             <div className="space-y-4">
@@ -559,20 +548,22 @@ export function MobileConnectModal() {
               <div className="rounded-[10px] border border-border bg-surface-subtle overflow-hidden">
                 <button
                   type="button"
+                  aria-expanded={showAndroidNsc}
                   onClick={() => setShowAndroidNsc((v) => !v)}
                   className="flex w-full cursor-pointer items-center justify-between px-4 py-2.5 text-left text-[11px] font-medium text-fg hover:bg-surface-hover transition-colors"
                 >
                   <span className="flex items-center gap-1.5">
-                    {showAndroidNsc ? (
-                      <ChevronDown className="h-3.5 w-3.5 text-fg-muted" />
-                    ) : (
-                      <ChevronRight className="h-3.5 w-3.5 text-fg-muted" />
-                    )}
+                    <ChevronRight
+                      className={`h-3.5 w-3.5 text-fg-muted transition-transform duration-200 ${
+                        showAndroidNsc ? "rotate-90" : ""
+                      }`}
+                      aria-hidden="true"
+                    />
                     <span>{t("mobile.androidNscTitle")}</span>
                   </span>
                   <span className="text-[10px] text-fg-muted">{t("mobile.androidNscBadge")}</span>
                 </button>
-                {showAndroidNsc && (
+                <Collapsible open={showAndroidNsc} lazy>
                   <div className="border-t border-border-subtle p-4 space-y-2.5">
                     <p className="text-[11px] leading-relaxed text-fg-muted">
                       {t("mobile.androidNscDesc")}
@@ -593,7 +584,7 @@ export function MobileConnectModal() {
                       </button>
                     </div>
                   </div>
-                )}
+                </Collapsible>
               </div>
             </div>
           )}
@@ -830,22 +821,24 @@ export function MobileConnectModal() {
                       <div>
                         <button
                           type="button"
+                          aria-expanded={showShutdownSims}
                           onClick={() => setShowShutdownSims((v) => !v)}
-                          className="flex cursor-pointer items-center gap-1 text-[11px] text-fg-muted hover:text-fg-secondary"
+                          className="flex cursor-pointer items-center gap-1 text-[11px] text-fg-muted hover:text-fg-secondary transition-colors"
                         >
-                          {showShutdownSims ? (
-                            <ChevronDown className="h-3 w-3" />
-                          ) : (
-                            <ChevronRight className="h-3 w-3" />
-                          )}
+                          <ChevronRight
+                            className={`h-3 w-3 transition-transform duration-200 ${
+                              showShutdownSims ? "rotate-90" : ""
+                            }`}
+                            aria-hidden="true"
+                          />
                           <span>
                             {showShutdownSims
                               ? t("mobile.simHideShutdown", { count: shutdownSims.length })
                               : t("mobile.simShowShutdown", { count: shutdownSims.length })}
                           </span>
                         </button>
-                        {showShutdownSims && (
-                          <div className="mt-1.5 max-h-32 overflow-y-auto space-y-1">
+                        <Collapsible open={showShutdownSims} lazy>
+                          <div className="pt-1.5 max-h-32 overflow-y-auto space-y-1">
                             {shutdownSims.map((sim) => (
                               <div
                                 key={sim.udid}
@@ -859,7 +852,7 @@ export function MobileConnectModal() {
                               </div>
                             ))}
                           </div>
-                        )}
+                        </Collapsible>
                       </div>
                     )}
                   </div>
@@ -1040,6 +1033,7 @@ export function MobileConnectModal() {
               </div>
             </div>
           )}
+          </TabPanel>
         </div>
       </div>
     </ModalDialog>
