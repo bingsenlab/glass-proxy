@@ -258,6 +258,87 @@ fn enable_proxy_for_services(services: &[String], host: &str, port: u16) -> Resu
     Ok(())
 }
 
+fn restore_service_with_runner<F>(svc: &MacServiceProxySnapshot, run: &mut F) -> Vec<String>
+where
+    F: FnMut(&[&str]) -> Result<String, AppError>,
+{
+    let name = svc.service_name.as_str();
+    let mut errors = Vec::new();
+
+    let want_http_on = svc.http.enabled && !svc.http.server.is_empty() && svc.http.port > 0;
+    if want_http_on {
+        let p = svc.http.port.to_string();
+        if let Err(e) = run(&["-setwebproxy", name, &svc.http.server, &p]) {
+            errors.push(e.to_string());
+        }
+        if let Err(e) = run(&["-setwebproxystate", name, "on"]) {
+            errors.push(e.to_string());
+        }
+    } else {
+        // Best-effort pre-disable so a mid-exit interruption never leaves GlassProxy enabled;
+        // do not poison final restore status if this pre-disable transiently fails while the
+        // subsequent endpoint restore, trailing `off`, and state readback all succeed.
+        if let Err(e) = run(&["-setwebproxystate", name, "off"]) {
+            tracing::warn!(service = name, error = %e, "Pre-disable HTTP proxy state failed; continuing restore");
+        }
+        // Restore dormant endpoint or clear GlassProxy's leftover host:port (note: `-setwebproxy` turns proxy on).
+        if !svc.http.server.is_empty() && svc.http.port > 0 {
+            let p = svc.http.port.to_string();
+            if let Err(e) = run(&["-setwebproxy", name, &svc.http.server, &p]) {
+                errors.push(e.to_string());
+            }
+        } else if let Err(e) = run(&["-setwebproxy", name, "", "0"]) {
+            errors.push(e.to_string());
+        }
+        if let Err(e) = run(&["-setwebproxystate", name, "off"]) {
+            errors.push(e.to_string());
+        }
+    }
+
+    let want_https_on = svc.https.enabled && !svc.https.server.is_empty() && svc.https.port > 0;
+    if want_https_on {
+        let p = svc.https.port.to_string();
+        if let Err(e) = run(&["-setsecurewebproxy", name, &svc.https.server, &p]) {
+            errors.push(e.to_string());
+        }
+        if let Err(e) = run(&["-setsecurewebproxystate", name, "on"]) {
+            errors.push(e.to_string());
+        }
+    } else {
+        if let Err(e) = run(&["-setsecurewebproxystate", name, "off"]) {
+            tracing::warn!(service = name, error = %e, "Pre-disable HTTPS proxy state failed; continuing restore");
+        }
+        if !svc.https.server.is_empty() && svc.https.port > 0 {
+            let p = svc.https.port.to_string();
+            if let Err(e) = run(&["-setsecurewebproxy", name, &svc.https.server, &p]) {
+                errors.push(e.to_string());
+            }
+        } else if let Err(e) = run(&["-setsecurewebproxy", name, "", "0"]) {
+            errors.push(e.to_string());
+        }
+        if let Err(e) = run(&["-setsecurewebproxystate", name, "off"]) {
+            errors.push(e.to_string());
+        }
+    }
+
+    // Restore bypass domains and propagate failure so snapshot is retained if incomplete
+    if svc.bypass_domains.is_empty() {
+        if let Err(e) = run(&["-setproxybypassdomains", name, "Empty"]) {
+            errors.push(e.to_string());
+        }
+    } else {
+        let mut args: Vec<&str> = vec!["-setproxybypassdomains", name];
+        for item in &svc.bypass_domains {
+            args.push(item.as_str());
+        }
+        if let Err(e) = run(&args) {
+            errors.push(e.to_string());
+        }
+    }
+
+    errors
+}
+
 impl SystemProxyProvider for MacOsProxyProvider {
     fn platform_name(&self) -> &'static str {
         "macos"
@@ -310,59 +391,8 @@ impl SystemProxyProvider for MacOsProxyProvider {
                 }
             }
 
-            let want_http_on = svc.http.enabled && !svc.http.server.is_empty() && svc.http.port > 0;
-            // Restore HTTP endpoint (clearing to empty/0 if originally absent so GlassProxy host:port never lingers)
-            if !svc.http.server.is_empty() && svc.http.port > 0 {
-                let p = svc.http.port.to_string();
-                if let Err(e) = run_networksetup(&["-setwebproxy", name, &svc.http.server, &p]) {
-                    errors.push(e.to_string());
-                }
-            } else if let Err(e) = run_networksetup(&["-setwebproxy", name, "", "0"]) {
-                errors.push(e.to_string());
-            }
-            if let Err(e) = run_networksetup(&[
-                "-setwebproxystate",
-                name,
-                if want_http_on { "on" } else { "off" },
-            ]) {
-                errors.push(e.to_string());
-            }
-
-            let want_https_on =
-                svc.https.enabled && !svc.https.server.is_empty() && svc.https.port > 0;
-            // Restore HTTPS endpoint (clearing to empty/0 if originally absent)
-            if !svc.https.server.is_empty() && svc.https.port > 0 {
-                let p = svc.https.port.to_string();
-                if let Err(e) =
-                    run_networksetup(&["-setsecurewebproxy", name, &svc.https.server, &p])
-                {
-                    errors.push(e.to_string());
-                }
-            } else if let Err(e) = run_networksetup(&["-setsecurewebproxy", name, "", "0"]) {
-                errors.push(e.to_string());
-            }
-            if let Err(e) = run_networksetup(&[
-                "-setsecurewebproxystate",
-                name,
-                if want_https_on { "on" } else { "off" },
-            ]) {
-                errors.push(e.to_string());
-            }
-
-            // Restore bypass domains and propagate failure so snapshot is retained if incomplete
-            if svc.bypass_domains.is_empty() {
-                if let Err(e) = run_networksetup(&["-setproxybypassdomains", name, "Empty"]) {
-                    errors.push(e.to_string());
-                }
-            } else {
-                let mut args: Vec<&str> = vec!["-setproxybypassdomains", name];
-                for item in &svc.bypass_domains {
-                    args.push(item.as_str());
-                }
-                if let Err(e) = run_networksetup(&args) {
-                    errors.push(e.to_string());
-                }
-            }
+            let svc_errors = restore_service_with_runner(svc, &mut run_networksetup);
+            errors.extend(svc_errors);
 
             // Read back and verify state before allowing ProxyGuard to delete the sole backup journal.
             match read_service_snapshot(name) {
@@ -760,5 +790,129 @@ mod tests {
         leftover.http.server = "127.0.0.1".to_string();
         leftover.http.port = 8888;
         assert!(verify_restored_service(&expected, &leftover).is_err());
+    }
+
+    #[test]
+    fn restores_disabled_proxy_by_turning_off_before_and_after_endpoint_update() {
+        let svc = MacServiceProxySnapshot {
+            service_name: "Wi-Fi".to_string(),
+            http: MacProxyEndpoint {
+                enabled: false,
+                server: String::new(),
+                port: 0,
+            },
+            https: MacProxyEndpoint {
+                enabled: false,
+                server: "127.0.0.1".to_string(),
+                port: 6152,
+            },
+            bypass_domains: Vec::new(),
+        };
+
+        let mut calls: Vec<Vec<String>> = Vec::new();
+        let errs = restore_service_with_runner(&svc, &mut |args| {
+            calls.push(args.iter().map(|s| (*s).to_string()).collect());
+            // Even if clearing endpoint fails, the trailing `off` state command must still execute.
+            if args.first() == Some(&"-setwebproxy") {
+                return Err(AppError::Proxy("transient error".into()));
+            }
+            Ok(String::new())
+        });
+
+        assert_eq!(errs.len(), 1);
+        assert_eq!(
+            calls,
+            vec![
+                vec!["-setwebproxystate", "Wi-Fi", "off"],
+                vec!["-setwebproxy", "Wi-Fi", "", "0"],
+                vec!["-setwebproxystate", "Wi-Fi", "off"],
+                vec!["-setsecurewebproxystate", "Wi-Fi", "off"],
+                vec!["-setsecurewebproxy", "Wi-Fi", "127.0.0.1", "6152"],
+                vec!["-setsecurewebproxystate", "Wi-Fi", "off"],
+                vec!["-setproxybypassdomains", "Wi-Fi", "Empty"],
+            ]
+            .into_iter()
+            .map(|v| v.into_iter().map(String::from).collect::<Vec<_>>())
+            .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn restores_enabled_upstream_proxy_without_extra_off_flash() {
+        let svc = MacServiceProxySnapshot {
+            service_name: "Wi-Fi".to_string(),
+            http: MacProxyEndpoint {
+                enabled: true,
+                server: "127.0.0.1".to_string(),
+                port: 6152,
+            },
+            https: MacProxyEndpoint {
+                enabled: true,
+                server: "127.0.0.1".to_string(),
+                port: 6152,
+            },
+            bypass_domains: vec!["127.0.0.1".to_string()],
+        };
+
+        let mut calls: Vec<Vec<String>> = Vec::new();
+        let errs = restore_service_with_runner(&svc, &mut |args| {
+            calls.push(args.iter().map(|s| (*s).to_string()).collect());
+            Ok(String::new())
+        });
+
+        assert!(errs.is_empty());
+        assert_eq!(
+            calls,
+            vec![
+                vec!["-setwebproxy", "Wi-Fi", "127.0.0.1", "6152"],
+                vec!["-setwebproxystate", "Wi-Fi", "on"],
+                vec!["-setsecurewebproxy", "Wi-Fi", "127.0.0.1", "6152"],
+                vec!["-setsecurewebproxystate", "Wi-Fi", "on"],
+                vec!["-setproxybypassdomains", "Wi-Fi", "127.0.0.1"],
+            ]
+            .into_iter()
+            .map(|v| v.into_iter().map(String::from).collect::<Vec<_>>())
+            .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn transient_pre_disable_failure_does_not_fail_when_final_restore_succeeds() {
+        let svc = MacServiceProxySnapshot {
+            service_name: "Wi-Fi".to_string(),
+            http: MacProxyEndpoint {
+                enabled: false,
+                server: String::new(),
+                port: 0,
+            },
+            https: MacProxyEndpoint {
+                enabled: false,
+                server: String::new(),
+                port: 0,
+            },
+            bypass_domains: Vec::new(),
+        };
+
+        let mut http_off_calls = 0usize;
+        let mut https_off_calls = 0usize;
+        let errs = restore_service_with_runner(&svc, &mut |args| {
+            if args == ["-setwebproxystate", "Wi-Fi", "off"] {
+                http_off_calls += 1;
+                if http_off_calls == 1 {
+                    return Err(AppError::Proxy("transient pre-off error".into()));
+                }
+            }
+            if args == ["-setsecurewebproxystate", "Wi-Fi", "off"] {
+                https_off_calls += 1;
+                if https_off_calls == 1 {
+                    return Err(AppError::Proxy("transient pre-off error".into()));
+                }
+            }
+            Ok(String::new())
+        });
+
+        assert!(errs.is_empty(), "expected no errors when final commands succeed, got {errs:?}");
+        assert_eq!(http_off_calls, 2);
+        assert_eq!(https_off_calls, 2);
     }
 }

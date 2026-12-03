@@ -622,7 +622,17 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         );
         return true;
       } catch (err) {
-        set({ busyLocalCapture: false });
+        // Reconcile actual localCapture state from engine health in case teardown partially succeeded
+        try {
+          const health = await api.getHealth();
+          set({
+            localCapture: health.local_capture,
+            localCaptureFilter: health.local_capture_filter ?? "",
+            busyLocalCapture: false,
+          });
+        } catch {
+          set({ busyLocalCapture: false });
+        }
         get().showToast("error", extractErrorMessage(err));
         return false;
       }
@@ -699,8 +709,9 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         try {
           const restored = await toggleSystemProxy(false);
           set({ systemProxy: restored });
-        } catch {
-          // Proceed to enable local capture even if proxy restore failed
+        } catch (err) {
+          get().showToast("error", extractErrorMessage(err));
+          return;
         }
       }
       await get().setLocalCapture(true);

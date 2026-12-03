@@ -7,6 +7,7 @@ import errno
 import logging
 import os
 import signal
+import stat
 import sys
 import threading
 import uuid
@@ -17,7 +18,7 @@ from mitmproxy import options
 from mitmproxy.proxy import mode_servers, mode_specs
 from mitmproxy.tools import dump
 
-from .addon import GlassAddon
+from .addon import GlassAddon, _install_mitmproxy_quic_ignore_guard
 from .breakpoints import BreakpointManager
 from .composer import execute_composed_request, repeat_existing_flow
 from .config import EngineConfig
@@ -43,6 +44,94 @@ from .wireguard import (
 )
 
 logger = logging.getLogger("glass_engine")
+
+# Valid non-empty positive spec whose Swift `InterceptConf.defaultAction` is `false` (reject all flows).
+# Used on macOS instead of `""`, which causes mitmproxy-rs 0.12.x's Network Extension to trap/skip clearing
+# `self.spec` and silently blackhole local traffic.
+_MACOS_NOOP_INTERCEPT_SPEC = "__glassproxy_noop_disabled__"
+_LOCAL_REDIRECTOR_SOCKET_DIR = Path("/tmp")
+_MACOS_SILENCE_FLUSH_SECONDS = 0.05
+# Set to True while `set_local_capture(...)` runs `_apply_modes` on macOS so `_guarded_stop()` only
+# detaches `_instance`: filter updates reuse the live `_server` in-place without dropping active flows,
+# and manual disable performs strict teardown + error reporting right after `_apply_modes`.
+_DEFER_LOCAL_REDIRECTOR_CLOSE = False
+
+
+def _cleanup_own_local_redirector_socket(
+    pid: int | None = None,
+    socket_dir: Path | None = None,
+) -> bool:
+    """Remove this process's own `/tmp/mitmproxy-<pid>` Unix socket after shutdown so same-PID re-enable succeeds."""
+    target_pid = os.getpid() if pid is None else pid
+    base_dir = _LOCAL_REDIRECTOR_SOCKET_DIR if socket_dir is None else socket_dir
+    sock_path = base_dir / f"mitmproxy-{target_pid}"
+    try:
+        st = sock_path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return False
+    if not stat.S_ISSOCK(st.st_mode):
+        return False
+    try:
+        sock_path.unlink(missing_ok=True)
+        return True
+    except OSError:
+        return False
+
+
+def _install_mitmproxy_local_stop_guard() -> None:
+    """Fix macOS LocalRedirectorInstance._stop() for both filter updates and full teardown.
+
+    - When updating the Local Capture filter while keeping capture enabled (`_REUSING_LOCAL_REDIRECTOR`),
+      only clear `_instance` so the immediately following `_start()` reuses the existing `_server` and
+      calls `set_intercept(new_spec)` atomically without disconnecting live flows.
+    - When genuinely disabling Local Capture or shutting down on macOS, silence the Network Extension
+      with `_MACOS_NOOP_INTERCEPT_SPEC` (avoiding upstream's broken `set_intercept("")`), flush briefly,
+      close IPC, wait for `wait_closed()`, and unlink our own `/tmp/mitmproxy-<pid>` socket.
+    """
+    orig_stop = mode_servers.LocalRedirectorInstance._stop
+    if getattr(orig_stop, "_glass_local_stop_guarded", False):
+        return
+
+    async def _guarded_stop(self: Any) -> None:
+        if sys.platform != "darwin":
+            if self.__class__._instance is None or self.__class__._server is None:
+                self.__class__._instance = None
+                return
+            await orig_stop(self)
+            return
+
+        cls = self.__class__
+        server = cls._server
+        cls._instance = None
+        if _DEFER_LOCAL_REDIRECTOR_CLOSE and server is not None:
+            # Caller (`set_local_capture`) either reuses `_server` for an updated filter or runs
+            # strict teardown immediately after `_apply_modes` completes.
+            return
+        if server is None:
+            _cleanup_own_local_redirector_socket()
+            return
+        try:
+            server.set_intercept(_MACOS_NOOP_INTERCEPT_SPEC)
+        except Exception:  # noqa: BLE001
+            pass
+        await asyncio.sleep(_MACOS_SILENCE_FLUSH_SECONDS)
+        wait_ok = False
+        try:
+            server.close()
+            await asyncio.wait_for(server.wait_closed(), timeout=2.0)
+            wait_ok = True
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            cls._instance = None
+            if wait_ok:
+                cls._server = None
+                _cleanup_own_local_redirector_socket()
+
+    setattr(_guarded_stop, "_glass_local_stop_guarded", True)
+    mode_servers.LocalRedirectorInstance._stop = _guarded_stop  # type: ignore[method-assign]
 
 
 def _install_mitmproxy_close_connection_guard() -> None:
@@ -85,7 +174,8 @@ def _install_mitmproxy_close_connection_guard() -> None:
     setattr(_guarded_close_connection, "_glass_close_guard", True)
     ConnectionHandler.close_connection = _guarded_close_connection  # type: ignore[method-assign]
 
-# Always excluded in "all apps" local transparent capture mode to avoid VPN loops and SSH/git hangs
+# Always excluded in "all apps" local transparent capture mode to avoid VPN loops,
+# macOS mDNSResponder/Surge Fake-IP DNS poisoning on NE teardown, and system daemon breakage.
 DEFAULT_LOCAL_EXCLUDES = (
     "!Surge",
     "!surge-mac",
@@ -95,8 +185,22 @@ DEFAULT_LOCAL_EXCLUDES = (
     "!tailscale",
     "!sing-box",
     "!Shadowrocket",
+    "!AdGuard",
+    "!adguard",
+    "!AdLock",
+    "!adlock",
+    "!CloudflareWARP",
+    "!warp-svc",
     "!GlassProxy",
     "!glass-proxy",
+    "!glass-engine",
+    "!mDNSResponder",
+    "!trustd",
+    "!ocspd",
+    "!apsd",
+    "!usbmuxd",
+    "!AMPDeviceDiscoveryAgent",
+    "!timed",
     "!ssh",
     "!ssh-agent",
 )
@@ -191,6 +295,10 @@ class EngineRunner:
         self._control_server: ControlServer | None = None
         self._addon: GlassAddon | None = None
         self._master: dump.DumpMaster | None = None
+        self._master_task: asyncio.Task[None] | None = None
+        self._silenced_redirector: Any = None
+        self._closed_redirector: Any = None
+        self._delayed_close_handle: asyncio.TimerHandle | None = None
         self._shutdown_requested = asyncio.Event()
         self._parent_died_unexpectedly = False
         self._parent_pid: int = config.parent_pid if config.parent_pid is not None else os.getppid()
@@ -234,6 +342,7 @@ class EngineRunner:
 
     async def set_local_capture(self, enabled: bool, app_filter: str | None = None) -> dict[str, Any]:
         """Hot-toggle mitmproxy OS-level transparent local capture without restarting the sidecar."""
+        global _DEFER_LOCAL_REDIRECTOR_CLOSE
         async with self._modes_lock:
             if self._master is None or self._base_mode_obj is None:
                 raise RuntimeError("Proxy engine is not initialized yet")
@@ -244,19 +353,45 @@ class EngineRunner:
                 mode_specs.ProxyMode.parse(build_local_mode_spec(normalized_filter)) if enabled else None
             )
 
-            ok, errors = await self._apply_modes(self._compose_active_modes())
-            if not ok:
-                self._local_mode_obj = prev_local
-                rb_ok, rb_errors = await self._apply_modes(self._compose_active_modes())
-                if not rb_ok:
-                    self._local_mode_obj = None
-                    self.local_capture = False
-                    errors = [*errors, f"rollback also failed: {' | '.join(rb_errors) or 'unknown error'}"]
-                detail = " | ".join(errors) or (
-                    "Failed to start OS transparent capture (Mitmproxy Redirector). "
-                    "Please approve the Network Extension / permission prompt in macOS System Settings."
-                )
-                raise RuntimeError(detail)
+            # Before starting a brand-new Local Capture redirector on macOS, clear any stale socket
+            # for our own PID and reset lifecycle sentinels so a newly allocated server is never skipped.
+            if enabled and sys.platform == "darwin" and mode_servers.LocalRedirectorInstance._server is None:
+                self._silenced_redirector = None
+                self._closed_redirector = None
+                _cleanup_own_local_redirector_socket()
+
+            # Defer closing `_server` inside `_guarded_stop()` during `set_local_capture` on macOS:
+            # - When updating filter while staying enabled, `_start()` reuses the live `_server` in-place.
+            # - When manually disabling, `_shutdown_local_redirector_cleanly(strict=True)` below executes
+            #   the teardown and propagates any silence/close error instead of swallowing it.
+            defer_close = bool(
+                sys.platform == "darwin"
+                and mode_servers.LocalRedirectorInstance._server is not None
+            )
+            _DEFER_LOCAL_REDIRECTOR_CLOSE = defer_close
+            try:
+                ok, errors = await self._apply_modes(self._compose_active_modes())
+                if not ok:
+                    self._local_mode_obj = prev_local
+                    rb_ok, rb_errors = await self._apply_modes(self._compose_active_modes())
+                    if not rb_ok:
+                        self._local_mode_obj = None
+                        self.local_capture = False
+                        if sys.platform == "darwin":
+                            await self._shutdown_local_redirector_cleanly()
+                        errors = [*errors, f"rollback also failed: {' | '.join(rb_errors) or 'unknown error'}"]
+                    detail = " | ".join(errors) or (
+                        "Failed to start OS transparent capture (Mitmproxy Redirector). "
+                        "Please approve the Network Extension / permission prompt in macOS System Settings."
+                    )
+                    raise RuntimeError(detail)
+            finally:
+                _DEFER_LOCAL_REDIRECTOR_CLOSE = False
+
+            if not enabled and sys.platform == "darwin":
+                # Manual disable must verify clean redirector teardown and surface IPC/close failures
+                # instead of silently reporting success to the UI.
+                await self._shutdown_local_redirector_cleanly(strict=True)
 
             self.local_capture = enabled
             self.local_capture_filter = normalized_filter
@@ -544,12 +679,66 @@ class EngineRunner:
             "size_bytes": len(payload_bytes),
         }
 
+    def _silence_local_redirector_now(self, *, strict: bool = False) -> tuple[Any, bool, Exception | None]:
+        """Synchronously switch OS redirector to intercept nothing BEFORE closing its IPC channel.
+
+        Returns `(server, newly_silenced, intercept_error)`. On macOS, uses `_MACOS_NOOP_INTERCEPT_SPEC`
+        so the Swift Network Extension sets `defaultAction = false` without hitting its empty-spec trap.
+        """
+        self.local_capture = False
+        server = mode_servers.LocalRedirectorInstance._server
+        mode_servers.LocalRedirectorInstance._instance = None
+        if server is None:
+            return None, False, None
+        if self._silenced_redirector is server:
+            return server, False, None
+        spec = _MACOS_NOOP_INTERCEPT_SPEC if sys.platform == "darwin" else ""
+        intercept_error: Exception | None = None
+        try:
+            server.set_intercept(spec)
+        except Exception as exc:  # noqa: BLE001
+            intercept_error = exc
+            if not strict:
+                logger.warning("Failed to silence local redirector before close: %s", exc)
+        self._silenced_redirector = server
+        return server, True, intercept_error
+
+    def _close_local_redirector_now(self, server: Any) -> Exception | None:
+        if server is None:
+            return None
+        if self._closed_redirector is server:
+            return None
+        self._closed_redirector = server
+        try:
+            server.close()
+            return None
+        except Exception as exc:  # noqa: BLE001
+            return exc
+
     def request_shutdown(self) -> None:
         if not self._shutdown_requested.is_set():
             self._shutdown_requested.set()
             self.breakpoints.resume_all(action="resume")
+            # 1. Immediately switch the redirector to reject all new flows BEFORE closing IPC,
+            #    then schedule closing the IPC socket after a short flush window in case active
+            #    connections delay `master_task` from reaching `finally:`.
+            server, _, _ = self._silence_local_redirector_now(strict=False)
+            if server is not None:
+                try:
+                    loop = asyncio.get_running_loop()
+                    self._delayed_close_handle = loop.call_later(
+                        _MACOS_SILENCE_FLUSH_SECONDS,
+                        self._close_local_redirector_now,
+                        server,
+                    )
+                except RuntimeError:
+                    self._close_local_redirector_now(server)
             if self._master is not None:
                 self._master.shutdown()
+        elif self._master_task is not None and not self._master_task.done():
+            # Escalated shutdown signal (e.g. SIGTERM fallback after stdin shutdown timed out):
+            # cancel master_task so `finally:` cleanup runs instead of hitting SIGKILL.
+            self._master_task.cancel()
 
     def _start_stdin_watchdog(self, loop: asyncio.AbstractEventLoop) -> None:
         """Monitors stdin pipe EOF so sidecar exits immediately if parent dies unexpectedly."""
@@ -585,6 +774,8 @@ class EngineRunner:
 
     async def run(self, on_ready: Callable[[dict[str, Any]], None] | None = None) -> None:
         _install_mitmproxy_close_connection_guard()
+        _install_mitmproxy_quic_ignore_guard()
+        _install_mitmproxy_local_stop_guard()
         loop = asyncio.get_running_loop()
         self.config.data_dir.mkdir(parents=True, exist_ok=True)
         self.config.certs_dir.mkdir(parents=True, exist_ok=True)
@@ -689,6 +880,7 @@ class EngineRunner:
             self._start_stdin_watchdog(loop)
 
         master_task = asyncio.create_task(self._master.run(), name="glass-mitmproxy")
+        self._master_task = master_task
         try:
             ready_waiter = asyncio.create_task(proxy_ready.wait())
             done, pending = await asyncio.wait(
@@ -724,8 +916,13 @@ class EngineRunner:
             if on_ready is not None:
                 on_ready(ready_payload)
 
-            await master_task
+            try:
+                await master_task
+            except asyncio.CancelledError:
+                if not self._shutdown_requested.is_set():
+                    raise
         finally:
+            self._master_task = None
             root_logger.removeHandler(startup_errors)
             # Stop accepting new captures and release any paused breakpoints so shutdown never hangs
             if self._addon is not None:
@@ -749,24 +946,61 @@ class EngineRunner:
             await self._control_server.stop()
             await self._writer.close()
 
-    async def _shutdown_local_redirector_cleanly(self) -> None:
-        """Ensure OS transparent proxy stops intercepting and Mitmproxy Redirector tears down cleanly."""
-        self.local_capture = False
-        server = mode_servers.LocalRedirectorInstance._server
+    async def _shutdown_local_redirector_cleanly(self, *, strict: bool = False) -> None:
+        """Ensure OS transparent proxy stops intercepting, closes IPC, and unlinks our per-PID socket.
+
+        When `strict=True` (manual `set_local_capture(False)`), raises `RuntimeError` if silencing,
+        closing, or waiting for IPC teardown fails instead of silently reporting success to the UI.
+        """
+        if self._delayed_close_handle is not None:
+            self._delayed_close_handle.cancel()
+            self._delayed_close_handle = None
+
+        server, _newly_silenced, intercept_error = self._silence_local_redirector_now(strict=strict)
         if server is None:
+            if sys.platform == "darwin":
+                _cleanup_own_local_redirector_socket()
             return
+
+        # Give the noop intercept spec a brief window to flush to the Network Extension before
+        # dropping the control channel socket.
+        if sys.platform == "darwin" and self._closed_redirector is not server:
+            await asyncio.sleep(_MACOS_SILENCE_FLUSH_SECONDS)
+
+        close_error = self._close_local_redirector_now(server)
+        wait_error: Exception | None = None
         try:
-            server.set_intercept("")
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            server.close()
             await asyncio.wait_for(server.wait_closed(), timeout=2.0)
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            wait_error = exc
         finally:
-            mode_servers.LocalRedirectorInstance._server = None
             mode_servers.LocalRedirectorInstance._instance = None
+            if wait_error is None:
+                # Only clear `_server` and unlink the Unix socket once `wait_closed()` confirms
+                # teardown completed; on timeout keep `_server` intact so retries can wait again.
+                mode_servers.LocalRedirectorInstance._server = None
+                if self._silenced_redirector is server:
+                    self._silenced_redirector = None
+                if self._closed_redirector is server:
+                    self._closed_redirector = None
+                if sys.platform == "darwin":
+                    _cleanup_own_local_redirector_socket()
+
+        if strict:
+            failures = [
+                f"{label}: {err}"
+                for label, err in (
+                    ("set_intercept", intercept_error),
+                    ("close", close_error),
+                    ("wait_closed", wait_error),
+                )
+                if err is not None
+            ]
+            if failures:
+                raise RuntimeError(
+                    "Failed to cleanly disable OS transparent capture (Mitmproxy Redirector): "
+                    + "; ".join(failures)
+                )
 
     def _raise_startup_failure(self, exc: BaseException | None, messages: list[str]) -> None:
         combined = " | ".join(messages)

@@ -21,7 +21,8 @@ use handshake::{
     SidecarHandshakeConfig, SidecarStdoutEvent, PROTOCOL_VERSION,
 };
 use process_guard::{
-    cleanup_stale_mitmproxy_artifacts, configure_command_for_isolation, ProcessGuard,
+    cleanup_mitmproxy_artifacts_for_owner, cleanup_stale_mitmproxy_artifacts,
+    configure_command_for_isolation, ProcessGuard,
 };
 
 const STDERR_TAIL_LINES: usize = 20;
@@ -409,7 +410,11 @@ impl EngineManager {
             }
         };
         if let Some(r) = running {
+            let terminated_pid = r.child.id();
             Self::terminate_running(r);
+            // Sweep only orphan Mitmproxy Redirector helpers and Unix sockets belonging to
+            // the sidecar PID we just terminated (never touching unrelated files or other runs).
+            cleanup_mitmproxy_artifacts_for_owner(terminated_pid);
         }
     }
 

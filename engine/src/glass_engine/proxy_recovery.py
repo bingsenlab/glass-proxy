@@ -224,26 +224,42 @@ def _restore_macos(backup: dict[str, Any]) -> bool:
             continue
 
         http_ep = svc.get("http") or {}
-        if http_ep.get("server") and http_ep.get("port"):
+        want_http_on = bool(http_ep.get("enabled") and http_ep.get("server") and http_ep.get("port"))
+        if want_http_on:
             all_ok &= _run_networksetup(
                 ["-setwebproxy", name, str(http_ep["server"]), str(int(http_ep["port"]))]
             )
+            all_ok &= _run_networksetup(["-setwebproxystate", name, "on"])
         else:
-            all_ok &= _run_networksetup(["-setwebproxy", name, "", "0"])
-        all_ok &= _run_networksetup(
-            ["-setwebproxystate", name, "on" if (http_ep.get("enabled") and http_ep.get("server") and http_ep.get("port")) else "off"]
-        )
+            # Best-effort pre-disable so a mid-exit interruption never leaves GlassProxy enabled;
+            # final success is determined by endpoint restoration + trailing `off`.
+            if not _run_networksetup(["-setwebproxystate", name, "off"]):
+                logger.warning("Pre-disable HTTP proxy state failed for %s; continuing restore", name)
+            if http_ep.get("server") and http_ep.get("port"):
+                all_ok &= _run_networksetup(
+                    ["-setwebproxy", name, str(http_ep["server"]), str(int(http_ep["port"]))]
+                )
+            else:
+                all_ok &= _run_networksetup(["-setwebproxy", name, "", "0"])
+            all_ok &= _run_networksetup(["-setwebproxystate", name, "off"])
 
         https_ep = svc.get("https") or {}
-        if https_ep.get("server") and https_ep.get("port"):
+        want_https_on = bool(https_ep.get("enabled") and https_ep.get("server") and https_ep.get("port"))
+        if want_https_on:
             all_ok &= _run_networksetup(
                 ["-setsecurewebproxy", name, str(https_ep["server"]), str(int(https_ep["port"]))]
             )
+            all_ok &= _run_networksetup(["-setsecurewebproxystate", name, "on"])
         else:
-            all_ok &= _run_networksetup(["-setsecurewebproxy", name, "", "0"])
-        all_ok &= _run_networksetup(
-            ["-setsecurewebproxystate", name, "on" if (https_ep.get("enabled") and https_ep.get("server") and https_ep.get("port")) else "off"]
-        )
+            if not _run_networksetup(["-setsecurewebproxystate", name, "off"]):
+                logger.warning("Pre-disable HTTPS proxy state failed for %s; continuing restore", name)
+            if https_ep.get("server") and https_ep.get("port"):
+                all_ok &= _run_networksetup(
+                    ["-setsecurewebproxy", name, str(https_ep["server"]), str(int(https_ep["port"]))]
+                )
+            else:
+                all_ok &= _run_networksetup(["-setsecurewebproxy", name, "", "0"])
+            all_ok &= _run_networksetup(["-setsecurewebproxystate", name, "off"])
 
         bypass = svc.get("bypassDomains")
         if isinstance(bypass, list) and bypass:

@@ -174,7 +174,23 @@ def register_routes(
         except ValueError as exc:
             return web.json_response({"error": str(exc)}, status=400)
         except Exception as exc:  # noqa: BLE001
-            return web.json_response({"error": str(exc)}, status=500)
+            # Sync actual engine state to all connected UIs even on partial teardown failures
+            # (e.g. LocalMode already removed while strict redirector cleanup raised an error).
+            await ws_hub.broadcast_immediate(
+                {
+                    "type": "local_capture.changed",
+                    "enabled": controller.local_capture,
+                    "app_filter": controller.local_capture_filter,
+                }
+            )
+            return web.json_response(
+                {
+                    "error": str(exc),
+                    "enabled": controller.local_capture,
+                    "app_filter": controller.local_capture_filter,
+                },
+                status=500,
+            )
 
         await ws_hub.broadcast_immediate(
             {

@@ -14,10 +14,17 @@ from pathlib import Path
 from typing import Any, Callable
 
 import brotli
+from aioquic.buffer import Buffer as QuicBuffer, BufferReadError
+from aioquic.quic.packet import PACKET_TYPE_INITIAL, pull_quic_header
+from mitmproxy import connection as mitm_connection
 from mitmproxy import flow as mitm_flow
 from mitmproxy import http, tls
-from mitmproxy.proxy import layer, layers, server_hooks
+from mitmproxy.proxy import events as proxy_events
+from mitmproxy.proxy import layer, layers, mode_specs, server_hooks
 from mitmproxy.proxy.layers import http as http_layer
+from mitmproxy.proxy.layers import quic as quic_layer
+from mitmproxy.proxy.layers import tls as tls_layer
+from mitmproxy.proxy.layers.quic._stream_layers import SUPPORTED_QUIC_VERSIONS_SERVER
 
 if sys.version_info >= (3, 14):
     from compression import zstd as _zstd  # type: ignore[import-not-found]
@@ -29,14 +36,21 @@ RAW_TCP_PASSTHROUGH_PORTS = frozenset({
     22,     # SSH / git+ssh
     25,     # SMTP
     53,     # DNS
+    143,    # IMAP
     465,    # SMTPS
+    585,    # IMAPS legacy
     587,    # SMTP submission
+    853,    # DNS over TLS (DoT)
     993,    # IMAPS
     995,    # POP3S
     3306,   # MySQL
+    5222,   # XMPP
+    5223,   # Apple Push Notification service (APNs)
+    5228,   # Google FCM / MCS
     5432,   # PostgreSQL
     6379,   # Redis
     27017,  # MongoDB
+    62078,  # Apple usbmuxd / iOS device lockdown
 })
 
 from .breakpoints import BreakpointManager
@@ -97,6 +111,208 @@ def _install_per_flow_stream_guard() -> None:
 
     _guarded_check_body_size._glass_guarded = True  # type: ignore[attr-defined]
     http_layer.HttpStream.check_body_size = _guarded_check_body_size  # type: ignore[method-assign]
+
+
+def _handoff_quic_layer_to_raw_udp(layer_self: Any, datagrams: list[bytes]) -> Any:
+    """Attach `UDPLayer(ignore=True)` as `child_layer` and replay buffered datagrams untouched."""
+    layer_self.conn = layer_self.tunnel_connection = mitm_connection.Client(
+        peername=("ignore-conn", 0),
+        sockname=("ignore-conn", 0),
+        transport_protocol="udp",
+        state=mitm_connection.ConnectionState.OPEN,
+    )
+    parent_layer = layer_self.context.layers[layer_self.context.layers.index(layer_self) - 1]
+    if isinstance(parent_layer, quic_layer.ServerQuicLayer):
+        parent_layer.conn = parent_layer.tunnel_connection = mitm_connection.Server(address=None)
+        parent_layer.wait_for_clienthello = False
+    layer_self.child_layer = layers.UDPLayer(layer_self.context, ignore=True)
+    # TunnelLayer already queued the initial Start() while ESTABLISHING; avoid duplicating it.
+    if not any(isinstance(ev, proxy_events.Start) for ev in layer_self._event_queue):
+        yield from layer_self.event_to_child(proxy_events.Start())
+    for dgm in datagrams:
+        yield from layer_self.event_to_child(proxy_events.DataReceived(layer_self.context.client, dgm))
+    layer_self.handshake_datagram_buf.clear()
+    return True, None
+
+
+def _install_mitmproxy_quic_ignore_guard() -> None:
+    """Fix mitmproxy 12.3.x ClientQuicLayer crash on `ignore_connection=True` and pre-TLS parse failures.
+
+    1. Upstream `ClientQuicLayer.receive_handshake_data` overwrites `parent_layer.handle_event` and
+       `parent_layer._handle_event` with a fresh `UDPLayer(ignore=True)` without updating outer
+       `NextLayer._handle`, which still points to the original `ServerQuicLayer.handle_event`. When
+       `OpenConnectionCompleted` returns, `ServerQuicLayer.handle_event` dispatches it to `UDPLayer.start`,
+       raising `AssertionError: Unexpected event type at UDPLayer.start: Expected Start, got Reply(...)`.
+    2. If a UDP packet passes cheap QUIC Initial header checks in `next_layer` yet fails ClientHello
+       decryption/parsing BEFORE `self.tls` starts, falling back to `UDPLayer(ignore=True)` here avoids
+       killing non-TLS / proprietary QUIC flows while keeping valid HTTP/3 flows to a single ClientHello parse.
+    """
+    orig = quic_layer.ClientQuicLayer.receive_handshake_data
+    if getattr(orig, "_glass_quic_ignore_guarded", False):
+        return
+
+    def _guarded_receive_handshake_data(self: Any, data: bytes) -> Any:
+        pre_tls = self.tls is None
+        prior_datagrams = list(self.handshake_datagram_buf) if pre_tls else []
+        gen = orig(self, data)
+        send_val: Any = None
+        try:
+            while True:
+                cmd = gen.send(send_val)
+                if isinstance(cmd, tls_layer.TlsClienthelloHook):
+                    reply = yield cmd
+                    if cmd.data.ignore_connection:
+                        gen.close()
+                        return (
+                            yield from _handoff_quic_layer_to_raw_udp(
+                                self, list(self.handshake_datagram_buf)
+                            )
+                        )
+                    send_val = reply
+                else:
+                    send_val = yield cmd
+        except StopIteration as stop:
+            result = stop.value
+            if (
+                pre_tls
+                and self.tls is None
+                and isinstance(result, tuple)
+                and len(result) == 2
+                and result[0] is False
+                and result[1] is not None
+            ):
+                # First-pass ClientHello parse failed before TLS interception began: fall back to raw UDP
+                # instead of aborting the connection (also eliminates double ClientHello parsing in next_layer).
+                return (
+                    yield from _handoff_quic_layer_to_raw_udp(self, [*prior_datagrams, data])
+                )
+            return result
+
+    setattr(_guarded_receive_handshake_data, "_glass_quic_ignore_guarded", True)
+    quic_layer.ClientQuicLayer.receive_handshake_data = _guarded_receive_handshake_data  # type: ignore[method-assign]
+
+
+def _handoff_tls_layer_to_raw_tcp(layer_self: Any, payload: bytes) -> Any:
+    """Fall back from ClientTLSLayer to raw ignored TCPLayer when bytes are not a valid ClientHello."""
+    layer_self.conn = layer_self.tunnel_connection = mitm_connection.Client(
+        peername=("ignore-conn", 0),
+        sockname=("ignore-conn", 0),
+    )
+    parent_layer = layer_self.context.layers[layer_self.context.layers.index(layer_self) - 1]
+    if isinstance(parent_layer, layers.ServerTLSLayer):
+        parent_layer.conn = parent_layer.tunnel_connection = mitm_connection.Server(address=None)
+    layer_self.child_layer = layers.TCPLayer(layer_self.context, ignore=True)
+    if payload:
+        yield from layer_self.event_to_child(
+            proxy_events.DataReceived(layer_self.context.client, payload)
+        )
+    layer_self.recv_buffer.clear()
+    return True, None
+
+
+def _install_mitmproxy_tls_fallback_guard() -> None:
+    """Fall back to raw ignored TCP when a non-TLS binary stream starts with `0x16 0x03`, regardless of TCP segmentation.
+
+    If a client sends a 5-byte TLS-record-like header in TCP segment 1 and non-ClientHello bytes in
+    segment 2, `NextLayer` has already selected `ServerTLSLayer -> ClientTLSLayer`. Intercepting
+    pre-ClientHello parse failures (or handshake type != 0x01) inside `ClientTLSLayer.receive_handshake_data`
+    replays the exact accumulated bytes over `TCPLayer(ignore=True)` instead of aborting the connection.
+    """
+    orig = tls_layer.ClientTLSLayer.receive_handshake_data
+    if getattr(orig, "_glass_tls_fallback_guarded", False):
+        return
+
+    def _guarded_tls_receive_handshake_data(self: Any, data: bytes) -> Any:
+        if self.client_hello_parsed or self.is_dtls:
+            return (yield from orig(self, data))
+
+        # O(1) zero-copy check on the 6th byte as soon as it arrives across any TCP segmentation.
+        buf_len = len(self.recv_buffer)
+        if buf_len < 6 <= buf_len + len(data):
+            if data[5 - buf_len] != 0x01:
+                return (yield from _handoff_tls_layer_to_raw_tcp(self, bytes(self.recv_buffer) + data))
+
+        result = yield from orig(self, data)
+        if (
+            not self.client_hello_parsed
+            and isinstance(result, tuple)
+            and len(result) == 2
+            and result[0] is False
+            and isinstance(result[1], str)
+            and result[1].startswith("Cannot parse ClientHello:")
+        ):
+            # mitmproxy retains accumulated bytes in `self.recv_buffer` on ClientHello parse failure.
+            return (yield from _handoff_tls_layer_to_raw_tcp(self, bytes(self.recv_buffer)))
+        return result
+
+    setattr(_guarded_tls_receive_handshake_data, "_glass_tls_fallback_guarded", True)
+    tls_layer.ClientTLSLayer.receive_handshake_data = _guarded_tls_receive_handshake_data  # type: ignore[method-assign]
+
+
+def _replace_next_layer(data: layer.NextLayer, replacement: layer.Layer) -> None:
+    """Replace `data.layer` while removing discarded intermediate layers from `context.layers`."""
+    old = data.layer
+    if old is not None and old is not replacement:
+        child = getattr(old, "child_layer", None)
+        if child is not None and child is not replacement and child in data.context.layers:
+            data.context.layers.remove(child)
+        if old in data.context.layers:
+            data.context.layers.remove(old)
+    data.layer = replacement
+
+
+def _extract_dns_query_name(payload: bytes) -> str | None:
+    """Extract the first DNS question QNAME from a raw UDP DNS query without full packet decoding."""
+    # Standard DNS header is 12 bytes; QDCOUNT at bytes 4..6 must be >= 1.
+    if len(payload) < 13:
+        return None
+    qdcount = int.from_bytes(payload[4:6], "big")
+    if qdcount < 1:
+        return None
+    labels: list[str] = []
+    pos = 12
+    while pos < len(payload):
+        length = payload[pos]
+        if length == 0:
+            return ".".join(labels).lower() if labels else None
+        # Reject compression pointers or malformed labels in the first question
+        if length > 63 or (length & 0xC0) != 0:
+            return None
+        pos += 1
+        if pos + length > len(payload):
+            return None
+        try:
+            labels.append(payload[pos : pos + length].decode("ascii"))
+        except UnicodeDecodeError:
+            return None
+        pos += length
+    return None
+
+
+def _has_supported_quic_initial_header(datagrams: list[bytes]) -> bool:
+    """Cheap O(1) header check (no crypto) to reject non-IETF/non-Initial/non-GREASE unsupported UDP:443 packets.
+
+    Preserves RFC 9000 §15 GREASE version-negotiation probes (`0x?a?a?a?a`) so `ClientQuicLayer`
+    can complete version negotiation and evaluate SSL rules on the subsequent QUIC v1 Initial.
+    """
+    if not datagrams:
+        return False
+    first = datagrams[0]
+    # RFC 9000 §14.1: QUIC Initial packets must be >= 1200 bytes; ClientQuicLayer rejects shorter packets.
+    if len(first) < 1200:
+        return False
+    try:
+        header = pull_quic_header(QuicBuffer(data=first))
+    except (ValueError, TypeError, BufferReadError):
+        return False
+    if header.packet_type != PACKET_TYPE_INITIAL:
+        return False
+    if header.version is None:
+        return False
+    is_grease_probe = (header.version & 0x0F0F0F0F) == 0x0A0A0A0A
+    if header.version not in SUPPORTED_QUIC_VERSIONS_SERVER and not is_grease_probe:
+        return False
+    return True
 
 
 def _is_loopback_or_unspecified_ip(raw_ip: str) -> bool:
@@ -423,6 +639,8 @@ class GlassAddon:
         self._active_ws_flows: dict[str, http.HTTPFlow] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
         _install_per_flow_stream_guard()
+        _install_mitmproxy_quic_ignore_guard()
+        _install_mitmproxy_tls_fallback_guard()
 
     def _is_flow_active_session(self, flow: http.HTTPFlow) -> bool:
         return (not flow.metadata.get("glass_ignored")) and flow.metadata.get("glass_session_id") == self.session_id
@@ -1497,22 +1715,85 @@ class GlassAddon:
         self._emit_flow(rec)
         self._cleanup_flow_state(flow.id)
 
-    # --- Non-HTTP/TLS protocol protection (prevent SSH / DB deadlocks in Local Capture) ---
+    # --- Non-HTTP/TLS/QUIC protocol protection (prevent SSH/DB/gQUIC/DNS breakage) ---
 
     def next_layer(self, data: layer.NextLayer) -> None:
-        # Never force TCP layer on UDP flows (such as WireGuard UDP DNS)
-        if getattr(data.context.client, "transport_protocol", "tcp") != "tcp":
+        transport = getattr(data.context.client, "transport_protocol", "tcp")
+
+        if transport == "udp":
+            # 1. Preserve mitmproxy's built-in DNSLayer for:
+            #    (a) WireGuard's built-in DNS resolver (10.0.0.53:53), AND
+            #    (b) UDP:53 queries whose QNAME matches `ssl_rules` (so `StripDnsHttpsRecords` strips ECH
+            #        for domains the user actively decrypts, even via external DNS such as 8.8.8.8:53).
+            #    All other UDP:53/5353 (e.g. non-decrypted domains over Surge Fake-IP DNS 198.18.0.2:53
+            #    or external DNS) pass through raw via `UDPLayer(ignore=True)` untouched.
+            if isinstance(data.layer, layers.DNSLayer):
+                proxy_mode = getattr(data.context.client, "proxy_mode", None)
+                server_addr = data.context.server.address
+                is_wireguard_builtin_dns = (
+                    isinstance(proxy_mode, mode_specs.WireGuardMode)
+                    and server_addr is not None
+                    and len(server_addr) >= 2
+                    and str(server_addr[0]) == "10.0.0.53"
+                    and int(server_addr[1]) == 53
+                )
+                if not is_wireguard_builtin_dns:
+                    keep_for_ech = False
+                    if (
+                        self.ssl_rules is not None
+                        and server_addr is not None
+                        and len(server_addr) >= 2
+                        and int(server_addr[1]) == 53
+                    ):
+                        qname = _extract_dns_query_name(data.data_client())
+                        if qname and self.ssl_rules.should_decrypt(qname, 443):
+                            keep_for_ech = True
+                    if not keep_for_ech:
+                        _replace_next_layer(data, layers.UDPLayer(data.context, ignore=True))
+                return
+
+            # 2. Protect non-IETF-QUIC (e.g. WeChat gQUIC Q043), 1-RTT short-header QUIC, STUN/WebRTC,
+            #    and unsupported QUIC versions on UDP:443/80 via cheap O(1) header checks before
+            #    ClientQuicLayer runs (invalid encrypted payloads fall back inside the QUIC guard).
+            if isinstance(data.layer, (quic_layer.ServerQuicLayer, quic_layer.ClientQuicLayer)):
+                datagrams = [
+                    ev.data
+                    for ev in data.events
+                    if isinstance(ev, proxy_events.DataReceived) and ev.connection == data.context.client
+                ]
+                if not _has_supported_quic_initial_header(datagrams):
+                    _replace_next_layer(data, layers.UDPLayer(data.context, ignore=True))
+                return
+
+            # 3. Avoid buffering generic raw UDP flows in RAM (GlassProxy never renders raw UDP flows).
+            if isinstance(data.layer, layers.UDPLayer) and data.layer.flow is not None:
+                _replace_next_layer(data, layers.UDPLayer(data.context, ignore=True))
             return
+
+        if transport != "tcp":
+            return
+
         server_addr = data.context.server.address
-        if not server_addr or len(server_addr) < 2:
-            return
-        port = int(server_addr[1])
-        if port in RAW_TCP_PASSTHROUGH_PORTS and isinstance(
-            data.layer,
-            (type(None), layers.ClientTLSLayer, layers.HttpLayer, layers.ServerTLSLayer, layers.DNSLayer),
-        ):
-            # Use ignore=True so raw passthrough TCP streams do not buffer historical messages in RAM.
-            data.layer = layers.TCPLayer(data.context, ignore=True)
+        if server_addr and len(server_addr) >= 2:
+            port = int(server_addr[1])
+            if port in RAW_TCP_PASSTHROUGH_PORTS and (
+                isinstance(
+                    data.layer,
+                    (type(None), layers.ClientTLSLayer, layers.HttpLayer, layers.ServerTLSLayer, layers.DNSLayer),
+                )
+                or (isinstance(data.layer, layers.TCPLayer) and data.layer.flow is not None)
+            ):
+                # Use ignore=True so raw passthrough TCP streams (including server-first IMAP/SMTP/SSH)
+                # never buffer historical messages in RAM.
+                _replace_next_layer(data, layers.TCPLayer(data.context, ignore=True))
+                return
+
+        # O(1) fast-path for non-ClientHello 0x16 0x03 streams; full ClientHello parsing happens
+        # once inside `ClientTLSLayer.receive_handshake_data` (protected by `_install_mitmproxy_tls_fallback_guard()`).
+        if isinstance(data.layer, (layers.ServerTLSLayer, layers.ClientTLSLayer)):
+            client_bytes = data.data_client()
+            if len(client_bytes) >= 6 and client_bytes[5] != 0x01:
+                _replace_next_layer(data, layers.TCPLayer(data.context, ignore=True))
 
     # --- TLS selective interception (Proxyman-style SSL Proxying) ---
 
