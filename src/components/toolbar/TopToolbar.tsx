@@ -5,7 +5,6 @@ import {
   ChevronDown,
   ChevronRight,
   Columns2,
-  Download,
   FileCode2,
   FolderArchive,
   Gauge,
@@ -33,7 +32,6 @@ import {
   SlidersHorizontal,
   Smartphone,
   Trash2,
-  Upload,
   Usb,
   Wrench,
 } from "lucide-react";
@@ -420,7 +418,10 @@ export function TopToolbar() {
                     title={t("toolbar.caUntrusted")}
                   />
                 )}
-                <ChevronDown className="h-3 w-3 opacity-65" aria-hidden="true" />
+                <ChevronDown
+                  className={`h-3 w-3 opacity-65 transition-transform duration-200 ${open ? "rotate-180" : ""}`}
+                  aria-hidden="true"
+                />
               </button>
             )}
           >
@@ -636,7 +637,10 @@ export function TopToolbar() {
                 >
                   <Usb className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                   <span className="max-w-[116px] truncate">{adbPillLabel}</span>
-                  <ChevronDown className="h-3 w-3 opacity-65" aria-hidden="true" />
+                  <ChevronDown
+                    className={`h-3 w-3 opacity-65 transition-transform duration-200 ${open ? "rotate-180" : ""}`}
+                    aria-hidden="true"
+                  />
                 </button>
               )}
             >
@@ -883,7 +887,10 @@ export function TopToolbar() {
                     {totalToolsBadge}
                   </span>
                 )}
-                <ChevronDown className="h-3 w-3 opacity-65" aria-hidden="true" />
+                <ChevronDown
+                  className={`h-3 w-3 opacity-65 transition-transform duration-200 ${open ? "rotate-180" : ""}`}
+                  aria-hidden="true"
+                />
               </button>
             )}
           >
@@ -1061,10 +1068,6 @@ export function TopToolbar() {
                     <span className="flex items-center gap-2.5 min-w-0">
                       <FolderArchive className="h-3.5 w-3.5 shrink-0 text-fg-secondary" aria-hidden="true" />
                       <span className="truncate">{t("toolbar.sessionsHistory")}</span>
-                    </span>
-                    <span className="flex items-center gap-1 text-fg-muted shrink-0">
-                      <Upload className="h-3 w-3" aria-hidden="true" />
-                      <Download className="h-3 w-3" aria-hidden="true" />
                     </span>
                   </button>
 

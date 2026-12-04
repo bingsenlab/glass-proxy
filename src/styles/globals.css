@@ -565,6 +565,37 @@
   }
 
   /* Native [popover] top-layer panel AND fallback panel for older WebViews (e.g. macOS 12 WKWebView) */
+  @keyframes gp-popover-enter-down {
+    from {
+      opacity: 0;
+      transform: translate3d(0, -6px, 0);
+    }
+    to {
+      opacity: 1;
+      transform: translate3d(0, 0, 0);
+    }
+  }
+
+  @keyframes gp-popover-enter-up {
+    from {
+      opacity: 0;
+      transform: translate3d(0, 6px, 0);
+    }
+    to {
+      opacity: 1;
+      transform: translate3d(0, 0, 0);
+    }
+  }
+
+  @keyframes gp-popover-fade-only {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+
   [popover].gp-popover,
   .gp-popover[data-fallback-open] {
     border: 1px solid var(--gp-border);
@@ -579,8 +610,8 @@
     overscroll-behavior: contain;
     opacity: 0;
     transition-property: opacity, transform, display, overlay;
-    transition-duration: 0.16s;
-    transition-timing-function: cubic-bezier(0.2, 0.8, 0.2, 1);
+    transition-duration: 120ms;
+    transition-timing-function: ease-out;
     transition-behavior: allow-discrete;
   }
 
@@ -594,28 +625,34 @@
     inset: auto;
     margin: 0;
     opacity: 1;
-    transform: translateY(0) scale(1);
+    transform: translate3d(0, 0, 0);
   }
 
   @media (prefers-reduced-motion: no-preference) {
     [popover].gp-popover {
-      transform: translateY(-4px) scale(0.985);
+      transform: translate3d(0, -4px, 0);
+    }
+
+    [popover].gp-popover[data-placement="top"] {
+      transform: translate3d(0, 4px, 0);
     }
   }
 
-  [popover].gp-popover:where(:popover-open, .\:popover-open):where(:not([data-closing])) {
+  [popover].gp-popover:where(:popover-open, .\:popover-open):where(:not([data-closing])),
+  [popover].gp-popover[data-placement="top"]:where(:popover-open, .\:popover-open):where(:not([data-closing])) {
     opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
 
-    @starting-style {
-      opacity: 0;
+  @media (prefers-reduced-motion: no-preference) {
+    [popover].gp-popover:where(:popover-open, .\:popover-open):where(:not([data-closing])),
+    .gp-popover[data-fallback-open="true"] {
+      animation: gp-popover-enter-down 160ms ease-out backwards;
     }
 
-    @media (prefers-reduced-motion: no-preference) {
-      transform: translateY(0) scale(1);
-
-      @starting-style {
-        transform: translateY(-4px) scale(0.985);
-      }
+    [popover].gp-popover[data-placement="top"]:where(:popover-open, .\:popover-open):where(:not([data-closing])),
+    .gp-popover[data-fallback-open="true"][data-placement="top"] {
+      animation-name: gp-popover-enter-up;
     }
   }
 
@@ -645,9 +682,17 @@
 
   @media (prefers-reduced-motion: reduce) {
     dialog.gp-dialog,
-    dialog.gp-dialog::backdrop,
+    dialog.gp-dialog::backdrop {
+      transition-duration: 0.01s;
+    }
+
     [popover].gp-popover {
       transition-duration: 0.01s;
+    }
+
+    [popover].gp-popover:where(:popover-open, .\:popover-open):where(:not([data-closing])),
+    .gp-popover[data-fallback-open="true"] {
+      animation: gp-popover-fade-only 90ms linear backwards;
     }
   }
 

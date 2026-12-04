@@ -192,6 +192,53 @@ async def test_storage_pruning_respects_pinned_and_active_sessions(tmp_path: Pat
 
 
 @pytest.mark.asyncio
+async def test_empty_sessions_skipped_on_archive_pruned_and_cleaned_on_shutdown(tmp_path: Path) -> None:
+    db_path = tmp_path / "glass.db"
+    blob_store = BlobStore(tmp_path / "blobs")
+    writer = StorageWriter(db_path, blob_store)
+    reader = StorageReader(db_path, blob_store)
+    try:
+        # 1. archive_and_start_session deletes an empty unpinned old session instead of archiving it
+        await writer.create_session("empty_initial", "Default Session")
+        await writer.archive_and_start_session("empty_initial", "live_with_flow", "Captured Session")
+        ids = {s["id"] for s in reader.list_sessions(active_session_id="live_with_flow")}
+        assert ids == {"live_with_flow"}
+
+        # 2. archive_and_start_session preserves a non-empty old session
+        seq = writer.alloc_seq_id()
+        writer.enqueue_upsert_flow(_sample_flow(seq, "f-live", "live_with_flow"))
+        await writer.flush()
+        await writer.archive_and_start_session("live_with_flow", "pinned_empty", "Pinned Empty")
+        await writer.update_session("pinned_empty", pinned=True)
+
+        # 3. archive_and_start_session preserves a pinned 0-flow session
+        await writer.archive_and_start_session("pinned_empty", "active_empty", "Active Empty")
+        ids = {s["id"] for s in reader.list_sessions(active_session_id="active_empty")}
+        assert ids == {"live_with_flow", "pinned_empty", "active_empty"}
+
+        # 4. prune_storage unconditionally removes non-active unpinned 0-flow sessions even within quota
+        await writer.create_session("ghost_1", "Default Session")
+        await writer.create_session("ghost_2", "Default Session")
+        res = await writer.prune_storage(
+            active_session_id="active_empty",
+            max_sessions=20,
+            max_total_bytes=512 * 1024 * 1024,
+        )
+        assert res["pruned_sessions"] == 2
+        ids = {s["id"] for s in reader.list_sessions(active_session_id="active_empty")}
+        assert ids == {"live_with_flow", "pinned_empty", "active_empty"}
+
+        # 5. finalize_session_on_shutdown deletes empty unpinned session, preserves non-empty & pinned
+        assert await writer.finalize_session_on_shutdown("active_empty") is True
+        assert await writer.finalize_session_on_shutdown("live_with_flow") is False
+        assert await writer.finalize_session_on_shutdown("pinned_empty") is False
+        remaining = {s["id"] for s in reader.list_sessions()}
+        assert remaining == {"live_with_flow", "pinned_empty"}
+    finally:
+        await writer.close()
+
+
+@pytest.mark.asyncio
 async def test_e2e_sessions_and_large_har_streaming_import(tmp_path: Path) -> None:
     token = "session-har-test-token"
     cfg = EngineConfig(
@@ -220,20 +267,30 @@ async def test_e2e_sessions_and_large_har_streaming_import(tmp_path: Path) -> No
         headers = {"Authorization": f"Bearer {token}"}
 
         async with aiohttp.ClientSession() as client:
-            # 1. Create a new session (archives initial session)
+            # 1. Create a new session (initial session has 0 flows, so it is skipped/deleted instead of archived)
             async with client.post(f"{base}/api/v1/sessions", headers=headers, json={"name": "Sprint 42"}) as resp:
                 assert resp.status == 200
                 created = await resp.json()
                 active_sid = created["active_session_id"]
                 assert created["session"]["name"] == "Sprint 42"
 
-            # 2. List sessions -> should have 2 sessions + storage stats
+            # 2. List sessions -> only the new active session remains + storage stats
             async with client.get(f"{base}/api/v1/sessions", headers=headers) as resp:
                 assert resp.status == 200
                 data = await resp.json()
                 assert data["active_session_id"] == active_sid
-                assert len(data["sessions"]) == 2
+                assert len(data["sessions"]) == 1
+                assert data["sessions"][0]["id"] == active_sid
                 assert data["storage"]["max_sessions"] == 5
+
+            # 2b. Importing an empty HAR file (0 entries) is rejected instead of creating an empty archive
+            empty_har = json.dumps({"log": {"version": "1.2", "entries": []}}).encode("utf-8")
+            async with client.post(
+                f"{base}/api/v1/sessions/import/har?filename=empty.har",
+                headers={**headers, "Content-Type": "application/json"},
+                data=empty_har,
+            ) as resp:
+                assert resp.status == 400
 
             # 3. Attempting to delete active session -> 400
             async with client.delete(f"{base}/api/v1/sessions/{active_sid}", headers=headers) as resp:
@@ -338,3 +395,7 @@ async def test_e2e_sessions_and_large_har_streaming_import(tmp_path: Path) -> No
     finally:
         runner.request_shutdown()
         await asyncio.wait_for(task, timeout=10.0)
+
+    # Empty active session ("Sprint 42") should be removed automatically on graceful shutdown
+    reader = StorageReader(cfg.db_path, BlobStore(cfg.blobs_dir))
+    assert reader.list_sessions() == []

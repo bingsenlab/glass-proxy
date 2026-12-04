@@ -1,4 +1,12 @@
-import { type ReactNode, useCallback, useEffect, useId, useRef, useState } from "react";
+import {
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { createPortal } from "react-dom";
 
 function hasNativePopoverSupport(): boolean {
@@ -145,49 +153,82 @@ export function PopoverPanel({
     };
   }, [nativePopover, autoId, focusFirstInPanel]);
 
-  const positionFallback = useCallback(() => {
+  const syncPosition = useCallback(() => {
     const panel = panelRef.current;
     const trigger = triggerRef.current;
     if (!panel || !trigger) return;
-    if (
+
+    const usesCssAnchor =
       nativePopover &&
       typeof window !== "undefined" &&
-      window.CSS?.supports?.("position-area", "block-end")
-    ) {
-      return;
-    }
+      Boolean(window.CSS?.supports?.("position-area", "block-end"));
+
     const t = trigger.getBoundingClientRect();
     const p = panel.getBoundingClientRect();
+    const panelWidth = panel.offsetWidth || p.width;
+    const panelHeight = panel.offsetHeight || p.height;
     const gap = 8;
     const margin = 10;
 
-    const fitsBelow = t.bottom + gap + p.height <= window.innerHeight - margin;
-    const top = fitsBelow
-      ? t.bottom + gap
-      : Math.max(margin, t.top - gap - p.height);
+    let fitsBelow: boolean;
+    if (usesCssAnchor) {
+      fitsBelow =
+        p.height > 0
+          ? p.top + p.height / 2 >= t.top + t.height / 2
+          : t.bottom + gap + panelHeight <= window.innerHeight - margin;
+    } else {
+      fitsBelow = t.bottom + gap + panelHeight <= window.innerHeight - margin;
+      const top = fitsBelow
+        ? t.bottom + gap
+        : Math.max(margin, t.top - gap - panelHeight);
 
-    const rawLeft = align === "end" ? t.right - p.width : t.left;
-    const left = Math.max(margin, Math.min(rawLeft, window.innerWidth - p.width - margin));
+      const rawLeft = align === "end" ? t.right - panelWidth : t.left;
+      const left = Math.max(margin, Math.min(rawLeft, window.innerWidth - panelWidth - margin));
 
-    panel.style.top = `${Math.round(top)}px`;
-    panel.style.left = `${Math.round(left)}px`;
+      panel.style.top = `${Math.round(top)}px`;
+      panel.style.left = `${Math.round(left)}px`;
+    }
+
+    panel.dataset.placement = fitsBelow ? "bottom" : "top";
   }, [align, nativePopover]);
 
   useEffect(() => {
     const panel = panelRef.current;
     if (!panel) return;
+    // Sync position & placement via microtask right after native popover opens (before first paint)
+    const onBeforeToggle = (ev: Event) => {
+      if ((ev as ToggleEvent).newState === "open") {
+        queueMicrotask(() => {
+          try {
+            if (panel.matches(":popover-open")) {
+              syncPosition();
+            }
+          } catch {
+            // Ignore in environments without :popover-open selector support
+          }
+        });
+      }
+    };
     const onToggle = (ev: Event) => {
       const nextOpen = (ev as ToggleEvent).newState === "open";
       setOpen(nextOpen);
       if (nextOpen) {
-        requestAnimationFrame(positionFallback);
+        syncPosition();
       }
     };
+    panel.addEventListener("beforetoggle", onBeforeToggle);
     panel.addEventListener("toggle", onToggle);
     return () => {
+      panel.removeEventListener("beforetoggle", onBeforeToggle);
       panel.removeEventListener("toggle", onToggle);
     };
-  }, [positionFallback]);
+  }, [syncPosition]);
+
+  // Synchronously position before browser paint when fallback popover opens.
+  useLayoutEffect(() => {
+    if (!open || nativePopover) return;
+    syncPosition();
+  }, [open, nativePopover, syncPosition]);
 
   // Reposition fallback on open & viewport resize, wire keyboard entry into the portaled panel,
   // and handle light-dismiss (outside click + Escape) for WebViews without native HTML Popover API.
@@ -197,14 +238,14 @@ export function PopoverPanel({
       closeOtherFallbackPopovers(autoId);
       openFallbackClosers.set(autoId, () => setOpen(false));
       requestAnimationFrame(() => {
-        positionFallback();
+        syncPosition();
         if (openedByKeyboardRef.current) {
           openedByKeyboardRef.current = false;
           focusFirstInPanel();
         }
       });
     }
-    const onResize = () => positionFallback();
+    const onResize = () => syncPosition();
     window.addEventListener("resize", onResize);
     if (nativePopover) {
       return () => window.removeEventListener("resize", onResize);
@@ -280,7 +321,7 @@ export function PopoverPanel({
       document.removeEventListener("mousedown", onPointerDown);
       document.removeEventListener("keydown", onKeyDown);
     };
-  }, [open, nativePopover, autoId, positionFallback, focusFirstInPanel]);
+  }, [open, nativePopover, autoId, syncPosition, focusFirstInPanel]);
 
   const anchorClass = align === "end" ? "gp-popover-end" : "gp-popover-start";
   const panelNode = (

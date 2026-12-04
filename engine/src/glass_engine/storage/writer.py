@@ -225,6 +225,15 @@ class StorageWriter:
             },
         )
 
+    async def finalize_session_on_shutdown(self, session_id: str) -> bool:
+        """Delete the session if it has 0 requests and is unpinned; otherwise mark it closed."""
+        return bool(
+            await self._submit_sync(
+                "finalize_session_on_shutdown",
+                {"session_id": session_id, "now_ms": int(time.time() * 1000)},
+            )
+        )
+
     async def update_session(
         self,
         session_id: str,
@@ -447,6 +456,26 @@ class StorageWriter:
         else:
             fut.set_result(res)
 
+    @staticmethod
+    def _delete_session_rows(conn: sqlite3.Connection, sid: str, post_commit_deletes: list[str]) -> None:
+        conn.execute("DELETE FROM flows_fts WHERE session_id = ?", (sid,))
+        conn.execute("DELETE FROM flows WHERE session_id = ?", (sid,))
+        conn.execute("DELETE FROM sessions WHERE id = ?", (sid,))
+        post_commit_deletes.append(sid)
+
+    @staticmethod
+    def _is_empty_unpinned_session(conn: sqlite3.Connection, sid: str) -> bool:
+        row = conn.execute(
+            """
+            SELECT COALESCE(s.pinned, 0),
+                   (SELECT COUNT(*) FROM flows WHERE session_id = s.id)
+            FROM sessions s
+            WHERE s.id = ?
+            """,
+            (sid,),
+        ).fetchone()
+        return row is not None and int(row[0] or 0) == 0 and int(row[1] or 0) == 0
+
     def _apply_op(self, conn: sqlite3.Connection, op: _WriteOp, post_commit_deletes: list[str]) -> Any:
         p = op.payload
         if op.kind == "flush":
@@ -483,15 +512,29 @@ class StorageWriter:
             old_sid = p["old_session_id"]
             new_sid = p["new_session_id"]
             now_ms = p["now_ms"]
-            conn.execute(
-                "UPDATE sessions SET closed_at_ms = COALESCE(closed_at_ms, ?) WHERE id = ?",
-                (now_ms, old_sid),
-            )
+            if self._is_empty_unpinned_session(conn, old_sid):
+                self._delete_session_rows(conn, old_sid, post_commit_deletes)
+            else:
+                conn.execute(
+                    "UPDATE sessions SET closed_at_ms = COALESCE(closed_at_ms, ?) WHERE id = ?",
+                    (now_ms, old_sid),
+                )
             conn.execute(
                 "INSERT OR IGNORE INTO sessions (id, name, created_at_ms, source, pinned) VALUES (?, ?, ?, 'live', 0)",
                 (new_sid, _sanitize_text(p["name"]), now_ms),
             )
             return True
+
+        if op.kind == "finalize_session_on_shutdown":
+            sid = p["session_id"]
+            if self._is_empty_unpinned_session(conn, sid):
+                self._delete_session_rows(conn, sid, post_commit_deletes)
+                return True
+            conn.execute(
+                "UPDATE sessions SET closed_at_ms = COALESCE(closed_at_ms, ?) WHERE id = ?",
+                (p["now_ms"], sid),
+            )
+            return False
 
         if op.kind == "update_session":
             sid = p["session_id"]
@@ -578,6 +621,7 @@ class StorageWriter:
             rows = conn.execute(
                 """
                 SELECT s.id,
+                       COUNT(f.id) AS flow_count,
                        COALESCE(SUM(f.req_size_bytes + f.res_size_bytes), 0) AS est_bytes
                 FROM sessions s
                 LEFT JOIN flows f ON f.session_id = s.id
@@ -607,21 +651,28 @@ class StorageWriter:
                 return total
 
             disk_bytes = _current_disk_bytes()
-            remaining_count = len(rows)
             pruned_count = 0
             freed_est = 0
-            for sid, est_bytes in rows:
+            non_empty_rows: list[tuple[str, int]] = []
+            # Unconditionally drop empty (0-request), unpinned historical sessions so idle sessions never pile up
+            for sid, flow_count, est_bytes in rows:
+                if int(flow_count or 0) == 0:
+                    self._delete_session_rows(conn, sid, post_commit_deletes)
+                    pruned_count += 1
+                    freed_est += max(int(est_bytes or 0), 4096)
+                else:
+                    non_empty_rows.append((sid, int(est_bytes or 0)))
+
+            remaining_count = len(non_empty_rows)
+            for sid, est_bytes in non_empty_rows:
                 need_count_prune = remaining_count > max_sessions
                 need_size_prune = (disk_bytes - freed_est) > max_total_bytes
                 if not need_count_prune and not need_size_prune:
                     break
-                conn.execute("DELETE FROM flows_fts WHERE session_id = ?", (sid,))
-                conn.execute("DELETE FROM flows WHERE session_id = ?", (sid,))
-                conn.execute("DELETE FROM sessions WHERE id = ?", (sid,))
-                post_commit_deletes.append(sid)
+                self._delete_session_rows(conn, sid, post_commit_deletes)
                 remaining_count -= 1
                 pruned_count += 1
-                freed_est += max(int(est_bytes or 0), 4096)
+                freed_est += max(est_bytes, 4096)
             return {"pruned_sessions": pruned_count, "freed_bytes_estimate": freed_est}
 
         if op.kind == "upsert_flow":

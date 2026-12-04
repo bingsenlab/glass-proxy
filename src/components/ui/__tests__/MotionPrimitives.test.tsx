@@ -691,5 +691,81 @@ describe("MotionPrimitives", () => {
       });
       expect(onTitlebarDoubleClick).not.toHaveBeenCalled();
     });
+
+    it("positions panel adjacent to trigger and tracks top/bottom placement", () => {
+      act(() => {
+        root.render(
+          <PopoverPanel
+            id="origin-end-pop"
+            align="end"
+            renderTrigger={({ popoverId, open, triggerRef }) => (
+              <button
+                ref={triggerRef}
+                type="button"
+                data-testid="origin-trigger"
+                aria-controls={popoverId}
+                aria-expanded={open}
+              >
+                Debug Tools
+              </button>
+            )}
+          >
+            {() => <div>Tools Menu</div>}
+          </PopoverPanel>,
+        );
+      });
+
+      const trigger = container.querySelector<HTMLButtonElement>('[data-testid="origin-trigger"]')!;
+      const panel = document.getElementById("origin-end-pop") as HTMLDivElement;
+
+      vi.spyOn(trigger, "getBoundingClientRect").mockReturnValue({
+        left: 900,
+        right: 1000,
+        top: 12,
+        bottom: 40,
+        width: 100,
+        height: 28,
+        x: 900,
+        y: 12,
+        toJSON: () => ({}),
+      });
+      vi.spyOn(panel, "getBoundingClientRect").mockReturnValue({
+        left: 0,
+        right: 292,
+        top: 0,
+        bottom: 300,
+        width: 292,
+        height: 300,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      });
+
+      act(() => {
+        trigger.click();
+      });
+
+      expect(panel.style.left).toBe("708px");
+      expect(panel.style.top).toBe("48px");
+      expect(panel.dataset.placement).toBe("bottom");
+
+      vi.spyOn(trigger, "getBoundingClientRect").mockReturnValue({
+        left: 900,
+        right: 1000,
+        top: window.innerHeight - 40,
+        bottom: window.innerHeight - 12,
+        width: 100,
+        height: 28,
+        x: 900,
+        y: window.innerHeight - 40,
+        toJSON: () => ({}),
+      });
+
+      act(() => {
+        window.dispatchEvent(new Event("resize"));
+      });
+
+      expect(panel.dataset.placement).toBe("top");
+    });
   });
 });

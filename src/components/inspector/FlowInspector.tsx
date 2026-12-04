@@ -236,7 +236,10 @@ export function FlowInspector() {
                   <Code2 className="h-3 w-3" aria-hidden="true" />
                 )}
                 <span className="gp-inspector-action-label">{t("inspector.copyCode")}</span>
-                <ChevronDown className="h-2.5 w-2.5 opacity-70" aria-hidden="true" />
+                <ChevronDown
+                  className={`h-2.5 w-2.5 opacity-70 transition-transform duration-200 ${open ? "rotate-180" : ""}`}
+                  aria-hidden="true"
+                />
               </Button>
             )}
           >

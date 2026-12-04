@@ -881,6 +881,8 @@ class EngineRunner:
             raw_bytes,
             default_name=default_name,
         )
+        if not entries:
+            raise ValueError("HAR archive contains no valid request entries.")
         await self._writer.prune_storage(
             active_session_id=self.session_id,
             max_sessions=max(1, self.max_sessions - 1),
@@ -1305,7 +1307,15 @@ class EngineRunner:
                     master_task.cancel()
             await self._cert_portal.stop()
             await self._control_server.stop()
-            await self._writer.close()
+            if self._writer is not None:
+                try:
+                    await asyncio.wait_for(
+                        self._writer.finalize_session_on_shutdown(self.session_id),
+                        timeout=5.0,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Failed to finalize session on shutdown: %s", exc)
+                await self._writer.close()
 
     async def _shutdown_local_redirector_cleanly(self, *, strict: bool = False) -> None:
         """Ensure OS transparent proxy stops intercepting, closes IPC, and unlinks our per-PID socket.
