@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-04
+
+### Added
+- **Upload Attachment Inspection & Export**: Multipart/form-data attachment extraction (including Dio and RFC 5987 UTF-8 filenames, magic-byte sniffing, and image dimensions), inline image preview with lightbox zoom, and native OS save dialog export.
+- **Android ADB Quick Capture & Proxy Guard**: First-class USB Android capture entry in the top toolbar and Mobile Connect modal with automatic device discovery, one-click `adb reverse` + global proxy configuration, and crash-safe `AdbProxyGuard` teardown on exit.
+- **WireGuard Persistence & Cross-Machine Key Sharing**: Automatic WireGuard tunnel restoration across restarts plus host-only keypair export/import so multiple workstations can share one tunnel without re-scanning on mobile devices.
+- **Desktop Root CA Export / Import**: Password-encrypted PKCS#12 (`.p12`) Root CA export and validated `.p12`/`.pfx`/`.pem` import behind a stdin-negotiated host-only token, with in-memory TLS handshake verification, atomic rollback, off-loop `CertStore` hot-swap, and an empty-state CA management shortcut.
+- **Continuous UI Transitions & Popover Polish**: Added `MotionPrimitives` for smooth sidebar collapse, collapsible sections, and sliding tab indicators; refined `PopoverPanel` with ease-out fade/slide transitions, rotating trigger chevrons, non-Popover WebView fallback handling, and cleaner Sessions menu rows.
+- **Automatic Empty Session & HAR Cleanup**: Unpinned 0-request sessions are skipped on session rotation, removed on graceful shutdown and storage pruning, and empty 0-entry HAR imports are rejected with HTTP 400.
+- **Single-Instance Kernel Lock**: Added `AppInstanceLock` to prevent conflicting concurrent GlassProxy instances from fighting over proxy and guard state.
+
+### Fixed
+- **Non-Decrypted QUIC / UDP / TCP Passthrough & macOS Proxy Teardown**: Hardened non-decrypted passthrough stability, tightened Local Capture default process exclusions, and improved macOS system proxy and `Mitmproxy Redirector` cleanup paths.
+- **Mobile WireGuard QR Scanning**: Replaced pixelated PNG QR codes with integer-viewBox SVG rendering, ISO 4-module quiet zones, `ECL=L` error correction for WireGuard payloads, click-to-zoom preview, and IPv6 host bracketing.
+- **Popover Positioning & CSS Cascade Glitches**: Synced pre-paint positioning and top/bottom placement detection in `PopoverPanel` and fixed `:where(:popover-open)` selector cascade ordering so popovers settle smoothly without snapping back.
+
 ## [0.1.0] - 2026-11-29
 
 ### Added

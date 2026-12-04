@@ -1,6 +1,6 @@
 [package]
 name = "glass-proxy"
-version = "0.1.0"
+version = "0.2.0"
 description = "GlassProxy — Modern Cross-Platform Network Debugging Proxy"
 authors = ["BingsenLab"]
 license = "MIT"

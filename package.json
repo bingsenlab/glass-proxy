@@ -1,7 +1,7 @@
 {
   "name": "glass-proxy",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Modern cross-platform network debugging proxy built with Tauri v2, mitmproxy, and React",
   "license": "MIT",
   "author": "BingsenLab",
