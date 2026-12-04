@@ -12,6 +12,7 @@ import {
   GitCompare,
   Globe,
   KeyRound,
+  Loader2,
   Lock,
   LockOpen,
   Network,
@@ -20,22 +21,26 @@ import {
   PanelLeft,
   Pause,
   Play,
+  QrCode,
   Radar,
+  RefreshCw,
   Rows2,
   Send,
   Settings,
+  Shield,
   ShieldAlert,
   ShieldCheck,
   SlidersHorizontal,
   Smartphone,
   Trash2,
   Upload,
+  Usb,
   Wrench,
 } from "lucide-react";
 import { useEffect, useRef } from "react";
 import { Badge, PopoverPanel, Switch } from "@/components/ui";
 import { useT } from "@/i18n";
-import { toggleWindowMaximize } from "@/services/tauriBridge";
+import { isTauriRuntime, toggleWindowMaximize } from "@/services/tauriBridge";
 import { useAppStore } from "@/store/useAppStore";
 import { useLayoutStore } from "@/store/useLayoutStore";
 import { usePreferencesStore } from "@/store/usePreferencesStore";
@@ -61,6 +66,7 @@ export function TopToolbar() {
   const localCaptureFilter = useAppStore((s) => s.localCaptureFilter);
   const wireguardEnabled = useAppStore((s) => s.wireguardEnabled);
   const wireguardPort = useAppStore((s) => s.wireguardPort);
+  const wireguardRestoreState = useAppStore((s) => s.wireguardRestoreState);
   const sslRules = useAppStore((s) => s.sslRules);
   const rewriteRules = useAppStore((s) => s.rewriteRules);
   const breakpoints = useAppStore((s) => s.breakpoints);
@@ -72,10 +78,23 @@ export function TopToolbar() {
   const systemProxy = useAppStore((s) => s.systemProxy);
   const caCert = useAppStore((s) => s.caCert);
   const connection = useAppStore((s) => s.connection);
+  const appSettings = useAppStore((s) => s.appSettings);
+  const adbDevices = useAppStore((s) => s.adbDevices);
   const busyProxy = useAppStore((s) => s.busyProxy);
   const busyLocalCapture = useAppStore((s) => s.busyLocalCapture);
+  const busyWireguard = useAppStore((s) => s.busyWireguard);
+  const busyAdbSerial = useAppStore((s) => s.busyAdbSerial);
   const toggleRecording = useAppStore((s) => s.toggleRecording);
   const setLocalCapture = useAppStore((s) => s.setLocalCapture);
+  const setWireGuard = useAppStore((s) => s.setWireGuard);
+  const refreshAdbDevices = useAppStore((s) => s.refreshAdbDevices);
+  const engineCrash = useAppStore((s) => s.engineCrash);
+  const disableWireGuardAutoStart = useAppStore((s) => s.disableWireGuardAutoStart);
+  const setAdbAutoReverse = useAppStore((s) => s.setAdbAutoReverse);
+  const adbSetUsbCapture = useAppStore((s) => s.adbSetUsbCapture);
+  const adbToggleDeviceReverse = useAppStore((s) => s.adbToggleDeviceReverse);
+  const adbDisconnect = useAppStore((s) => s.adbDisconnect);
+  const adbPushCaCert = useAppStore((s) => s.adbPushCaCert);
   const clearSession = useAppStore((s) => s.clearSession);
   const toggleProxy = useAppStore((s) => s.toggleProxy);
 
@@ -84,7 +103,7 @@ export function TopToolbar() {
   const toggleSidebar = useLayoutStore((s) => s.toggleSidebar);
   const toggleSplitDirection = useLayoutStore((s) => s.toggleSplitDirection);
   const setCertModalOpen = useLayoutStore((s) => s.setCertModalOpen);
-  const setMobileModalOpen = useLayoutStore((s) => s.setMobileModalOpen);
+  const openMobileModal = useLayoutStore((s) => s.openMobileModal);
   const setUpstreamModalOpen = useLayoutStore((s) => s.setUpstreamModalOpen);
   const setLocalCaptureModalOpen = useLayoutStore((s) => s.setLocalCaptureModalOpen);
   const setSslRulesModalOpen = useLayoutStore((s) => s.setSslRulesModalOpen);
@@ -110,15 +129,22 @@ export function TopToolbar() {
     const getItems = () =>
       Array.from(bar.querySelectorAll<HTMLButtonElement>("button[data-toolbar-item='true']"));
 
-    const syncInitial = () => {
+    const syncRovingTabIndex = () => {
       const items = getItems();
-      if (items.length > 0 && !items.some((el) => el.tabIndex === 0)) {
-        items.forEach((b, i) => {
-          b.tabIndex = i === 0 ? 0 : -1;
-        });
-      }
+      if (items.length === 0) return;
+      const active = items.find((el) => el.tabIndex === 0) ?? items[0];
+      items.forEach((b) => {
+        b.tabIndex = b === active ? 0 : -1;
+      });
     };
-    syncInitial();
+    syncRovingTabIndex();
+
+    // Keep a valid `tabIndex=0` entry point whenever conditional toolbar buttons (e.g. ADB device
+    // pill) mount or unmount so Tab navigation never skips the toolbar after the last device leaves.
+    const observer = new MutationObserver(() => {
+      syncRovingTabIndex();
+    });
+    observer.observe(bar, { childList: true, subtree: true });
 
     const onFocusIn = (e: FocusEvent) => {
       const target = e.target as HTMLButtonElement | null;
@@ -150,6 +176,7 @@ export function TopToolbar() {
     bar.addEventListener("focusin", onFocusIn);
     bar.addEventListener("keydown", onKeyDown);
     return () => {
+      observer.disconnect();
       bar.removeEventListener("focusin", onFocusIn);
       bar.removeEventListener("keydown", onKeyDown);
     };
@@ -192,6 +219,74 @@ export function TopToolbar() {
   const certTrusted = caCert?.trusted ?? false;
   const upstreamUrl = connection?.upstreamProxy ?? null;
   const listenLan = connection?.listenLan ?? false;
+  const engineRunning = Boolean(connection) && !engineCrash;
+  const wgAutoStartPending =
+    engineRunning &&
+    Boolean(appSettings?.wireguardEnabled) &&
+    !wireguardEnabled &&
+    wireguardRestoreState !== "restoring";
+  const proxyPort = connection?.proxyPort ?? 8888;
+  const adbAutoReverse = appSettings?.adbAutoReverse ?? false;
+  const adbBinaryMissing = adbDevices?.available === false;
+  const adbHasTransientError = Boolean(adbDevices?.available && adbDevices.error);
+  const connectedAdbDevices = adbDevices?.available ? adbDevices.devices : [];
+  const expectedUsbProxy = `127.0.0.1:${proxyPort}`;
+  // Only highlight as active capture when an ADB reverse tunnel is actually present;
+  // a leftover 127.0.0.1:<port> proxy without reverse is a broken route that needs repair
+  // ONLY when reverse probing succeeded (`!d.reverseUnknown`) and confirmed no mapping exists.
+  const hasActiveAdbCapture = connectedAdbDevices.some(
+    (d) => d.state === "device" && d.reversePorts.includes(proxyPort),
+  );
+  const hasBrokenAdbProxy = connectedAdbDevices.some(
+    (d) =>
+      d.state === "device" &&
+      !d.reverseUnknown &&
+      d.currentProxy === expectedUsbProxy &&
+      !d.reversePorts.includes(proxyPort) &&
+      !(d.externalReversePorts?.includes(proxyPort) ?? false),
+  );
+  const adbPillLabel =
+    connectedAdbDevices.length === 1
+      ? connectedAdbDevices[0].model ?? connectedAdbDevices[0].device ?? connectedAdbDevices[0].serial
+      : t("toolbar.adbDevicesCount", { count: connectedAdbDevices.length });
+
+  // Passive initial discovery & window-focus/visibility refresh for ADB devices.
+  // Passes `{ passive: true }` so background polling does NOT restart a stopped ADB daemon
+  // after `adb kill-server` unless auto-reverse or proxy recovery is active; explicit refresh
+  // buttons in the popover / Mobile Connect modal still pass `passive: false`.
+  useEffect(() => {
+    if (!isTauriRuntime() || !connection) return;
+    if (!adbBinaryMissing) {
+      void refreshAdbDevices({ passive: true });
+    }
+
+    const onVisibleOrFocus = () => {
+      if (!adbBinaryMissing && document.visibilityState === "visible") {
+        void refreshAdbDevices({ passive: true });
+      }
+    };
+    window.addEventListener("focus", onVisibleOrFocus);
+    document.addEventListener("visibilitychange", onVisibleOrFocus);
+    return () => {
+      window.removeEventListener("focus", onVisibleOrFocus);
+      document.removeEventListener("visibilitychange", onVisibleOrFocus);
+    };
+  }, [connection, adbBinaryMissing, refreshAdbDevices]);
+
+  // Periodic visibility-aware passive ADB poll: 5s normal, 15s backoff on transient daemon/timeout error.
+  // Stops ONLY when `adb` binary is genuinely absent; tray auto-reverse runs in Rust.
+  useEffect(() => {
+    if (!isTauriRuntime() || !connection || adbBinaryMissing) return;
+    const intervalMs = adbHasTransientError ? 15000 : 5000;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") {
+        void refreshAdbDevices({ passive: true });
+      }
+    }, intervalMs);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [connection, adbBinaryMissing, adbHasTransientError, refreshAdbDevices]);
 
   // Primary Capture badge summary
   const captureActive = localCapture || proxyEnabled || wireguardEnabled || listenLan;
@@ -210,7 +305,7 @@ export function TopToolbar() {
 
   const handleTitlebarDoubleClick = (e: React.MouseEvent<HTMLElement>) => {
     const target = e.target as HTMLElement;
-    if (target.closest("button, input, a, [popover]")) return;
+    if (target.closest("button, input, a, [popover], [data-popover-panel]")) return;
     void toggleWindowMaximize();
   };
 
@@ -354,7 +449,7 @@ export function TopToolbar() {
                       />
                     </div>
 
-                    <div className="pt-2.5 pb-1">
+                    <div className="py-2.5">
                       <Switch
                         checked={localCapture}
                         disabled={busyLocalCapture || !connection}
@@ -383,6 +478,52 @@ export function TopToolbar() {
                           <span>{t("common.configure")}</span>
                         </button>
                       </div>
+                    </div>
+
+                    <div className="pt-2.5 pb-1">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0 flex-1">
+                          <Switch
+                            checked={wireguardEnabled}
+                            disabled={busyWireguard || !engineRunning}
+                            onChange={(next) => void setWireGuard(next, wireguardPort)}
+                            label={
+                              <span className="flex items-center gap-1.5">
+                                <Shield className="h-3.5 w-3.5 text-success shrink-0" aria-hidden="true" />
+                                <span>{t("toolbar.wireguardTunnel")}</span>
+                                {wireguardEnabled && (
+                                  <Badge tone="success">:{wireguardPort}</Badge>
+                                )}
+                              </span>
+                            }
+                            description={t("toolbar.wireguardTunnelDesc", { port: wireguardPort })}
+                          />
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            close();
+                            openMobileModal("wireguard");
+                          }}
+                          className="mt-0.5 inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-[5px] border border-border-subtle bg-field/70 px-2 py-1 text-[11px] font-medium text-fg hover:bg-accent-soft transition-colors"
+                        >
+                          <QrCode className="h-3 w-3 text-fg-secondary" aria-hidden="true" />
+                          <span>{t("toolbar.wireguardQr")}</span>
+                        </button>
+                      </div>
+                      {wgAutoStartPending && (
+                        <div className="mt-2 flex items-center justify-between gap-2 rounded-[6px] border border-warning/30 bg-warning-soft px-2.5 py-1.5 text-[11px] text-warning">
+                          <span className="leading-snug">{t("mobile.wgAutoStartFailedHint")}</span>
+                          <button
+                            type="button"
+                            disabled={busyWireguard}
+                            onClick={() => void disableWireGuardAutoStart()}
+                            className="shrink-0 cursor-pointer rounded-[4px] border border-warning/40 bg-surface px-1.5 py-0.5 text-[10px] font-medium text-warning hover:opacity-90 disabled:opacity-50"
+                          >
+                            {t("mobile.wgDisableAutoStart")}
+                          </button>
+                        </div>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -443,7 +584,7 @@ export function TopToolbar() {
                       type="button"
                       onClick={() => {
                         close();
-                        setMobileModalOpen(true);
+                        openMobileModal("wifi");
                       }}
                       className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-[6px] px-2 py-2 text-left transition-colors hover:bg-surface-hover"
                     >
@@ -469,6 +610,234 @@ export function TopToolbar() {
               </div>
             )}
           </PopoverPanel>
+
+          {/* First-class Android ADB Device Pill (visible whenever >= 1 ADB device is connected) */}
+          {connectedAdbDevices.length > 0 && (
+            <PopoverPanel
+              align="start"
+              className="w-[350px] p-0"
+              renderTrigger={({ popoverId, open, triggerRef }) => (
+                <button
+                  ref={triggerRef}
+                  type="button"
+                  data-toolbar-item="true"
+                  popoverTarget={popoverId}
+                  aria-expanded={open}
+                  title={t("toolbar.adbDevicesTip")}
+                  className={`ml-1.5 flex h-7 cursor-pointer items-center gap-1.5 rounded-[6px] border px-2.5 text-xs font-medium transition-colors ${
+                    hasBrokenAdbProxy
+                      ? "border-warning/40 bg-warning-soft text-warning"
+                      : hasActiveAdbCapture
+                        ? "border-cyan/35 bg-cyan-soft text-cyan"
+                        : open
+                          ? "border-border-strong bg-accent-soft text-fg"
+                          : "border-border bg-field text-fg-secondary shadow-[var(--gp-shadow-low)] hover:bg-surface-hover hover:text-fg"
+                  }`}
+                >
+                  <Usb className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span className="max-w-[116px] truncate">{adbPillLabel}</span>
+                  <ChevronDown className="h-3 w-3 opacity-65" aria-hidden="true" />
+                </button>
+              )}
+            >
+              {({ close }) => (
+                <div className="text-xs">
+                  <div className="flex items-center justify-between border-b border-border-subtle px-4 py-2.5">
+                    <span className="flex items-center gap-1.5 font-medium text-fg">
+                      <Usb className="h-3.5 w-3.5 text-cyan" aria-hidden="true" />
+                      <span>{t("toolbar.adbDevicesHeader")}</span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void refreshAdbDevices()}
+                      title={t("common.refresh")}
+                      className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-[5px] text-fg-muted hover:bg-surface-hover hover:text-fg"
+                    >
+                      <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                    </button>
+                  </div>
+
+                  <div className="border-b border-border-subtle px-4 py-2.5">
+                    <Switch
+                      checked={adbAutoReverse}
+                      onChange={(next) => void setAdbAutoReverse(next)}
+                      label={t("toolbar.adbAutoReverse", { port: proxyPort })}
+                      description={t("toolbar.adbAutoReverseDesc", { port: proxyPort })}
+                    />
+                  </div>
+
+                  <div className="max-h-[260px] divide-y divide-border-subtle overflow-y-auto px-4">
+                    {connectedAdbDevices.map((dev) => {
+                      const ready = dev.state === "device";
+                      const hasReverse = dev.reversePorts.includes(proxyPort);
+                      const ownsReverse = dev.ownedReversePorts?.includes(proxyPort) ?? false;
+                      const hasExternalReverse =
+                        !hasReverse && (dev.externalReversePorts?.includes(proxyPort) ?? false);
+                      const isUsbTakeover = dev.currentProxy === expectedUsbProxy;
+                      const isBrokenUsbProxy =
+                        isUsbTakeover &&
+                        !dev.reverseUnknown &&
+                        !hasReverse &&
+                        !hasExternalReverse;
+                      const isUsbReady = isUsbTakeover && hasReverse;
+                      const hasOtherProxy = Boolean(dev.currentProxy && !isUsbTakeover);
+                      const canDisconnect = Boolean(dev.managedByGlass);
+                      const rowBusy = busyAdbSerial === dev.serial;
+                      const anyBusy = busyAdbSerial !== null;
+                      const externalHint =
+                        !dev.autoReverseError && hasExternalReverse
+                          ? t("mobile.adbExternalReverseHint", { port: proxyPort })
+                          : null;
+                      return (
+                        <div key={dev.serial} className="space-y-2 py-2.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="min-w-0 flex items-center gap-1.5">
+                              <span
+                                className={`h-2 w-2 shrink-0 rounded-full ${
+                                  ready ? "bg-success" : "bg-warning"
+                                }`}
+                              />
+                              <div className="min-w-0">
+                                <div className="truncate font-medium text-fg">
+                                  {dev.model ?? dev.device ?? dev.serial}
+                                </div>
+                                {(dev.model || dev.device) && (
+                                  <div
+                                    title={dev.serial}
+                                    className="truncate font-mono-code text-[10px] text-fg-subtle"
+                                  >
+                                    {dev.serial}
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                            <div className="flex shrink-0 items-center gap-1 font-mono-code text-[10px]">
+                              {hasReverse && <Badge tone="accent">:{proxyPort}</Badge>}
+                              {hasExternalReverse && (
+                                <Badge tone="warning">
+                                  {t("toolbar.adbExternalReverseBadge")}
+                                </Badge>
+                              )}
+                              {isUsbReady && (
+                                <Badge tone="success">{t("toolbar.adbProxyActiveBadge")}</Badge>
+                              )}
+                              {isBrokenUsbProxy && (
+                                <Badge tone="warning">{t("toolbar.adbMissingReverseBadge")}</Badge>
+                              )}
+                              {hasOtherProxy && (
+                                <Badge tone="warning" className="max-w-[110px] truncate">
+                                  <span title={dev.currentProxy ?? undefined}>{dev.currentProxy}</span>
+                                </Badge>
+                              )}
+                              {dev.proxyUnknown && (
+                                <Badge tone="warning">
+                                  <span
+                                    title={
+                                      dev.lastKnownProxy
+                                        ? t("mobile.adbProxyLastKnownHint", {
+                                            proxy: dev.lastKnownProxy,
+                                          })
+                                        : undefined
+                                    }
+                                  >
+                                    {t("toolbar.adbProxyUnknownBadge")}
+                                  </span>
+                                </Badge>
+                              )}
+                              {!ready && <Badge tone="warning">{dev.state}</Badge>}
+                            </div>
+                          </div>
+
+                          {(dev.autoReverseError || externalHint) && (
+                            <div className="rounded-[5px] border border-warning/30 bg-warning-soft px-2 py-1 text-[10px] leading-snug text-warning">
+                              {dev.autoReverseError ?? externalHint}
+                            </div>
+                          )}
+
+                          {ready && (
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {!isUsbReady && !hasExternalReverse && (
+                                <button
+                                  type="button"
+                                  disabled={anyBusy || !engineRunning}
+                                  onClick={() =>
+                                    void (isBrokenUsbProxy
+                                      ? adbToggleDeviceReverse(dev.serial, true)
+                                      : adbSetUsbCapture(dev.serial, hasReverse))
+                                  }
+                                  className="inline-flex cursor-pointer items-center gap-1 rounded-[5px] bg-accent px-2 py-1 text-[11px] font-medium text-accent-fg hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-50"
+                                >
+                                  {rowBusy && <Loader2 className="h-3 w-3 animate-spin" />}
+                                  <span>
+                                    {isBrokenUsbProxy
+                                      ? t("toolbar.adbQuickRepair")
+                                      : t("toolbar.adbQuickTakeover")}
+                                  </span>
+                                </button>
+                              )}
+
+                              {canDisconnect && (
+                                <button
+                                  type="button"
+                                  disabled={anyBusy}
+                                  onClick={() => void adbDisconnect(dev.serial)}
+                                  className="inline-flex cursor-pointer items-center gap-1 rounded-[5px] border border-danger/25 bg-danger-soft px-2 py-1 text-[11px] font-medium text-danger hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+                                >
+                                  {rowBusy && <Loader2 className="h-3 w-3 animate-spin" />}
+                                  <span>{t("toolbar.adbQuickDisconnect")}</span>
+                                </button>
+                              )}
+
+                              {!hasExternalReverse && (!hasReverse || ownsReverse) && (
+                                <button
+                                  type="button"
+                                  disabled={anyBusy || (!hasReverse && !engineRunning)}
+                                  onClick={() =>
+                                    void adbToggleDeviceReverse(dev.serial, !hasReverse)
+                                  }
+                                  className={`inline-flex cursor-pointer items-center gap-1 rounded-[5px] border px-2 py-1 text-[11px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+                                    hasReverse
+                                      ? "border-cyan/35 bg-cyan-soft text-cyan"
+                                      : "border-field-border bg-field text-fg hover:bg-surface-hover"
+                                  }`}
+                                >
+                                  <span>{t("toolbar.adbQuickReverse")}</span>
+                                </button>
+                              )}
+
+                              <button
+                                type="button"
+                                disabled={anyBusy}
+                                onClick={() => void adbPushCaCert(dev.serial)}
+                                className="inline-flex cursor-pointer items-center gap-1 rounded-[5px] border border-field-border bg-field px-2 py-1 text-[11px] font-medium text-fg hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50"
+                              >
+                                <ShieldCheck className="h-3 w-3 text-cyan" aria-hidden="true" />
+                                <span>{t("toolbar.adbQuickPushCert")}</span>
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  <div className="border-t border-border-subtle px-2 py-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        close();
+                        openMobileModal("devtools");
+                      }}
+                      className="flex w-full cursor-pointer items-center justify-between rounded-[6px] px-2 py-1.5 text-[11px] font-medium text-fg-secondary hover:bg-surface-hover hover:text-fg"
+                    >
+                      <span>{t("toolbar.adbOpenToolkit")}</span>
+                      <ChevronRight className="h-3.5 w-3.5 text-fg-muted" aria-hidden="true" />
+                    </button>
+                  </div>
+                </div>
+              )}
+            </PopoverPanel>
+          )}
         </div>
 
         {/* Group 3: Primary Search / Filter (Center Focus) */}

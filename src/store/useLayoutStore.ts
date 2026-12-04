@@ -1,6 +1,7 @@
 import { create } from "zustand";
 
 export type SplitDirection = "vertical" | "horizontal";
+export type MobileModalTab = "wifi" | "wireguard" | "devtools";
 
 export interface RulesModalPrefill {
   tab: "local" | "remote";
@@ -16,6 +17,7 @@ interface LayoutState {
   inspectorRatio: number;
   certModalOpen: boolean;
   mobileModalOpen: boolean;
+  mobileModalTab: MobileModalTab;
   upstreamModalOpen: boolean;
   localCaptureModalOpen: boolean;
   sslRulesModalOpen: boolean;
@@ -46,6 +48,8 @@ interface LayoutState {
   setInspectorRatio: (ratio: number) => void;
   setCertModalOpen: (open: boolean) => void;
   setMobileModalOpen: (open: boolean) => void;
+  setMobileModalTab: (tab: MobileModalTab) => void;
+  openMobileModal: (tab?: MobileModalTab) => void;
   setUpstreamModalOpen: (open: boolean) => void;
   setLocalCaptureModalOpen: (open: boolean) => void;
   setSslRulesModalOpen: (open: boolean) => void;
@@ -98,6 +102,7 @@ export const useLayoutStore = create<LayoutState>((set) => ({
   inspectorRatio: 0.46,
   certModalOpen: false,
   mobileModalOpen: false,
+  mobileModalTab: "wifi",
   upstreamModalOpen: false,
   localCaptureModalOpen: false,
   sslRulesModalOpen: false,
@@ -129,6 +134,12 @@ export const useLayoutStore = create<LayoutState>((set) => ({
   setInspectorRatio: (ratio) => set({ inspectorRatio: Math.max(0.22, Math.min(0.75, ratio)) }),
   setCertModalOpen: (open) => set({ certModalOpen: open }),
   setMobileModalOpen: (open) => set({ mobileModalOpen: open }),
+  setMobileModalTab: (tab) => set({ mobileModalTab: tab }),
+  openMobileModal: (tab) =>
+    set((s) => ({
+      mobileModalOpen: true,
+      mobileModalTab: tab ?? s.mobileModalTab,
+    })),
   setUpstreamModalOpen: (open) => set({ upstreamModalOpen: open }),
   setLocalCaptureModalOpen: (open) => set({ localCaptureModalOpen: open }),
   setSslRulesModalOpen: (open) => set({ sslRulesModalOpen: open }),

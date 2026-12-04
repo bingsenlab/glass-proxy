@@ -20,6 +20,7 @@ export interface EngineWsHandlers {
     localCaptureFilter: string;
     wireguardEnabled: boolean;
     wireguardPort: number;
+    wireguardRestoreState: "idle" | "restoring" | "ok" | "failed";
     certPortalPort: number;
     sslRules?: SslRulesConfig;
     rewriteRules?: RewriteRulesConfig;
@@ -35,7 +36,12 @@ export interface EngineWsHandlers {
   onSessionCleared?: (sessionId: string) => void;
   onRecordingChanged?: (recording: boolean) => void;
   onLocalCaptureChanged?: (enabled: boolean, appFilter: string) => void;
-  onWireGuardChanged?: (enabled: boolean, port: number) => void;
+  onWireGuardChanged?: (
+    enabled: boolean,
+    port: number,
+    serverPublicKey?: string,
+    restoreState?: "idle" | "restoring" | "ok" | "failed",
+  ) => void;
   onSslRulesChanged?: (rules: SslRulesConfig) => void;
   onRewriteRulesChanged?: (rules: RewriteRulesConfig) => void;
   onBreakpointsChanged?: (config: BreakpointsConfig) => void;
@@ -133,6 +139,7 @@ export class EngineWsClient {
             localCaptureFilter: msg.local_capture_filter ?? "",
             wireguardEnabled: msg.wireguard_enabled ?? false,
             wireguardPort: msg.wireguard_port ?? 51820,
+            wireguardRestoreState: msg.wireguard_restore_state ?? "idle",
             certPortalPort: msg.cert_portal_port ?? 0,
             sslRules: msg.ssl_rules,
             rewriteRules: msg.rewrite_rules,
@@ -169,7 +176,12 @@ export class EngineWsClient {
           this.handlers.onLocalCaptureChanged?.(msg.enabled, msg.app_filter);
           break;
         case "wireguard.changed":
-          this.handlers.onWireGuardChanged?.(msg.enabled, msg.port);
+          this.handlers.onWireGuardChanged?.(
+            msg.enabled,
+            msg.port,
+            msg.server_public_key,
+            msg.restore_state,
+          );
           break;
         case "ssl_rules.changed":
           this.handlers.onSslRulesChanged?.(msg.ssl_rules);

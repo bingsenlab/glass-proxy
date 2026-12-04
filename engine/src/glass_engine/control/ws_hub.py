@@ -138,6 +138,7 @@ class WsHub:
                 "local_capture_filter": state.get("local_capture_filter", ""),
                 "wireguard_enabled": state.get("wireguard_enabled", False),
                 "wireguard_port": state.get("wireguard_port", 51820),
+                "wireguard_restore_state": state.get("wireguard_restore_state", "idle"),
                 "cert_portal_port": state.get("cert_portal_port", 0),
                 "ssl_rules": state.get("ssl_rules"),
                 "rewrite_rules": state.get("rewrite_rules"),

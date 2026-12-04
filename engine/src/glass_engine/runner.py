@@ -51,9 +51,15 @@ from .storage.reader import StorageReader
 from .storage.writer import StorageWriter
 from .wireguard import (
     DEFAULT_WIREGUARD_PORT,
+    WireGuardKeysError,
     build_wireguard_client_conf,
+    build_wireguard_keys_export,
     build_wireguard_mode_spec,
     ensure_wireguard_keys,
+    ensure_wireguard_keys_strict,
+    install_wireguard_keys,
+    parse_and_validate_wireguard_keys,
+    read_wireguard_key_identity,
 )
 
 logger = logging.getLogger("glass_engine")
@@ -283,7 +289,10 @@ class EngineRunner:
         self.local_capture: bool = False
         self.local_capture_filter: str = ""
         self.wireguard_enabled: bool = False
-        self.wireguard_port: int = DEFAULT_WIREGUARD_PORT
+        self.wireguard_port: int = config.wireguard_port
+        self.wireguard_restore_state: str = "restoring" if config.wireguard_enabled else "idle"
+        self._wg_user_touched: bool = False
+        self._wg_restore_task: asyncio.Task[None] | None = None
         self.control_port: int = 0
         self.max_sessions: int = max(1, int(config.max_sessions))
         self.max_storage_mb: int = max(50, int(config.max_storage_mb))
@@ -414,50 +423,239 @@ class EngineRunner:
                 "app_filter": self.local_capture_filter,
             }
 
+    async def _set_wireguard_locked(
+        self,
+        enabled: bool,
+        port: int | None = None,
+        *,
+        strict_existing_keys: bool = False,
+    ) -> dict[str, Any]:
+        if self._master is None or self._base_mode_obj is None:
+            raise RuntimeError("Proxy engine is not initialized yet")
+
+        target_port = port if port is not None else self.wireguard_port
+        prev_wg = self._wireguard_mode_obj
+        if enabled:
+            spec = build_wireguard_mode_spec(self.wireguard_conf_path, target_port)
+            parsed_mode = mode_specs.ProxyMode.parse(spec)
+            key_loader = ensure_wireguard_keys_strict if strict_existing_keys else ensure_wireguard_keys
+            await asyncio.to_thread(key_loader, self.wireguard_conf_path)
+            self._wireguard_mode_obj = parsed_mode
+        else:
+            self._wireguard_mode_obj = None
+
+        ok, errors = await self._apply_modes(self._compose_active_modes())
+        if not ok:
+            self._wireguard_mode_obj = prev_wg
+            rb_ok, rb_errors = await self._apply_modes(self._compose_active_modes())
+            if not rb_ok:
+                self._wireguard_mode_obj = None
+                self.wireguard_enabled = False
+                errors = [*errors, f"rollback also failed: {' | '.join(rb_errors) or 'unknown error'}"]
+            detail = " | ".join(errors) or f"Failed to start WireGuard server on UDP port {target_port}"
+            raise RuntimeError(detail)
+
+        self.wireguard_enabled = enabled
+        if enabled:
+            self.wireguard_port = target_port
+        self.wireguard_restore_state = "ok" if enabled else "idle"
+        return {
+            "enabled": self.wireguard_enabled,
+            "port": self.wireguard_port,
+            "restore_state": self.wireguard_restore_state,
+        }
+
+    async def _acquire_modes_lock_bounded(self, timeout: float = 8.0) -> None:
+        try:
+            await asyncio.wait_for(self._modes_lock.acquire(), timeout=timeout)
+        except asyncio.TimeoutError as exc:
+            raise WireGuardKeysError(
+                "mode_busy",
+                "Another capture mode operation (such as Local Capture authorization) is still in progress. Wait for it to finish and retry.",
+            ) from exc
+
     async def set_wireguard(self, enabled: bool, port: int | None = None) -> dict[str, Any]:
         """Hot-toggle mitmproxy WireGuard mode for zero-friction iOS/Android/Flutter capture."""
+        self._wg_user_touched = True
+        await self._acquire_modes_lock_bounded()
+        try:
+            return await self._set_wireguard_locked(enabled, port)
+        finally:
+            self._modes_lock.release()
+
+    async def _auto_restore_wireguard(self) -> None:
+        """Restore persisted WireGuard tunnel asynchronously after sidecar `ready`."""
         async with self._modes_lock:
-            if self._master is None or self._base_mode_obj is None:
-                raise RuntimeError("Proxy engine is not initialized yet")
+            if self._wg_user_touched or self._shutdown_requested.is_set():
+                return
+            try:
+                await self._set_wireguard_locked(
+                    True,
+                    self.config.wireguard_port,
+                    strict_existing_keys=True,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Failed to auto-restore WireGuard tunnel on UDP port %s: %s",
+                    self.config.wireguard_port,
+                    exc,
+                )
+                self.wireguard_enabled = False
+                self.wireguard_restore_state = "failed"
+            if self._ws_hub is not None:
+                await self._ws_hub.broadcast_immediate(
+                    {
+                        "type": "wireguard.changed",
+                        "enabled": self.wireguard_enabled,
+                        "port": self.wireguard_port,
+                        "restore_state": self.wireguard_restore_state,
+                    }
+                )
 
-            target_port = port if port is not None else self.wireguard_port
-            prev_wg = self._wireguard_mode_obj
-            if enabled:
-                ensure_wireguard_keys(self.wireguard_conf_path)
-                spec = build_wireguard_mode_spec(self.wireguard_conf_path, target_port)
-                self._wireguard_mode_obj = mode_specs.ProxyMode.parse(spec)
-            else:
-                self._wireguard_mode_obj = None
-
-            ok, errors = await self._apply_modes(self._compose_active_modes())
-            if not ok:
-                self._wireguard_mode_obj = prev_wg
-                rb_ok, rb_errors = await self._apply_modes(self._compose_active_modes())
-                if not rb_ok:
-                    self._wireguard_mode_obj = None
-                    self.wireguard_enabled = False
-                    errors = [*errors, f"rollback also failed: {' | '.join(rb_errors) or 'unknown error'}"]
-                detail = " | ".join(errors) or f"Failed to start WireGuard server on UDP port {target_port}"
-                raise RuntimeError(detail)
-
-            self.wireguard_enabled = enabled
-            if enabled:
-                self.wireguard_port = target_port
+    async def get_wireguard_client_config(self, endpoint_ip: str) -> dict[str, Any]:
+        await self._acquire_modes_lock_bounded()
+        try:
+            info = await asyncio.to_thread(
+                build_wireguard_client_conf,
+                conf_path=self.wireguard_conf_path,
+                endpoint_ip=endpoint_ip,
+                port=self.wireguard_port,
+            )
             return {
+                "enabled": self.wireguard_enabled,
+                **info,
+            }
+        finally:
+            self._modes_lock.release()
+
+    async def get_wireguard_key_identity(self) -> dict[str, str]:
+        await self._acquire_modes_lock_bounded()
+        try:
+            return await asyncio.to_thread(read_wireguard_key_identity, self.wireguard_conf_path)
+        finally:
+            self._modes_lock.release()
+
+    async def export_wireguard_keys(
+        self,
+        *,
+        expected_server_public_key: str | None = None,
+        expected_client_public_key: str | None = None,
+    ) -> tuple[bytes, str]:
+        await self._acquire_modes_lock_bounded()
+        try:
+            return await asyncio.to_thread(
+                build_wireguard_keys_export,
+                self.wireguard_conf_path,
+                expected_server_public_key=expected_server_public_key,
+                expected_client_public_key=expected_client_public_key,
+            )
+        finally:
+            self._modes_lock.release()
+
+    async def validate_wireguard_keys(self, raw: bytes) -> dict[str, Any]:
+        await self._acquire_modes_lock_bounded()
+        try:
+            validated = await asyncio.to_thread(parse_and_validate_wireguard_keys, raw)
+            return {
+                "valid": True,
+                "imported": False,
+                "server_public_key": validated["server_public_key"],
+                "client_public_key": validated["client_public_key"],
                 "enabled": self.wireguard_enabled,
                 "port": self.wireguard_port,
             }
+        finally:
+            self._modes_lock.release()
 
-    def get_wireguard_client_config(self, endpoint_ip: str) -> dict[str, Any]:
-        info = build_wireguard_client_conf(
-            conf_path=self.wireguard_conf_path,
-            endpoint_ip=endpoint_ip,
-            port=self.wireguard_port,
-        )
-        return {
-            "enabled": self.wireguard_enabled,
-            **info,
-        }
+    async def import_wireguard_keys(
+        self,
+        raw: bytes,
+        *,
+        expected_server_public_key: str | None = None,
+        expected_client_public_key: str | None = None,
+    ) -> dict[str, Any]:
+        await self._acquire_modes_lock_bounded()
+        try:
+            validated = await asyncio.to_thread(parse_and_validate_wireguard_keys, raw)
+            if (
+                expected_server_public_key
+                and validated["server_public_key"] != expected_server_public_key.strip()
+            ) or (
+                expected_client_public_key
+                and validated["client_public_key"] != expected_client_public_key.strip()
+            ):
+                raise WireGuardKeysError(
+                    "key_mismatch",
+                    "Imported WireGuard keypair changed between confirmation and commit.",
+                )
+
+            conf_path = self.wireguard_conf_path
+            prev_keys: dict[str, str] | None = None
+            if conf_path.exists():
+                try:
+                    prev_keys = await asyncio.to_thread(
+                        parse_and_validate_wireguard_keys,
+                        conf_path.read_bytes(),
+                    )
+                except Exception:  # noqa: BLE001
+                    prev_keys = None
+
+            meta = await asyncio.to_thread(install_wireguard_keys, conf_path, validated)
+
+            # Hot-reload running WireGuard listener so mitmproxy picks up the imported keypair.
+            if self.wireguard_enabled and self._master is not None and self._base_mode_obj is not None:
+                spec = build_wireguard_mode_spec(conf_path, self.wireguard_port)
+                self._wireguard_mode_obj = None
+                await self._apply_modes(self._compose_active_modes())
+                self._wireguard_mode_obj = mode_specs.ProxyMode.parse(spec)
+                ok, errors = await self._apply_modes(self._compose_active_modes())
+                if not ok:
+                    rollback_errors: list[str] = []
+                    if prev_keys is not None:
+                        try:
+                            await asyncio.to_thread(install_wireguard_keys, conf_path, prev_keys)
+                            self._wireguard_mode_obj = None
+                            await self._apply_modes(self._compose_active_modes())
+                            self._wireguard_mode_obj = mode_specs.ProxyMode.parse(spec)
+                            rb_ok, rb_errs = await self._apply_modes(self._compose_active_modes())
+                            if not rb_ok:
+                                self._wireguard_mode_obj = None
+                                await self._apply_modes(self._compose_active_modes())
+                                self.wireguard_enabled = False
+                                rollback_errors.append(f"rollback restart failed: {' | '.join(rb_errs)}")
+                        except Exception as rb_exc:  # noqa: BLE001
+                            self._wireguard_mode_obj = None
+                            self.wireguard_enabled = False
+                            rollback_errors.append(f"rollback failed: {rb_exc}")
+                    else:
+                        self._wireguard_mode_obj = None
+                        await self._apply_modes(self._compose_active_modes())
+                        self.wireguard_enabled = False
+
+                    if not self.wireguard_enabled and self._ws_hub is not None:
+                        await self._ws_hub.broadcast_immediate(
+                            {
+                                "type": "wireguard.changed",
+                                "enabled": False,
+                                "port": self.wireguard_port,
+                                "restore_state": self.wireguard_restore_state,
+                            }
+                        )
+                    detail = " | ".join([*errors, *rollback_errors]) or (
+                        "Failed to reload WireGuard server with imported keys"
+                    )
+                    raise RuntimeError(detail)
+
+            return {
+                "valid": True,
+                "imported": True,
+                "server_public_key": meta["server_public_key"],
+                "client_public_key": meta["client_public_key"],
+                "enabled": self.wireguard_enabled,
+                "port": self.wireguard_port,
+            }
+        finally:
+            self._modes_lock.release()
 
     async def set_cert_portal(self, enabled: bool) -> dict[str, Any]:
         if enabled:
@@ -948,6 +1146,7 @@ class EngineRunner:
                 "local_capture_filter": self.local_capture_filter,
                 "wireguard_enabled": self.wireguard_enabled,
                 "wireguard_port": self.wireguard_port,
+                "wireguard_restore_state": self.wireguard_restore_state,
                 "cert_portal_port": self.cert_portal_port,
                 "ssl_rules": self.ssl_rules.snapshot(),
                 "rewrite_rules": self.rewrite_rules.snapshot(),
@@ -1065,12 +1264,25 @@ class EngineRunner:
             if on_ready is not None:
                 on_ready(ready_payload)
 
+            if self.config.wireguard_enabled and not self._wg_user_touched:
+                self._wg_restore_task = asyncio.create_task(
+                    self._auto_restore_wireguard(),
+                    name="glass-wireguard-restore",
+                )
+
             try:
                 await master_task
             except asyncio.CancelledError:
                 if not self._shutdown_requested.is_set():
                     raise
         finally:
+            if self._wg_restore_task is not None and not self._wg_restore_task.done():
+                self._wg_restore_task.cancel()
+                try:
+                    await self._wg_restore_task
+                except asyncio.CancelledError:
+                    pass
+            self._wg_restore_task = None
             self._master_task = None
             root_logger.removeHandler(startup_errors)
             # Stop accepting new captures and release any paused breakpoints so shutdown never hangs

@@ -53,6 +53,20 @@ export interface FlowsQueryParams {
   method?: string | null;
 }
 
+export class EngineApiError extends Error {
+  readonly status: number;
+  readonly code?: string;
+  readonly detail?: string;
+
+  constructor(status: number, message: string, code?: string, detail?: string) {
+    super(message);
+    this.name = "EngineApiError";
+    this.status = status;
+    this.code = code;
+    this.detail = detail;
+  }
+}
+
 export class EngineApiClient {
   private readonly baseUrl: string;
   private readonly token: string;
@@ -73,7 +87,23 @@ export class EngineApiClient {
     });
     if (!resp.ok) {
       const text = await resp.text().catch(() => "");
-      throw new Error(`Engine API ${resp.status}: ${text || resp.statusText}`);
+      let code: string | undefined;
+      let detail: string | undefined;
+      if (text) {
+        try {
+          const parsed = JSON.parse(text) as { code?: unknown; error?: unknown };
+          if (typeof parsed.code === "string") code = parsed.code;
+          if (typeof parsed.error === "string") detail = parsed.error;
+        } catch {
+          // Non-JSON error body; keep raw text
+        }
+      }
+      throw new EngineApiError(
+        resp.status,
+        `Engine API ${resp.status}: ${text || resp.statusText}`,
+        code,
+        detail,
+      );
     }
     return (await resp.json()) as T;
   }

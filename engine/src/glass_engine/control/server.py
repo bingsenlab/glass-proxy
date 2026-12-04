@@ -17,7 +17,15 @@ from .ws_hub import WsHub
 class ControlServer:
     """Loopback-only HTTP + WebSocket server sharing mitmproxy's asyncio event loop."""
 
-    _HOST_ONLY_PATHS = frozenset({"/api/v1/cert/export", "/api/v1/cert/import"})
+    _HOST_ONLY_PATHS = frozenset(
+        {
+            "/api/v1/cert/export",
+            "/api/v1/cert/import",
+            "/api/v1/wireguard/keys/identity",
+            "/api/v1/wireguard/keys/export",
+            "/api/v1/wireguard/keys/import",
+        }
+    )
 
     def __init__(
         self,

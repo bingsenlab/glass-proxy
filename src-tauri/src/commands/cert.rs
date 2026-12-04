@@ -53,13 +53,13 @@ pub struct ImportCaBundleResult {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ConfirmLocale {
+pub(crate) enum ConfirmLocale {
     En,
     ZhCn,
 }
 
 impl ConfirmLocale {
-    fn parse(raw: Option<&str>) -> Self {
+    pub(crate) fn parse(raw: Option<&str>) -> Self {
         match raw.map(str::trim) {
             Some("zh-CN" | "zh" | "zh-Hans") => Self::ZhCn,
             _ => Self::En,
@@ -68,7 +68,7 @@ impl ConfirmLocale {
 }
 
 #[cfg(target_os = "macos")]
-mod native_ui {
+pub(crate) mod native_ui {
     use std::ffi::{c_char, c_void, CStr};
     use std::path::PathBuf;
     use std::ptr;
@@ -409,12 +409,24 @@ mod native_ui {
         title: &str,
         message: &str,
     ) -> Result<Option<PathBuf>, AppError> {
+        pick_file(app, title, message, "CA Certificate", &["p12", "pfx", "pem"]).await
+    }
+
+    pub async fn pick_file(
+        app: &AppHandle,
+        title: &str,
+        message: &str,
+        _filter_label: &str,
+        extensions: &[&str],
+    ) -> Result<Option<PathBuf>, AppError> {
         let title_owned = title.to_string();
         let message_owned = message.to_string();
+        let exts_owned: Vec<String> = extensions.iter().map(|s| (*s).to_string()).collect();
         let (tx, rx) = tokio::sync::oneshot::channel::<Result<Option<PathBuf>, AppError>>();
 
         app.run_on_main_thread(move || {
-            let res = pick_ca_file_on_main_thread(&title_owned, &message_owned);
+            let ext_refs: Vec<&str> = exts_owned.iter().map(String::as_str).collect();
+            let res = pick_file_on_main_thread(&title_owned, &message_owned, &ext_refs);
             let _ = tx.send(res);
         })
         .map_err(|e| AppError::Platform(format!("Failed to schedule native file picker: {e}")))?;
@@ -424,16 +436,19 @@ mod native_ui {
         })?
     }
 
-    fn pick_ca_file_on_main_thread(
+    fn pick_file_on_main_thread(
         title: &str,
         message: &str,
+        extensions: &[&str],
     ) -> Result<Option<PathBuf>, AppError> {
         let cf_title = CfOwned::string(title)?;
         let cf_message = CfOwned::string(message)?;
-        let ext_p12 = CfOwned::string("p12")?;
-        let ext_pfx = CfOwned::string("pfx")?;
-        let ext_pem = CfOwned::string("pem")?;
-        let allowed = CfOwned::array(&[&ext_p12, &ext_pfx, &ext_pem])?;
+        let cf_exts: Vec<CfOwned> = extensions
+            .iter()
+            .map(|e| CfOwned::string(e))
+            .collect::<Result<Vec<_>, _>>()?;
+        let ext_refs: Vec<&CfOwned> = cf_exts.iter().collect();
+        let allowed = CfOwned::array(&ext_refs)?;
 
         unsafe {
             let pool = objc_autoreleasePoolPush();
@@ -509,7 +524,7 @@ mod native_ui {
 }
 
 #[cfg(target_os = "windows")]
-mod native_ui {
+pub(crate) mod native_ui {
     use std::ffi::OsStr;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::path::PathBuf;
@@ -561,18 +576,30 @@ mod native_ui {
     }
 
     pub async fn pick_ca_file(
+        app: &AppHandle,
+        title: &str,
+        message: &str,
+    ) -> Result<Option<PathBuf>, AppError> {
+        pick_file(app, title, message, "CA Certificate", &["p12", "pfx", "pem"]).await
+    }
+
+    pub async fn pick_file(
         _app: &AppHandle,
         title: &str,
         _message: &str,
+        filter_label: &str,
+        extensions: &[&str],
     ) -> Result<Option<PathBuf>, AppError> {
         let title_owned = title.to_string();
+        let patterns: String = extensions
+            .iter()
+            .map(|e| format!("*.{e}"))
+            .collect::<Vec<_>>()
+            .join(";");
+        let filter_str = format!("{filter_label} ({patterns})\0{patterns}\0All Files (*.*)\0*.*\0\0");
         tokio::task::spawn_blocking(move || {
             let mut file_buf = vec![0u16; 32768];
-            let filter: Vec<u16> = OsStr::new(
-                "CA Certificate (*.p12;*.pfx;*.pem)\0*.p12;*.pfx;*.pem\0All Files (*.*)\0*.*\0\0",
-            )
-            .encode_wide()
-            .collect();
+            let filter: Vec<u16> = OsStr::new(&filter_str).encode_wide().collect();
             let wide_title = to_wide(&title_owned);
             let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
             ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
@@ -805,7 +832,7 @@ mod native_ui {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-mod native_ui {
+pub(crate) mod native_ui {
     use std::path::PathBuf;
     use std::process::Command;
 
@@ -850,18 +877,34 @@ mod native_ui {
     }
 
     pub async fn pick_ca_file(
+        app: &AppHandle,
+        title: &str,
+        message: &str,
+    ) -> Result<Option<PathBuf>, AppError> {
+        pick_file(app, title, message, "CA Certificates", &["p12", "pfx", "pem"]).await
+    }
+
+    pub async fn pick_file(
         _app: &AppHandle,
         title: &str,
         _message: &str,
+        filter_label: &str,
+        extensions: &[&str],
     ) -> Result<Option<PathBuf>, AppError> {
         let title_owned = title.to_string();
+        let glob_list = extensions
+            .iter()
+            .map(|e| format!("*.{e}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let zenity_filter = format!("--file-filter={filter_label} | {glob_list}");
         tokio::task::spawn_blocking(move || {
             if let Ok(out) = Command::new("zenity")
                 .args([
                     "--file-selection",
                     "--title",
                     &title_owned,
-                    "--file-filter=CA Certificates | *.p12 *.pfx *.pem",
+                    &zenity_filter,
                 ])
                 .output()
             {
@@ -878,7 +921,7 @@ mod native_ui {
                     &title_owned,
                     "--getopenfilename",
                     ".",
-                    "*.p12 *.pfx *.pem",
+                    &glob_list,
                 ])
                 .output()
             {
@@ -941,7 +984,7 @@ mod native_ui {
     }
 }
 
-fn sanitize_dialog_text(raw: &str, max_chars: usize) -> String {
+pub(crate) fn sanitize_dialog_text(raw: &str, max_chars: usize) -> String {
     let cleaned: String = raw
         .chars()
         .filter(|c| !c.is_control())
@@ -1076,7 +1119,7 @@ fn build_import_confirm_prompt(
     }
 }
 
-fn ensure_confirmed(approved: bool, cancel_msg: &str) -> Result<(), AppError> {
+pub(crate) fn ensure_confirmed(approved: bool, cancel_msg: &str) -> Result<(), AppError> {
     if !approved {
         return Err(AppError::cert_coded("user_cancelled", cancel_msg));
     }
@@ -1104,7 +1147,18 @@ fn validate_export_password(password: &str) -> Result<(), AppError> {
     Ok(())
 }
 
-fn read_bounded_ca_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, AppError> {
+pub(crate) fn read_bounded_file(
+    path: &Path,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>, AppError> {
+    let meta = fs::metadata(path)?;
+    if !meta.file_type().is_file() {
+        return Err(AppError::cert_coded(
+            "invalid_format",
+            format!("Selected {label} is not a regular file."),
+        ));
+    }
     let file = File::open(path)?;
     let mut limited = file.take((max_bytes as u64).saturating_add(1));
     let mut buf = Vec::with_capacity(8192);
@@ -1112,19 +1166,25 @@ fn read_bounded_ca_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, AppErr
     if buf.is_empty() {
         return Err(AppError::cert_coded(
             "invalid_format",
-            "Selected certificate file is empty.",
+            format!("Selected {label} is empty."),
         ));
     }
     if buf.len() > max_bytes {
+        let limit_desc = if max_bytes >= 1024 * 1024 {
+            format!("{} MiB", max_bytes / (1024 * 1024))
+        } else {
+            format!("{} KiB", max_bytes / 1024)
+        };
         return Err(AppError::cert_coded(
             "file_too_large",
-            format!(
-                "Certificate file exceeds the {} MiB size limit.",
-                max_bytes / (1024 * 1024)
-            ),
+            format!("Selected {label} exceeds the {limit_desc} size limit."),
         ));
     }
     Ok(buf)
+}
+
+fn read_bounded_ca_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, AppError> {
+    read_bounded_file(path, max_bytes, "certificate file")
 }
 
 fn generate_multipart_boundary() -> String {
@@ -1216,7 +1276,7 @@ fn build_import_multipart_body(boundary: &str, fields: &MultipartImportFields<'_
     body
 }
 
-fn parse_engine_error_response(status: reqwest::StatusCode, body_text: &str) -> AppError {
+pub(crate) fn parse_engine_error_response(status: reqwest::StatusCode, body_text: &str) -> AppError {
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(body_text) {
         let msg = val
             .get("error")
@@ -1245,7 +1305,7 @@ fn parse_engine_error_response(status: reqwest::StatusCode, body_text: &str) -> 
     AppError::Cert(fallback)
 }
 
-fn build_control_endpoint(base_url: &str, segments: &[&str]) -> Result<Url, AppError> {
+pub(crate) fn build_control_endpoint(base_url: &str, segments: &[&str]) -> Result<Url, AppError> {
     let mut url = Url::parse(base_url)
         .map_err(|e| AppError::Config(format!("Invalid engine control URL: {e}")))?;
     url.path_segments_mut()

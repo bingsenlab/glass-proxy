@@ -2,6 +2,7 @@ import { act, StrictMode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Collapsible, TabPanel, Tabs, type TabOption } from "../MotionPrimitives";
+import { PopoverPanel } from "../PopoverPanel";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -435,6 +436,260 @@ describe("MotionPrimitives", () => {
         );
       });
       expect(container.firstElementChild?.className).toContain("gp-tab-panel-fade");
+    });
+  });
+
+  describe("PopoverPanel fallback (non-Popover WebView)", () => {
+    it("automatically toggles open via triggerRef click (without custom onClick) and dismisses on outside click and Escape when native Popover API is absent", () => {
+      act(() => {
+        root.render(
+          <div>
+            <PopoverPanel
+              id="adb-fallback-pop"
+              renderTrigger={({ popoverId, open, triggerRef }) => (
+                <button
+                  ref={triggerRef}
+                  type="button"
+                  popoverTarget={popoverId}
+                  aria-expanded={open}
+                >
+                  ADB Devices
+                </button>
+              )}
+            >
+              {({ close }) => (
+                <div>
+                  <span>USB Actions</span>
+                  <button type="button" data-testid="first-panel-btn">
+                    Refresh
+                  </button>
+                  <button type="button" data-testid="last-panel-btn" onClick={close}>
+                    Close
+                  </button>
+                </div>
+              )}
+            </PopoverPanel>
+            <button type="button" tabIndex={-1} data-testid="roving-toolbar-btn">
+              Roving Hidden Tab Stop
+            </button>
+            <button type="button" data-testid="after-trigger-btn">
+              Settings
+            </button>
+          </div>,
+        );
+      });
+
+      const trigger = container.querySelector<HTMLButtonElement>("button")!;
+      const afterTriggerBtn = container.querySelector<HTMLButtonElement>(
+        '[data-testid="after-trigger-btn"]',
+      )!;
+      const panel = document.getElementById("adb-fallback-pop") as HTMLDivElement;
+      expect(panel).not.toBeNull();
+      // Fallback popovers portal to document.body so viewport-fixed positioning is never offset
+      // or clipped by ancestor `container-type: inline-size` + `overflow-hidden` shells.
+      expect(panel.parentElement).toBe(document.body);
+      expect(trigger.getAttribute("aria-expanded")).toBe("false");
+      expect(panel.hidden).toBe(true);
+      expect(panel.getAttribute("data-fallback-open")).toBe("false");
+
+      // Click opens fallback panel
+      act(() => {
+        trigger.click();
+      });
+      expect(trigger.getAttribute("aria-expanded")).toBe("true");
+      expect(panel.hidden).toBe(false);
+      expect(panel.getAttribute("data-fallback-open")).toBe("true");
+
+      // Escape dismisses fallback panel
+      act(() => {
+        document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      });
+      expect(trigger.getAttribute("aria-expanded")).toBe("false");
+      expect(panel.hidden).toBe(true);
+
+      // Re-open via mouse click (detail: 1), then pressing Tab from trigger enters first panel button!
+      act(() => {
+        trigger.focus();
+        trigger.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 }));
+      });
+      expect(panel.hidden).toBe(false);
+      const firstBtn = panel.querySelector<HTMLButtonElement>('[data-testid="first-panel-btn"]')!;
+      const closeBtn = panel.querySelector<HTMLButtonElement>('[data-testid="last-panel-btn"]')!;
+      act(() => {
+        document.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true }));
+      });
+      expect(document.activeElement).toBe(firstBtn);
+
+      // Shift+Tab from first panel button returns focus to trigger (not end of document.body).
+      act(() => {
+        document.dispatchEvent(
+          new KeyboardEvent("keydown", { key: "Tab", shiftKey: true, bubbles: true }),
+        );
+      });
+      expect(document.activeElement).toBe(trigger);
+      expect(panel.hidden).toBe(false);
+
+      // Tab from last panel button closes popover and moves focus to the button after trigger.
+      act(() => {
+        closeBtn.focus();
+        document.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true }));
+      });
+      expect(panel.hidden).toBe(true);
+      expect(document.activeElement).toBe(afterTriggerBtn);
+
+      // Re-open, then closing from inside the panel returns focus to the trigger button.
+      act(() => {
+        trigger.click();
+      });
+      expect(panel.hidden).toBe(false);
+      act(() => {
+        closeBtn.focus();
+        closeBtn.click();
+      });
+      expect(panel.hidden).toBe(true);
+      expect(document.activeElement).toBe(trigger);
+
+      // Re-open, then click outside dismisses fallback panel
+      act(() => {
+        trigger.click();
+      });
+      expect(panel.hidden).toBe(false);
+      act(() => {
+        document.body.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+      });
+      expect(panel.hidden).toBe(true);
+    });
+
+    it("auto-dismisses the previous fallback PopoverPanel when opening a sibling via keyboard", () => {
+      act(() => {
+        root.render(
+          <div>
+            <PopoverPanel
+              id="fallback-pop-a"
+              renderTrigger={({ popoverId, open, triggerRef }) => (
+                <button
+                  ref={triggerRef}
+                  type="button"
+                  data-testid="trigger-a"
+                  popoverTarget={popoverId}
+                  aria-expanded={open}
+                >
+                  Panel A
+                </button>
+              )}
+            >
+              {() => (
+                <button type="button" data-testid="btn-a">
+                  Action A
+                </button>
+              )}
+            </PopoverPanel>
+            <PopoverPanel
+              id="fallback-pop-b"
+              renderTrigger={({ popoverId, open, triggerRef }) => (
+                <button
+                  ref={triggerRef}
+                  type="button"
+                  data-testid="trigger-b"
+                  popoverTarget={popoverId}
+                  aria-expanded={open}
+                >
+                  Panel B
+                </button>
+              )}
+            >
+              {() => (
+                <button type="button" data-testid="btn-b">
+                  Action B
+                </button>
+              )}
+            </PopoverPanel>
+          </div>,
+        );
+      });
+
+      const triggerA = container.querySelector<HTMLButtonElement>('[data-testid="trigger-a"]')!;
+      const triggerB = container.querySelector<HTMLButtonElement>('[data-testid="trigger-b"]')!;
+      const panelA = document.getElementById("fallback-pop-a") as HTMLDivElement;
+      const panelB = document.getElementById("fallback-pop-b") as HTMLDivElement;
+
+      // Keyboard open Panel A (detail: 0 simulates Enter/Space without any mousedown)
+      act(() => {
+        triggerA.focus();
+        triggerA.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 0 }));
+      });
+      expect(panelA.hidden).toBe(false);
+      expect(panelB.hidden).toBe(true);
+
+      // Move keyboard focus to Trigger B and open Panel B via keyboard (no mousedown!)
+      act(() => {
+        triggerB.focus();
+        triggerB.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 0 }));
+      });
+      expect(panelA.hidden).toBe(true);
+      expect(triggerA.getAttribute("aria-expanded")).toBe("false");
+      expect(panelB.hidden).toBe(false);
+      expect(triggerB.getAttribute("aria-expanded")).toBe("true");
+
+      // Escape closes ONLY Panel B and returns focus to Trigger B (not Trigger A).
+      act(() => {
+        document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      });
+      expect(panelB.hidden).toBe(true);
+      expect(document.activeElement).toBe(triggerB);
+
+      // Re-open Panel B via ArrowDown while Panel A is open via ArrowDown
+      act(() => {
+        triggerA.focus();
+        triggerA.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+      });
+      expect(panelA.hidden).toBe(false);
+      act(() => {
+        triggerB.focus();
+        triggerB.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+      });
+      expect(panelA.hidden).toBe(true);
+      expect(panelB.hidden).toBe(false);
+    });
+
+    it("stops double-click events inside fallback PopoverPanel from bubbling to a parent titlebar", () => {
+      const onTitlebarDoubleClick = vi.fn();
+      act(() => {
+        root.render(
+          <header onDoubleClick={onTitlebarDoubleClick}>
+            <PopoverPanel
+              id="fallback-dblclick-pop"
+              renderTrigger={({ popoverId, open, triggerRef, toggle }) => (
+                <button
+                  ref={triggerRef}
+                  type="button"
+                  data-testid="dbl-trigger"
+                  aria-controls={popoverId}
+                  aria-expanded={open}
+                  onClick={toggle}
+                >
+                  Devices
+                </button>
+              )}
+            >
+              {() => <span data-testid="dbl-text">Pixel 8 Pro</span>}
+            </PopoverPanel>
+          </header>,
+        );
+      });
+
+      const trigger = container.querySelector<HTMLButtonElement>('[data-testid="dbl-trigger"]')!;
+      act(() => {
+        trigger.click();
+      });
+
+      const textEl = document.querySelector<HTMLSpanElement>('[data-testid="dbl-text"]')!;
+      expect(textEl).toBeTruthy();
+      expect(textEl.closest("[data-popover-panel]")).not.toBeNull();
+      act(() => {
+        textEl.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+      });
+      expect(onTitlebarDoubleClick).not.toHaveBeenCalled();
     });
   });
 });

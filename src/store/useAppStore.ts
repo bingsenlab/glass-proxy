@@ -4,21 +4,32 @@ import { clearDetailCache } from "@/hooks/useFlowDetail";
 import { EngineApiClient } from "@/services/engineApi";
 import { EngineWsClient } from "@/services/engineWs";
 import {
+  adbConnectUsbProxy as ipcAdbConnectUsbProxy,
+  adbDisconnectDevice as ipcAdbDisconnectDevice,
+  adbInstallCaCert as ipcAdbInstallCaCert,
+  adbRestoreProxy as ipcAdbRestoreProxy,
+  adbSetProxy as ipcAdbSetProxy,
+  adbToggleReverse as ipcAdbToggleReverse,
   exportCaBundle as ipcExportCaBundle,
+  exportWireGuardKeys as ipcExportWireGuardKeys,
   getAppSettings,
   getCaCertStatus,
   getEngineConnection,
   getNetworkInterfaces,
   getSystemProxyStatus,
   importCaBundle as ipcImportCaBundle,
+  importWireGuardKeys as ipcImportWireGuardKeys,
   installCaCert,
   isTauriRuntime,
+  listAdbDevices as ipcListAdbDevices,
   restartEngine,
   revealCaCert,
+  setWireGuardState as ipcSetWireGuardState,
   toggleSystemProxy,
   updateAppSettings as ipcUpdateAppSettings,
 } from "@/services/tauriBridge";
 import type {
+  AdbDeviceList,
   AppSettings,
   BreakpointModifications,
   BreakpointsConfig,
@@ -28,8 +39,10 @@ import type {
   EngineConnectionInfo,
   EngineCrashInfo,
   ExportCaBundleResult,
+  ExportWireGuardKeysResult,
   HostMappingConfig,
   ImportCaBundleResult,
+  ImportWireGuardKeysResult,
   LanInterface,
   NetworkProfileConfig,
   PausedBreakpointSummary,
@@ -73,6 +86,8 @@ interface AppStoreState {
   localCaptureFilter: string;
   wireguardEnabled: boolean;
   wireguardPort: number;
+  wireguardRestoreState: "idle" | "restoring" | "ok" | "failed";
+  wireguardKeysVersion: number;
   certPortalPort: number;
   sslRules: SslRulesConfig | null;
   rewriteRules: RewriteRulesConfig | null;
@@ -88,9 +103,12 @@ interface AppStoreState {
   systemProxy: SystemProxyStatus | null;
   caCert: CaCertStatus | null;
   lanInterfaces: LanInterface[];
+  adbDevices: AdbDeviceList | null;
   busyProxy: boolean;
   busyLocalCapture: boolean;
   busyWireguard: boolean;
+  busyWgKeyTransfer: boolean;
+  busyAdbSerial: string | null;
   busyCert: boolean;
   busyCertTransfer: boolean;
   busyEngine: boolean;
@@ -103,6 +121,18 @@ interface AppStoreState {
   toggleRecording: () => Promise<void>;
   setLocalCapture: (enabled: boolean, appFilter?: string) => Promise<boolean>;
   setWireGuard: (enabled: boolean, port?: number) => Promise<boolean>;
+  disableWireGuardAutoStart: () => Promise<void>;
+  exportWgKeys: () => Promise<ExportWireGuardKeysResult | null>;
+  importWgKeys: () => Promise<ImportWireGuardKeysResult | null>;
+  refreshAdbDevices: (options?: { passive?: boolean }) => Promise<AdbDeviceList | null>;
+  setAdbAutoReverse: (enabled: boolean) => Promise<void>;
+  adbToggleDeviceReverse: (serial: string, enable: boolean) => Promise<void>;
+  adbSetUsbCapture: (serial: string, hasReverse: boolean) => Promise<void>;
+  adbSetLanProxy: (serial: string, ip: string) => Promise<void>;
+  adbRestoreProxy: (serial: string) => Promise<void>;
+  adbClearProxy: (serial: string) => Promise<void>;
+  adbDisconnect: (serial: string) => Promise<void>;
+  adbPushCaCert: (serial: string) => Promise<void>;
   setCertPortal: (enabled: boolean, targetApi?: EngineApiClient | null) => Promise<number>;
   switchToLocalCaptureFromConflict: () => Promise<void>;
   updateSslRules: (config: SslRulesConfig) => Promise<boolean>;
@@ -168,6 +198,43 @@ let inflightBootstrap: Promise<void> | null = null;
 let crashListenerRegistered = false;
 let toastSeq = 1;
 let caStatusSeq = 0;
+let appSettingsSeq = 0;
+let wireguardStateSeq = 0;
+let adbRefreshSeq = 0;
+function mergeAdbDeviceList(
+  existing: AdbDeviceList | null,
+  incoming: AdbDeviceList,
+): AdbDeviceList | null {
+  if (incoming.probeSkipped && existing !== null) {
+    return null;
+  }
+  if (incoming.availabilityUnverified && existing !== null && existing.available === false) {
+    return null;
+  }
+  if (existing === null) {
+    return incoming;
+  }
+  return {
+    ...incoming,
+    devices: incoming.devices.map((dev) => {
+      if (!dev.proxyUnknown) {
+        return { ...dev, lastKnownProxy: null };
+      }
+      const prev = existing.devices.find(
+        (p) => p.serial === dev.serial && p.state === "device",
+      );
+      const lastKnownProxy = prev
+        ? !prev.proxyUnknown
+          ? prev.currentProxy
+          : (prev.lastKnownProxy ?? null)
+        : null;
+      return { ...dev, currentProxy: null, lastKnownProxy };
+    }),
+  };
+}
+
+let inflightPassiveAdbRefresh: Promise<AdbDeviceList | null> | null = null;
+let inflightExplicitAdbRefresh: Promise<AdbDeviceList | null> | null = null;
 let certPortalDesired = false;
 let certPortalOpSeq = 0;
 let certPortalQueue: Promise<void> = Promise.resolve();
@@ -252,7 +319,21 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     }
 
     const api = new EngineApiClient(conn);
-    set({ connection: conn, api, bootError: null, certPortalPort: 0 });
+    set((prev) => ({
+      connection: conn,
+      api,
+      bootError: null,
+      certPortalPort: 0,
+      // Clear stale crash state from an older generation once a newer live engine attaches
+      // (e.g. recovered via Settings port change, LAN toggle, or upstream switch).
+      engineCrash:
+        prev.engineCrash &&
+        conn.generation !== undefined &&
+        prev.engineCrash.generation !== undefined &&
+        prev.engineCrash.generation >= conn.generation
+          ? prev.engineCrash
+          : null,
+    }));
 
     const ws = new EngineWsClient(conn, {
       onConnected: ({
@@ -263,6 +344,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         localCaptureFilter,
         wireguardEnabled,
         wireguardPort,
+        wireguardRestoreState,
         certPortalPort,
         sslRules,
         rewriteRules,
@@ -278,6 +360,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         if (sessionChanged) {
           resetSessionLocalState();
         }
+        ++wireguardStateSeq;
         set((prev) => ({
           wsConnected: true,
           recording,
@@ -285,6 +368,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           localCaptureFilter,
           wireguardEnabled,
           wireguardPort,
+          wireguardRestoreState,
           connection: prev.connection ? { ...prev.connection, sessionId } : prev.connection,
           // Never let a stale auth_ok (cert_portal_port: 0) clobber an active CertPortal startup
           certPortalPort:
@@ -340,9 +424,17 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         if (activeWsClient !== ws) return;
         set({ localCapture: enabled, localCaptureFilter: appFilter });
       },
-      onWireGuardChanged: (enabled, port) => {
+      onWireGuardChanged: (enabled, port, serverPublicKey, restoreState) => {
         if (activeWsClient !== ws) return;
-        set({ wireguardEnabled: enabled, wireguardPort: port });
+        ++wireguardStateSeq;
+        set((prev) => ({
+          wireguardEnabled: enabled,
+          wireguardPort: port,
+          wireguardRestoreState: restoreState ?? (enabled ? "ok" : prev.wireguardRestoreState),
+          wireguardKeysVersion: serverPublicKey
+            ? prev.wireguardKeysVersion + 1
+            : prev.wireguardKeysVersion,
+        }));
       },
       onSslRulesChanged: (sslRules) => {
         if (activeWsClient !== ws) return;
@@ -500,6 +592,8 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     localCaptureFilter: "",
     wireguardEnabled: false,
     wireguardPort: 51820,
+    wireguardRestoreState: "idle",
+    wireguardKeysVersion: 0,
     certPortalPort: 0,
     sslRules: null,
     rewriteRules: null,
@@ -515,9 +609,12 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     systemProxy: null,
     caCert: null,
     lanInterfaces: [],
+    adbDevices: null,
     busyProxy: false,
     busyLocalCapture: false,
     busyWireguard: false,
+    busyWgKeyTransfer: false,
+    busyAdbSerial: null,
     busyCert: false,
     busyCertTransfer: false,
     busyEngine: false,
@@ -561,11 +658,18 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           if (!crashListenerRegistered) {
             crashListenerRegistered = true;
             void listen<EngineCrashInfo>("engine-crashed", (event) => {
+              const liveGen = get().connection?.generation;
+              if (liveGen && event.payload.generation && event.payload.generation < liveGen) {
+                // Ignore strictly older sidecar crash events after a newer engine generation is attached
+                return;
+              }
               get().shutdownWs();
+              ++wireguardStateSeq;
               set({
                 wsConnected: false,
                 localCapture: false,
                 wireguardEnabled: false,
+                wireguardRestoreState: "idle",
                 certPortalPort: 0,
                 engineCrash: event.payload,
               });
@@ -621,6 +725,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     refreshPlatformState: async () => {
       if (!isTauriRuntime()) return;
       const certSeq = ++caStatusSeq;
+      const settingsSeq = ++appSettingsSeq;
       const [proxyRes, certRes, netRes, settingsRes] = await Promise.allSettled([
         getSystemProxyStatus(),
         getCaCertStatus(),
@@ -634,7 +739,10 @@ export const useAppStore = create<AppStoreState>((set, get) => {
             ? certRes.value
             : get().caCert,
         lanInterfaces: netRes.status === "fulfilled" ? netRes.value : get().lanInterfaces,
-        appSettings: settingsRes.status === "fulfilled" ? settingsRes.value : get().appSettings,
+        appSettings:
+          settingsRes.status === "fulfilled" && settingsSeq === appSettingsSeq
+            ? settingsRes.value
+            : get().appSettings,
       });
     },
 
@@ -718,12 +826,50 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     setWireGuard: async (enabled, port) => {
       const { api, busyWireguard } = get();
       if (!api || busyWireguard) return false;
+      ++wireguardStateSeq;
       set({ busyWireguard: true });
       try {
+        if (isTauriRuntime()) {
+          // Toggle live WireGuard + persist startup preference atomically under host lifecycle locks
+          const res = await ipcSetWireGuardState(enabled, port);
+          ++appSettingsSeq;
+          ++wireguardStateSeq;
+          set({
+            wireguardEnabled: res.enabled,
+            wireguardPort: res.port,
+            wireguardRestoreState: res.enabled ? "ok" : "idle",
+            appSettings: res.settings,
+            busyWireguard: false,
+          });
+          if (res.preferenceError) {
+            get().showToast(
+              "error",
+              res.enabled
+                ? tr("toast.wgStartedPrefFailed", {
+                    port: res.port,
+                    error: res.preferenceError,
+                  })
+                : tr("toast.wgStoppedPrefFailed", {
+                    error: res.preferenceError,
+                  }),
+            );
+            return true;
+          }
+          get().showToast(
+            res.enabled ? "success" : "info",
+            res.enabled
+              ? tr("toast.wgStarted", { port: res.port })
+              : tr("toast.wgStopped"),
+          );
+          return true;
+        }
+
         const res = await api.setWireGuard(enabled, port);
+        ++wireguardStateSeq;
         set({
           wireguardEnabled: res.enabled,
           wireguardPort: res.port,
+          wireguardRestoreState: res.enabled ? "ok" : "idle",
           busyWireguard: false,
         });
         get().showToast(
@@ -736,7 +882,368 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       } catch (err) {
         set({ busyWireguard: false });
         get().showToast("error", extractErrorMessage(err));
+        // If the backend reconciled persisted preferences from `/health` after a dropped/timed-out
+        // HTTP response or failed disable rollback, immediately resync both saved settings and live
+        // engine WireGuard status — guarded by BOTH `appSettingsSeq` AND `wireguardStateSeq` so a
+        // slow error-path snapshot can NEVER overwrite a newer retry or WS update!
+        const settingsSeq = ++appSettingsSeq;
+        const wgSeq = ++wireguardStateSeq;
+        void Promise.allSettled([
+          isTauriRuntime() ? getAppSettings() : Promise.resolve(null),
+          api.getHealth(),
+        ]).then(([settingsRes, healthRes]) => {
+          const patch: Partial<AppStoreState> = {};
+          if (
+            settingsRes.status === "fulfilled" &&
+            settingsRes.value !== null &&
+            settingsSeq === appSettingsSeq
+          ) {
+            patch.appSettings = settingsRes.value;
+          }
+          if (
+            healthRes.status === "fulfilled" &&
+            wgSeq === wireguardStateSeq &&
+            get().api === api
+          ) {
+            patch.wireguardEnabled = Boolean(healthRes.value.wireguard_enabled);
+            if (healthRes.value.wireguard_port) {
+              patch.wireguardPort = healthRes.value.wireguard_port;
+            }
+            if (healthRes.value.wireguard_restore_state) {
+              patch.wireguardRestoreState = healthRes.value.wireguard_restore_state;
+            }
+          }
+          if (Object.keys(patch).length > 0) {
+            set(patch);
+          }
+        });
         return false;
+      }
+    },
+
+    disableWireGuardAutoStart: async () => {
+      if (!isTauriRuntime() || get().busyWireguard) return;
+      set({ busyWireguard: true });
+      try {
+        const saved = await ipcUpdateAppSettings({ wireguardEnabled: false });
+        ++appSettingsSeq;
+        set({ appSettings: saved.settings, busyWireguard: false });
+        get().showToast("info", tr("mobile.wgAutoStartDisabledToast"));
+      } catch (err) {
+        set({ busyWireguard: false });
+        get().showToast("error", extractErrorMessage(err));
+      }
+    },
+
+    exportWgKeys: async () => {
+      if (!isTauriRuntime() || get().busyWgKeyTransfer) return null;
+      set({ busyWgKeyTransfer: true });
+      try {
+        const locale = usePreferencesStore.getState().locale;
+        const result = await ipcExportWireGuardKeys(locale);
+        get().showToast(
+          result.restrictedPermissions ? "success" : "info",
+          result.restrictedPermissions
+            ? tr("mobile.wgKeysExportedToast", { filename: result.filename })
+            : tr("mobile.wgKeysExportedUnrestrictedToast", { filename: result.filename }),
+        );
+        return result;
+      } catch (err) {
+        if (extractErrorCode(err) !== "user_cancelled") {
+          get().showToast("error", extractErrorMessage(err));
+        }
+        return null;
+      } finally {
+        set({ busyWgKeyTransfer: false });
+      }
+    },
+
+    importWgKeys: async () => {
+      if (!isTauriRuntime() || get().busyWgKeyTransfer) return null;
+      set({ busyWgKeyTransfer: true });
+      try {
+        const locale = usePreferencesStore.getState().locale;
+        const result = await ipcImportWireGuardKeys(locale);
+        ++wireguardStateSeq;
+        set((prev) => ({
+          wireguardEnabled: result.enabled,
+          wireguardPort: result.port,
+          wireguardKeysVersion: prev.wireguardKeysVersion + 1,
+        }));
+        get().showToast("success", tr("mobile.wgKeysImportedToast"));
+        return result;
+      } catch (err) {
+        if (extractErrorCode(err) !== "user_cancelled") {
+          get().showToast("error", extractErrorMessage(err));
+        }
+        return null;
+      } finally {
+        set({ busyWgKeyTransfer: false });
+      }
+    },
+
+    refreshAdbDevices: async (options) => {
+      if (!isTauriRuntime()) return null;
+      const passive = Boolean(options?.passive);
+      // Coalesce passive polls onto any active explicit or passive refresh; coalesce duplicate
+      // explicit clicks onto an active explicit refresh; NEVER await an in-flight passive poll
+      // before dispatching an explicit manual refresh so Rust's `enter_poll_cancel()` preempts
+      // the passive poll immediately!
+      if (passive) {
+        if (inflightExplicitAdbRefresh) return inflightExplicitAdbRefresh;
+        if (inflightPassiveAdbRefresh) return inflightPassiveAdbRefresh;
+      } else if (inflightExplicitAdbRefresh) {
+        return inflightExplicitAdbRefresh;
+      }
+
+      const reqSeq = ++adbRefreshSeq;
+      const task = ipcListAdbDevices(passive)
+        .then((list) => {
+          // Drop stale results if a newer explicit refresh or ADB mutation has already started.
+          if (reqSeq !== adbRefreshSeq) {
+            return get().adbDevices;
+          }
+          const existing = get().adbDevices;
+          const mergedList = mergeAdbDeviceList(existing, list);
+          if (mergedList === null) {
+            return existing;
+          }
+          set({ adbDevices: mergedList });
+          return mergedList;
+        })
+        .catch(() => null)
+        .finally(() => {
+          if (passive) {
+            if (inflightPassiveAdbRefresh === task) {
+              inflightPassiveAdbRefresh = null;
+            }
+          } else if (inflightExplicitAdbRefresh === task) {
+            inflightExplicitAdbRefresh = null;
+          }
+        });
+      if (passive) {
+        inflightPassiveAdbRefresh = task;
+      } else {
+        inflightExplicitAdbRefresh = task;
+      }
+      return task;
+    },
+
+    setAdbAutoReverse: async (enabled) => {
+      if (!isTauriRuntime()) return;
+      try {
+        const res = await ipcUpdateAppSettings({ adbAutoReverse: enabled });
+        ++appSettingsSeq;
+        set({ appSettings: res.settings });
+        const port = get().connection?.proxyPort ?? res.settings.proxyPort ?? 8888;
+        get().showToast(
+          enabled ? "success" : "info",
+          enabled
+            ? tr("mobile.adbAutoReverseOnToast", { port })
+            : tr("mobile.adbAutoReverseOffToast"),
+        );
+        if (enabled) {
+          await get().refreshAdbDevices();
+        }
+      } catch (err) {
+        get().showToast("error", extractErrorMessage(err));
+      }
+    },
+
+    adbToggleDeviceReverse: async (serial, enable) => {
+      if (!isTauriRuntime() || get().busyAdbSerial) return;
+      const port = get().connection?.proxyPort ?? 8888;
+      set({ busyAdbSerial: serial });
+      try {
+        const updated = await ipcAdbToggleReverse(serial, port, enable);
+        const merged = mergeAdbDeviceList(get().adbDevices, updated);
+        if (merged !== null) {
+          ++adbRefreshSeq;
+          set({ adbDevices: merged });
+        }
+        get().showToast(
+          "success",
+          enable
+            ? tr("mobile.adbReverseOnToast", { port })
+            : tr("mobile.adbReverseOffToast", { port }),
+        );
+      } catch (err) {
+        get().showToast("error", extractErrorMessage(err));
+      } finally {
+        set({ busyAdbSerial: null });
+      }
+    },
+
+    adbSetUsbCapture: async (serial, _hasReverse) => {
+      if (!isTauriRuntime() || get().busyAdbSerial) return;
+      const port = get().connection?.proxyPort ?? 8888;
+      set({ busyAdbSerial: serial });
+      try {
+        const updated = await ipcAdbConnectUsbProxy(serial, port);
+        const merged = mergeAdbDeviceList(get().adbDevices, updated);
+        if (merged !== null) {
+          ++adbRefreshSeq;
+          set({ adbDevices: merged });
+        }
+        get().showToast("success", tr("mobile.adbUsbRoutedToast", { serial, port }));
+      } catch (err) {
+        get().showToast("error", extractErrorMessage(err));
+      } finally {
+        set({ busyAdbSerial: null });
+      }
+    },
+
+    adbSetLanProxy: async (serial, ip) => {
+      if (!isTauriRuntime() || !ip || get().busyAdbSerial) return;
+      const port = get().connection?.proxyPort ?? 8888;
+      set({ busyAdbSerial: serial });
+      try {
+        const updated = await ipcAdbSetProxy(serial, `${ip}:${port}`);
+        const merged = mergeAdbDeviceList(get().adbDevices, updated);
+        if (merged !== null) {
+          ++adbRefreshSeq;
+          set({ adbDevices: merged });
+        }
+        get().showToast("success", tr("mobile.adbLanSetToast", { serial, ip, port }));
+      } catch (err) {
+        get().showToast("error", extractErrorMessage(err));
+      } finally {
+        set({ busyAdbSerial: null });
+      }
+    },
+
+    adbRestoreProxy: async (serial) => {
+      if (!isTauriRuntime() || get().busyAdbSerial) return;
+      set({ busyAdbSerial: serial });
+      try {
+        const updated = await ipcAdbRestoreProxy(serial);
+        const merged = mergeAdbDeviceList(get().adbDevices, updated);
+        if (merged !== null) {
+          ++adbRefreshSeq;
+          set({ adbDevices: merged });
+        }
+        const dev = (merged ?? updated).devices.find((d) => d.serial === serial);
+        const outcome = updated.proxyOutcome;
+        if (outcome?.kind === "restored") {
+          get().showToast(
+            "info",
+            tr("mobile.adbRestoredProxyToast", { serial, proxy: outcome.proxy }),
+          );
+        } else if (outcome?.kind === "cleared") {
+          get().showToast("info", tr("mobile.adbClearedToast", { serial }));
+        } else if (dev && dev.state === "device" && !dev.proxyUnknown) {
+          if (dev.currentProxy) {
+            get().showToast(
+              "info",
+              tr("mobile.adbRestoredProxyToast", { serial, proxy: dev.currentProxy }),
+            );
+          } else {
+            get().showToast("info", tr("mobile.adbClearedToast", { serial }));
+          }
+        } else {
+          get().showToast("info", tr("mobile.adbProxyUnverifiedToast", { serial }));
+        }
+      } catch (err) {
+        get().showToast("error", extractErrorMessage(err));
+        void get().refreshAdbDevices();
+      } finally {
+        set({ busyAdbSerial: null });
+      }
+    },
+
+    adbClearProxy: async (serial) => {
+      if (!isTauriRuntime() || get().busyAdbSerial) return;
+      set({ busyAdbSerial: serial });
+      try {
+        const updated = await ipcAdbSetProxy(serial, null);
+        const merged = mergeAdbDeviceList(get().adbDevices, updated);
+        if (merged !== null) {
+          ++adbRefreshSeq;
+          set({ adbDevices: merged });
+        }
+        const dev = (merged ?? updated).devices.find((d) => d.serial === serial);
+        const outcome = updated.proxyOutcome;
+        if (outcome?.kind === "restored") {
+          get().showToast(
+            "info",
+            tr("mobile.adbRestoredProxyToast", { serial, proxy: outcome.proxy }),
+          );
+        } else if (outcome?.kind === "cleared") {
+          get().showToast("info", tr("mobile.adbClearedToast", { serial }));
+        } else if (dev && dev.state === "device" && !dev.proxyUnknown) {
+          if (dev.currentProxy) {
+            get().showToast(
+              "info",
+              tr("mobile.adbRestoredProxyToast", { serial, proxy: dev.currentProxy }),
+            );
+          } else {
+            get().showToast("info", tr("mobile.adbClearedToast", { serial }));
+          }
+        } else {
+          get().showToast("info", tr("mobile.adbProxyUnverifiedToast", { serial }));
+        }
+      } catch (err) {
+        get().showToast("error", extractErrorMessage(err));
+      } finally {
+        set({ busyAdbSerial: null });
+      }
+    },
+
+    adbDisconnect: async (serial) => {
+      if (!isTauriRuntime() || get().busyAdbSerial) return;
+      const port = get().connection?.proxyPort ?? 8888;
+      set({ busyAdbSerial: serial });
+      try {
+        const updated = await ipcAdbDisconnectDevice(serial, port);
+        const merged = mergeAdbDeviceList(get().adbDevices, updated);
+        if (merged !== null) {
+          ++adbRefreshSeq;
+          set({ adbDevices: merged });
+        }
+        const dev = (merged ?? updated).devices.find((d) => d.serial === serial);
+        const outcome = updated.proxyOutcome;
+        if (outcome?.kind === "restored") {
+          get().showToast(
+            "info",
+            tr("mobile.adbDisconnectedRestoredToast", { serial, proxy: outcome.proxy }),
+          );
+        } else if (outcome?.kind === "cleared") {
+          get().showToast("info", tr("mobile.adbDisconnectedToast", { serial }));
+        } else if (dev && dev.state === "device" && !dev.proxyUnknown) {
+          if (dev.currentProxy) {
+            get().showToast(
+              "info",
+              tr("mobile.adbDisconnectedRestoredToast", { serial, proxy: dev.currentProxy }),
+            );
+          } else {
+            get().showToast("info", tr("mobile.adbDisconnectedToast", { serial }));
+          }
+        } else {
+          get().showToast("info", tr("mobile.adbDisconnectedUnverifiedToast", { serial }));
+        }
+      } catch (err) {
+        get().showToast("error", extractErrorMessage(err));
+        void get().refreshAdbDevices();
+      } finally {
+        set({ busyAdbSerial: null });
+      }
+    },
+
+    adbPushCaCert: async (serial) => {
+      if (!isTauriRuntime() || get().busyAdbSerial) return;
+      set({ busyAdbSerial: serial });
+      try {
+        const res = await ipcAdbInstallCaCert(serial);
+        get().showToast(
+          "success",
+          res.settingsOpened
+            ? tr("mobile.adbCertPushedOpenedToast", { path: res.remotePath })
+            : tr("mobile.adbCertPushedToast", { path: res.remotePath }),
+        );
+      } catch (err) {
+        get().showToast("error", extractErrorMessage(err));
+      } finally {
+        set({ busyAdbSerial: null });
       }
     },
 
@@ -1313,9 +1820,12 @@ export const useAppStore = create<AppStoreState>((set, get) => {
 
     refreshAppSettings: async () => {
       if (!isTauriRuntime()) return;
+      const seq = ++appSettingsSeq;
       try {
         const settings = await getAppSettings();
-        set({ appSettings: settings });
+        if (seq === appSettingsSeq) {
+          set({ appSettings: settings });
+        }
       } catch {
         // Ignore
       }
@@ -1326,6 +1836,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       set({ busyEngine: true });
       try {
         const res = await ipcUpdateAppSettings(args);
+        ++appSettingsSeq;
         set({ appSettings: res.settings });
         if (res.restarted && res.connection) {
           await attachEngineConnection(res.connection);

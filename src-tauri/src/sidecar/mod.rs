@@ -30,6 +30,7 @@ const STDERR_TAIL_LINES: usize = 20;
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EngineCrashInfo {
+    pub generation: u64,
     pub pid: u32,
     pub proxy_restored: bool,
     pub message: String,
@@ -170,6 +171,14 @@ impl EngineManager {
             .is_some_and(|slot| slot.as_ref().is_some_and(|r| r.generation == generation))
     }
 
+    pub fn is_connection_port_live(&self, expected_generation: u64, expected_port: u16) -> bool {
+        self.state.lock().ok().is_some_and(|slot| {
+            slot.as_ref().is_some_and(|r| {
+                r.generation == expected_generation && r.connection.proxy_port == expected_port
+            })
+        })
+    }
+
     pub fn current_options(&self) -> EngineLaunchOptions {
         if let Ok(g) = self.state.lock() {
             if let Some(r) = g.as_ref() {
@@ -198,6 +207,137 @@ impl EngineManager {
             }
         }
         Ok(())
+    }
+
+    /// Toggle WireGuard on the running engine and persist `wireguard_enabled` / `wireguard_port`
+    /// atomically under `lifecycle_lock` so toggles cannot race with restarts.
+    pub async fn set_wireguard_and_persist(
+        &self,
+        enabled: bool,
+        port: Option<u16>,
+    ) -> Result<(bool, u16, EngineLaunchOptions, Option<String>), AppError> {
+        if let Some(p) = port {
+            if p == 0 {
+                return Err(AppError::Config(
+                    "WireGuard UDP port must be between 1 and 65535.".into(),
+                ));
+            }
+        }
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        let conn = self.current_connection().ok_or_else(|| {
+            AppError::engine("ENGINE_NOT_RUNNING", "Capture engine is not running.")
+        })?;
+
+        let url = format!("{}/control/wireguard", conn.control_base_url);
+        let payload = if let Some(p) = port {
+            serde_json::json!({ "enabled": enabled, "port": p })
+        } else {
+            serde_json::json!({ "enabled": enabled })
+        };
+
+        let resp = match self
+            .http_client
+            .post(&url)
+            .timeout(Duration::from_secs(12))
+            .bearer_auth(&conn.session_token)
+            .json(&payload)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                // If the HTTP response timed out or dropped after the sidecar applied the toggle,
+                // reconcile live state from `/health` while still holding `lifecycle_lock`.
+                if let Ok(health) = self.check_health(&conn).await {
+                    let port_matches = !enabled || port.is_none_or(|p| health.wireguard_port == p);
+                    if health.wireguard_enabled == enabled && port_matches {
+                        let mut next_opts = self.current_options();
+                        next_opts.wireguard_enabled = health.wireguard_enabled;
+                        if health.wireguard_port > 0 {
+                            next_opts.wireguard_port = health.wireguard_port;
+                        }
+                        let (effective_opts, save_err) =
+                            match self.save_options_without_restart(next_opts.clone()) {
+                                Ok(()) => (next_opts, None),
+                                Err(save_e) => (self.current_options(), Some(save_e.to_string())),
+                            };
+                        return Ok((
+                            health.wireguard_enabled,
+                            health.wireguard_port,
+                            effective_opts,
+                            save_err,
+                        ));
+                    }
+                }
+                return Err(err.into());
+            }
+        };
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            let detail = serde_json::from_str::<serde_json::Value>(&text)
+                .ok()
+                .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    if text.trim().is_empty() {
+                        format!("Engine returned HTTP {status}")
+                    } else {
+                        text.trim().to_string()
+                    }
+                });
+            return Err(AppError::Platform(detail));
+        }
+
+        #[derive(serde::Deserialize)]
+        struct WgResp {
+            enabled: bool,
+            port: u16,
+        }
+        let parsed: WgResp = resp.json().await.map_err(|e| {
+            AppError::Platform(format!("Invalid WireGuard response from engine: {e}"))
+        })?;
+
+        let mut next_opts = self.current_options();
+        next_opts.wireguard_enabled = parsed.enabled;
+        if parsed.port > 0 {
+            next_opts.wireguard_port = parsed.port;
+        }
+        let (effective_opts, save_err) = match self.save_options_without_restart(next_opts.clone()) {
+            Ok(()) => (next_opts, None),
+            Err(err) => {
+                warn!(error = %err, "WireGuard toggled but failed to persist settings.json");
+                (self.current_options(), Some(err.to_string()))
+            }
+        };
+
+        Ok((parsed.enabled, parsed.port, effective_opts, save_err))
+    }
+
+    /// Atomically read `current_options()`, apply a settings mutation, and either restart or
+    /// persist without restart — all serialized under `lifecycle_lock` so concurrent WireGuard
+    /// toggles and settings updates can never overwrite each other's preferences.
+    pub async fn apply_settings_update<F, R>(
+        &self,
+        mutate: F,
+        before_restart: R,
+    ) -> Result<(EngineLaunchOptions, bool, Option<EngineConnectionInfo>), AppError>
+    where
+        F: FnOnce(&EngineLaunchOptions) -> Result<(EngineLaunchOptions, bool), AppError>,
+        R: FnOnce(&EngineLaunchOptions, &EngineLaunchOptions),
+    {
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        let prev = self.current_options();
+        let (next, needs_restart) = mutate(&prev)?;
+        if needs_restart {
+            before_restart(&prev, &next);
+            let conn = self.restart_locked(next).await?;
+            Ok((self.current_options(), true, Some(conn)))
+        } else {
+            self.save_options_without_restart(next.clone())?;
+            Ok((next, false, None))
+        }
     }
 
     pub async fn start_or_get(
@@ -634,6 +774,12 @@ impl EngineManager {
             blob_threshold_bytes: options.blob_threshold_bytes,
             max_sessions: options.max_sessions,
             max_storage_mb: options.max_storage_mb,
+            wireguard_enabled: options.wireguard_enabled,
+            wireguard_port: if options.wireguard_port == 0 {
+                51820
+            } else {
+                options.wireguard_port
+            },
             allowed_origins: vec![
                 "http://localhost:1420".to_string(),
                 "http://127.0.0.1:1420".to_string(),
@@ -726,6 +872,7 @@ impl EngineManager {
                     let cb = crash_handler_ref.lock().ok().and_then(|g| g.clone());
                     if let Some(handler) = cb {
                         handler(EngineCrashInfo {
+                            generation,
                             pid: child_pid,
                             proxy_restored: false,
                             message: format!(
@@ -779,6 +926,7 @@ impl EngineManager {
                 ..
             } => {
                 let connection = EngineConnectionInfo {
+                    generation,
                     status: "running".to_string(),
                     control_base_url: format!("http://{control_host}:{control_port}/api/v1"),
                     ws_url: format!("ws://{control_host}:{control_port}/api/v1/ws"),

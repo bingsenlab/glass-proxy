@@ -34,6 +34,7 @@ from ..script_hooks import DecryptHookStore
 from ..ssl_rules import SslRuleStore
 from ..storage.reader import StorageReader
 from ..storage.writer import StorageWriter
+from ..wireguard import MAX_WIREGUARD_KEYS_BYTES, WireGuardKeysError
 from .ws_hub import WsHub
 
 
@@ -47,6 +48,7 @@ class EngineController(Protocol):
     local_capture_filter: str
     wireguard_enabled: bool
     wireguard_port: int
+    wireguard_restore_state: str
     cert_portal_port: int
     max_sessions: int
     max_storage_mb: int
@@ -61,7 +63,22 @@ class EngineController(Protocol):
     def set_recording(self, enabled: bool) -> None: ...
     async def set_local_capture(self, enabled: bool, app_filter: str | None = None) -> dict[str, Any]: ...
     async def set_wireguard(self, enabled: bool, port: int | None = None) -> dict[str, Any]: ...
-    def get_wireguard_client_config(self, endpoint_ip: str) -> dict[str, Any]: ...
+    async def get_wireguard_client_config(self, endpoint_ip: str) -> dict[str, Any]: ...
+    async def get_wireguard_key_identity(self) -> dict[str, str]: ...
+    async def export_wireguard_keys(
+        self,
+        *,
+        expected_server_public_key: str | None = None,
+        expected_client_public_key: str | None = None,
+    ) -> tuple[bytes, str]: ...
+    async def validate_wireguard_keys(self, raw: bytes) -> dict[str, Any]: ...
+    async def import_wireguard_keys(
+        self,
+        raw: bytes,
+        *,
+        expected_server_public_key: str | None = None,
+        expected_client_public_key: str | None = None,
+    ) -> dict[str, Any]: ...
     async def set_cert_portal(self, enabled: bool) -> dict[str, Any]: ...
     def get_android_cert_hash(self) -> dict[str, str]: ...
     async def export_ca_bundle(
@@ -163,6 +180,7 @@ def register_routes(
                 "local_capture_filter": controller.local_capture_filter,
                 "wireguard_enabled": controller.wireguard_enabled,
                 "wireguard_port": controller.wireguard_port,
+                "wireguard_restore_state": getattr(controller, "wireguard_restore_state", "idle"),
                 "cert_portal_port": controller.cert_portal_port,
                 "flow_count": flow_count,
             }
@@ -234,20 +252,34 @@ def register_routes(
         port_raw = body.get("port")
         port: int | None = None
         if port_raw is not None:
-            if not isinstance(port_raw, int) or not (1 <= port_raw <= 65535):
+            if isinstance(port_raw, bool) or not isinstance(port_raw, int) or not (1 <= port_raw <= 65535):
                 return web.json_response({"error": "field 'port' must be an integer 1..65535"}, status=400)
             port = port_raw
         try:
             result = await controller.set_wireguard(body["enabled"], port)
+        except WireGuardKeysError as exc:
+            return _wg_keys_error_response(exc)
         except ValueError as exc:
             return web.json_response({"error": str(exc)}, status=400)
         except Exception as exc:  # noqa: BLE001
+            await ws_hub.broadcast_immediate(
+                {
+                    "type": "wireguard.changed",
+                    "enabled": controller.wireguard_enabled,
+                    "port": controller.wireguard_port,
+                    "restore_state": getattr(controller, "wireguard_restore_state", "idle"),
+                }
+            )
             return web.json_response({"error": str(exc)}, status=500)
         await ws_hub.broadcast_immediate(
             {
                 "type": "wireguard.changed",
                 "enabled": result["enabled"],
                 "port": result["port"],
+                "restore_state": result.get(
+                    "restore_state",
+                    getattr(controller, "wireguard_restore_state", "idle"),
+                ),
             }
         )
         return web.json_response(result)
@@ -255,10 +287,141 @@ def register_routes(
     async def get_wireguard_config(request: web.Request) -> web.Response:
         endpoint_ip = request.rel_url.query.get("endpoint_ip", "127.0.0.1")
         try:
-            result = controller.get_wireguard_client_config(endpoint_ip)
+            result = await controller.get_wireguard_client_config(endpoint_ip)
         except Exception as exc:  # noqa: BLE001
             return web.json_response({"error": str(exc)}, status=500)
         return web.json_response(result)
+
+    def _wg_keys_error_response(exc: WireGuardKeysError) -> web.Response:
+        if exc.code == "file_too_large":
+            status = 413
+        elif exc.code == "key_mismatch":
+            status = 409
+        elif exc.code == "mode_busy":
+            status = 409
+        elif exc.code == "invalid_keys":
+            status = 422
+        else:
+            status = 400
+        return web.json_response({"error": exc.message, "code": exc.code}, status=status)
+
+    async def get_wireguard_keys_identity_handler(_request: web.Request) -> web.Response:
+        try:
+            return web.json_response(await controller.get_wireguard_key_identity())
+        except WireGuardKeysError as exc:
+            return _wg_keys_error_response(exc)
+        except Exception as exc:  # noqa: BLE001
+            return web.json_response({"error": str(exc)}, status=500)
+
+    async def export_wireguard_keys_handler(request: web.Request) -> web.Response:
+        expected_srv: str | None = None
+        expected_cli: str | None = None
+        raw_body = await request.read()
+        if raw_body.strip():
+            try:
+                body = json.loads(raw_body.decode("utf-8"))
+            except Exception:  # noqa: BLE001
+                return web.json_response(
+                    {"error": "invalid json body", "code": "invalid_format"},
+                    status=400,
+                )
+            if not isinstance(body, dict):
+                return web.json_response(
+                    {"error": "expected json object", "code": "invalid_format"},
+                    status=400,
+                )
+            if body.get("expected_server_public_key") is not None:
+                if not isinstance(body["expected_server_public_key"], str):
+                    return web.json_response(
+                        {"error": "field 'expected_server_public_key' must be a string", "code": "invalid_format"},
+                        status=400,
+                    )
+                expected_srv = body["expected_server_public_key"].strip() or None
+            if body.get("expected_client_public_key") is not None:
+                if not isinstance(body["expected_client_public_key"], str):
+                    return web.json_response(
+                        {"error": "field 'expected_client_public_key' must be a string", "code": "invalid_format"},
+                        status=400,
+                    )
+                expected_cli = body["expected_client_public_key"].strip() or None
+        try:
+            payload, filename = await controller.export_wireguard_keys(
+                expected_server_public_key=expected_srv,
+                expected_client_public_key=expected_cli,
+            )
+        except WireGuardKeysError as exc:
+            return _wg_keys_error_response(exc)
+        except Exception as exc:  # noqa: BLE001
+            return web.json_response({"error": str(exc)}, status=500)
+        return web.Response(
+            body=payload,
+            content_type="application/json",
+            headers={
+                "Content-Disposition": build_content_disposition(filename),
+                "Cache-Control": "no-store",
+                "Pragma": "no-cache",
+            },
+        )
+
+    async def import_wireguard_keys_handler(request: web.Request) -> web.Response:
+        buf = bytearray()
+        async for chunk in request.content.iter_chunked(16384):
+            buf.extend(chunk)
+            if len(buf) > MAX_WIREGUARD_KEYS_BYTES * 2:
+                return web.json_response(
+                    {"error": "WireGuard key import payload is too large.", "code": "file_too_large"},
+                    status=413,
+                )
+        try:
+            body = json.loads(buf.decode("utf-8"))
+        except Exception:  # noqa: BLE001
+            return web.json_response(
+                {"error": "invalid json body", "code": "invalid_format"},
+                status=400,
+            )
+        if not isinstance(body, dict) or not isinstance(body.get("raw_text"), str):
+            return web.json_response(
+                {"error": "string field 'raw_text' is required", "code": "invalid_format"},
+                status=400,
+            )
+        dry_run = bool(body.get("dry_run", False))
+        expected_srv = body.get("expected_server_public_key")
+        expected_cli = body.get("expected_client_public_key")
+        if expected_srv is not None and not isinstance(expected_srv, str):
+            return web.json_response(
+                {"error": "field 'expected_server_public_key' must be a string", "code": "invalid_format"},
+                status=400,
+            )
+        if expected_cli is not None and not isinstance(expected_cli, str):
+            return web.json_response(
+                {"error": "field 'expected_client_public_key' must be a string", "code": "invalid_format"},
+                status=400,
+            )
+
+        raw_bytes = body["raw_text"].encode("utf-8")
+        try:
+            if dry_run:
+                res = await controller.validate_wireguard_keys(raw_bytes)
+            else:
+                res = await controller.import_wireguard_keys(
+                    raw_bytes,
+                    expected_server_public_key=expected_srv,
+                    expected_client_public_key=expected_cli,
+                )
+                await ws_hub.broadcast_immediate(
+                    {
+                        "type": "wireguard.changed",
+                        "enabled": res["enabled"],
+                        "port": res["port"],
+                        "server_public_key": res["server_public_key"],
+                        "restore_state": getattr(controller, "wireguard_restore_state", "idle"),
+                    }
+                )
+        except WireGuardKeysError as exc:
+            return _wg_keys_error_response(exc)
+        except Exception as exc:  # noqa: BLE001
+            return web.json_response({"error": str(exc)}, status=500)
+        return web.json_response(res)
 
     async def set_cert_portal(request: web.Request) -> web.Response:
         try:
@@ -1550,6 +1713,9 @@ def register_routes(
     app.router.add_post("/api/v1/control/local-capture", set_local_capture)
     app.router.add_post("/api/v1/control/wireguard", set_wireguard)
     app.router.add_get("/api/v1/wireguard/config", get_wireguard_config)
+    app.router.add_get("/api/v1/wireguard/keys/identity", get_wireguard_keys_identity_handler)
+    app.router.add_post("/api/v1/wireguard/keys/export", export_wireguard_keys_handler)
+    app.router.add_post("/api/v1/wireguard/keys/import", import_wireguard_keys_handler)
     app.router.add_post("/api/v1/control/cert-portal", set_cert_portal)
     app.router.add_get("/api/v1/cert/android-hash", get_android_cert_hash)
     app.router.add_post("/api/v1/cert/export", export_ca_bundle_handler)

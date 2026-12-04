@@ -564,8 +564,9 @@
     }
   }
 
-  /* Native [popover] top-layer panel: Frosted Glass 14px radius, clean breathing room, never overrides p-* */
-  [popover].gp-popover {
+  /* Native [popover] top-layer panel AND fallback panel for older WebViews (e.g. macOS 12 WKWebView) */
+  [popover].gp-popover,
+  .gp-popover[data-fallback-open] {
     border: 1px solid var(--gp-border);
     border-radius: var(--gp-radius-lg);
     background-color: var(--gp-glass);
@@ -581,6 +582,19 @@
     transition-duration: 0.16s;
     transition-timing-function: cubic-bezier(0.2, 0.8, 0.2, 1);
     transition-behavior: allow-discrete;
+  }
+
+  .gp-popover[data-fallback-open="false"] {
+    display: none;
+  }
+
+  .gp-popover[data-fallback-open="true"] {
+    position: fixed;
+    z-index: 60;
+    inset: auto;
+    margin: 0;
+    opacity: 1;
+    transform: translateY(0) scale(1);
   }
 
   @media (prefers-reduced-motion: no-preference) {
