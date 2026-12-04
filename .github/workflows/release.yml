@@ -172,12 +172,34 @@ jobs:
 
       - name: Build Tauri installer bundle (macOS)
         if: runner.os == 'macOS'
+        shell: bash
         env:
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
           APPLE_API_KEY_PATH: ${{ env.APPLE_API_KEY_PATH }}
-        run: pnpm tauri build
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          MAX_ATTEMPTS=3
+          for attempt in $(seq 1 "${MAX_ATTEMPTS}"); do
+            echo "[release] Building macOS Tauri bundle (attempt ${attempt}/${MAX_ATTEMPTS})..."
+            if pnpm tauri build; then
+              exit 0
+            fi
+            if [[ "${attempt}" -eq "${MAX_ATTEMPTS}" ]]; then
+              echo "[release] macOS Tauri build failed after ${MAX_ATTEMPTS} attempts." >&2
+              exit 1
+            fi
+            echo "::warning::macOS Tauri build attempt ${attempt} failed (likely transient hdiutil Resource busy); cleaning stale DMG mounts and retrying..."
+            for vol in /Volumes/GlassProxy*; do
+              if [[ -d "${vol}" ]]; then
+                hdiutil detach "${vol}" -force || true
+              fi
+            done
+            rm -f src-tauri/target/release/bundle/dmg/*.dmg || true
+            sleep $((attempt * 10))
+          done
 
       - name: Normalize, sign, notarize, verify DMG and checksums (macOS)
         if: runner.os == 'macOS'
@@ -239,6 +261,16 @@ jobs:
       arm64_sha: ${{ steps.digests.outputs.arm64_sha }}
       x64_sha: ${{ steps.digests.outputs.x64_sha }}
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
@@ -264,12 +296,34 @@ jobs:
           echo "arm64_sha=${ARM64_SHA}" >> "$GITHUB_OUTPUT"
           echo "x64_sha=${X64_SHA}" >> "$GITHUB_OUTPUT"
 
+      - name: Generate release notes from CHANGELOG.md
+        id: notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -f release-notes.md
+          VERSION="${{ needs.verify-version.outputs.version }}"
+          CURRENT_TAG="v${VERSION}"
+          PREV_TAG=$(git -c versionsort.suffix=- tag --list 'v*' --sort=-v:refname | awk -v cur="${CURRENT_TAG}" '$0 == cur { found=1; next } found { print; exit }')
+          ARGS=(--version "${VERSION}" --repo "${GITHUB_REPOSITORY}" --out release-notes.md --allow-missing)
+          if [[ -n "${PREV_TAG}" ]]; then
+            ARGS+=(--prev-tag "${PREV_TAG}")
+          fi
+          node scripts/render-release-notes.mjs "${ARGS[@]}"
+          if [[ -s release-notes.md ]]; then
+            echo "has_notes=true" >> "$GITHUB_OUTPUT"
+            cat release-notes.md
+          else
+            echo "has_notes=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           draft: false
           prerelease: ${{ needs.verify-version.outputs.is_prerelease == 'true' }}
-          generate_release_notes: true
+          body_path: ${{ steps.notes.outputs.has_notes == 'true' && 'release-notes.md' || '' }}
+          generate_release_notes: ${{ steps.notes.outputs.has_notes != 'true' }}
           files: dist-artifacts/*
 
   update-homebrew-tap:
