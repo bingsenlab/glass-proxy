@@ -7,10 +7,10 @@ import {
   Trash2,
   Wand2,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { CodeEditorView, type CodeLanguage } from "@/components/inspector/CodeEditorView";
 import { KeyValueTable } from "@/components/inspector/HeadersTab";
-import { Badge, ModalDialog } from "@/components/ui";
+import { Badge, ModalDialog, TabPanel, Tabs } from "@/components/ui";
 import { useT } from "@/i18n";
 import { useAppStore } from "@/store/useAppStore";
 import { useFlowStore } from "@/store/useFlowStore";
@@ -20,6 +20,8 @@ import { prettyFormatJsonLossless } from "@/utils/diff";
 import { formatBytes, formatDuration } from "@/utils/format";
 
 const METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
+const COMPOSE_REQ_TAB_ORDER = ["headers", "body"] as const;
+const COMPOSE_RES_TAB_ORDER = ["body", "headers"] as const;
 
 const SKIP_LOAD_HEADERS = new Set([
   "host",
@@ -47,6 +49,8 @@ function detectLang(ct: string | null, content: string): CodeLanguage {
 
 export function ComposeModal() {
   const { t } = useT();
+  const reqTabsId = useId();
+  const resTabsId = useId();
   const open = useLayoutStore((s) => s.composeModalOpen);
   const sourceFlowId = useLayoutStore((s) => s.composeSourceFlowId);
   const closeComposeModal = useLayoutStore((s) => s.closeComposeModal);
@@ -318,28 +322,18 @@ export function ComposeModal() {
                 <span className="mr-2 text-[11px] font-medium text-fg-muted">
                   {t("compose.requestSection")}
                 </span>
-                <button
-                  type="button"
-                  onClick={() => setReqTab("headers")}
-                  className={`cursor-pointer rounded-[6px] px-2 py-0.5 text-[11px] font-medium transition-colors ${
-                    reqTab === "headers"
-                      ? "bg-accent-soft text-fg"
-                      : "text-fg-muted hover:bg-surface-hover hover:text-fg"
-                  }`}
-                >
-                  {t("bpEditor.tabHeaders", { count: headers.length })}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setReqTab("body")}
-                  className={`cursor-pointer rounded-[6px] px-2 py-0.5 text-[11px] font-medium transition-colors ${
-                    reqTab === "body"
-                      ? "bg-accent-soft text-fg"
-                      : "text-fg-muted hover:bg-surface-hover hover:text-fg"
-                  }`}
-                >
-                  {t("bpEditor.tabBody")}
-                </button>
+                <Tabs<"headers" | "body">
+                  variant="ghost"
+                  size="xs"
+                  idPrefix={reqTabsId}
+                  ariaLabel={t("compose.requestSection")}
+                  activeId={reqTab}
+                  onChange={setReqTab}
+                  items={[
+                    { id: "headers", label: t("bpEditor.tabHeaders", { count: headers.length }) },
+                    { id: "body", label: t("bpEditor.tabBody") },
+                  ]}
+                />
               </div>
               {reqTab === "body" && (
                 <button
@@ -359,57 +353,66 @@ export function ComposeModal() {
                   <Loader2 className="h-4 w-4 animate-spin" />
                   <span>{t("compose.loadingSource")}</span>
                 </div>
-              ) : reqTab === "headers" ? (
-                <div className="h-full overflow-y-auto p-3.5 space-y-2">
-                  {headers.map(([k, v], idx) => (
-                    <div key={idx} className="flex items-center gap-1.5">
-                      <input
-                        type="text"
-                        value={k}
-                        onChange={(e) =>
-                          setHeaders((prev) =>
-                            prev.map((pair, i) => (i === idx ? [e.target.value, pair[1]] : pair)),
-                          )
-                        }
-                        placeholder={t("compose.headerPlaceholder")}
-                        className="h-7 w-40 rounded-[6px] border border-field-border bg-field px-2.5 font-mono-code text-[11px] text-cyan focus:border-accent focus:outline-none"
-                      />
-                      <input
-                        type="text"
-                        value={v}
-                        onChange={(e) =>
-                          setHeaders((prev) =>
-                            prev.map((pair, i) => (i === idx ? [pair[0], e.target.value] : pair)),
-                          )
-                        }
-                        placeholder={t("bpEditor.headerValuePlaceholder")}
-                        className="h-7 flex-1 rounded-[6px] border border-field-border bg-field px-2.5 font-mono-code text-[11px] text-fg focus:border-accent focus:outline-none"
-                      />
+              ) : (
+                <TabPanel
+                  activeKey={reqTab}
+                  order={COMPOSE_REQ_TAB_ORDER}
+                  idPrefix={reqTabsId}
+                  className="h-full"
+                >
+                  {reqTab === "headers" ? (
+                    <div className="h-full overflow-y-auto p-3.5 space-y-2">
+                      {headers.map(([k, v], idx) => (
+                        <div key={idx} className="flex items-center gap-1.5">
+                          <input
+                            type="text"
+                            value={k}
+                            onChange={(e) =>
+                              setHeaders((prev) =>
+                                prev.map((pair, i) => (i === idx ? [e.target.value, pair[1]] : pair)),
+                              )
+                            }
+                            placeholder={t("compose.headerPlaceholder")}
+                            className="h-7 w-40 rounded-[6px] border border-field-border bg-field px-2.5 font-mono-code text-[11px] text-cyan focus:border-accent focus:outline-none"
+                          />
+                          <input
+                            type="text"
+                            value={v}
+                            onChange={(e) =>
+                              setHeaders((prev) =>
+                                prev.map((pair, i) => (i === idx ? [pair[0], e.target.value] : pair)),
+                              )
+                            }
+                            placeholder={t("bpEditor.headerValuePlaceholder")}
+                            className="h-7 flex-1 rounded-[6px] border border-field-border bg-field px-2.5 font-mono-code text-[11px] text-fg focus:border-accent focus:outline-none"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setHeaders((prev) => prev.filter((_, i) => i !== idx))}
+                            className="rounded-[6px] p-1 text-fg-muted hover:bg-danger-soft hover:text-danger"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      ))}
                       <button
                         type="button"
-                        onClick={() => setHeaders((prev) => prev.filter((_, i) => i !== idx))}
-                        className="rounded-[6px] p-1 text-fg-muted hover:bg-danger-soft hover:text-danger"
+                        onClick={() => setHeaders((prev) => [...prev, ["", ""]])}
+                        className="mt-2 flex cursor-pointer items-center gap-1 rounded-[6px] border border-field-border bg-field px-2.5 py-1 text-[11px] font-medium text-fg-secondary hover:bg-surface-hover hover:text-fg"
                       >
-                        <Trash2 className="h-3.5 w-3.5" />
+                        <Plus className="h-3 w-3" />
+                        <span>{t("bpEditor.addHeader")}</span>
                       </button>
                     </div>
-                  ))}
-                  <button
-                    type="button"
-                    onClick={() => setHeaders((prev) => [...prev, ["", ""]])}
-                    className="mt-2 flex cursor-pointer items-center gap-1 rounded-[6px] border border-field-border bg-field px-2.5 py-1 text-[11px] font-medium text-fg-secondary hover:bg-surface-hover hover:text-fg"
-                  >
-                    <Plus className="h-3 w-3" />
-                    <span>{t("bpEditor.addHeader")}</span>
-                  </button>
-                </div>
-              ) : (
-                <CodeEditorView
-                  value={bodyText}
-                  language={detectLang(reqCt, bodyText)}
-                  readOnly={false}
-                  onChange={setBodyText}
-                />
+                  ) : (
+                    <CodeEditorView
+                      value={bodyText}
+                      language={detectLang(reqCt, bodyText)}
+                      readOnly={false}
+                      onChange={setBodyText}
+                    />
+                  )}
+                </TabPanel>
               )}
             </div>
           </div>
@@ -445,28 +448,21 @@ export function ComposeModal() {
 
               {result && (
                 <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => setResTab("body")}
-                    className={`cursor-pointer rounded-[6px] px-2 py-0.5 text-[11px] font-medium transition-colors ${
-                      resTab === "body"
-                        ? "bg-accent-soft text-fg"
-                        : "text-fg-muted hover:bg-surface-hover hover:text-fg"
-                    }`}
-                  >
-                    {t("bpEditor.tabBody")}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setResTab("headers")}
-                    className={`cursor-pointer rounded-[6px] px-2 py-0.5 text-[11px] font-medium transition-colors ${
-                      resTab === "headers"
-                        ? "bg-accent-soft text-fg"
-                        : "text-fg-muted hover:bg-surface-hover hover:text-fg"
-                    }`}
-                  >
-                    {t("bpEditor.tabHeaders", { count: result.res_headers.length })}
-                  </button>
+                  <Tabs<"body" | "headers">
+                    variant="ghost"
+                    size="xs"
+                    idPrefix={resTabsId}
+                    ariaLabel={t("compose.responseSection")}
+                    activeId={resTab}
+                    onChange={setResTab}
+                    items={[
+                      { id: "body", label: t("bpEditor.tabBody") },
+                      {
+                        id: "headers",
+                        label: t("bpEditor.tabHeaders", { count: result.res_headers.length }),
+                      },
+                    ]}
+                  />
                   <button
                     type="button"
                     onClick={() => {
@@ -493,17 +489,26 @@ export function ComposeModal() {
                 </div>
               ) : result.error ? (
                 <div className="p-4 font-mono-code text-xs text-danger">{result.error}</div>
-              ) : resTab === "headers" ? (
-                <KeyValueTable
-                  entries={result.res_headers}
-                  emptyLabel={t("compose.noResHeaders")}
-                />
               ) : (
-                <CodeEditorView
-                  value={formattedResBody}
-                  language={detectLang(result.res_content_type, formattedResBody)}
-                  readOnly={true}
-                />
+                <TabPanel
+                  activeKey={resTab}
+                  order={COMPOSE_RES_TAB_ORDER}
+                  idPrefix={resTabsId}
+                  className="h-full"
+                >
+                  {resTab === "headers" ? (
+                    <KeyValueTable
+                      entries={result.res_headers}
+                      emptyLabel={t("compose.noResHeaders")}
+                    />
+                  ) : (
+                    <CodeEditorView
+                      value={formattedResBody}
+                      language={detectLang(result.res_content_type, formattedResBody)}
+                      readOnly={true}
+                    />
+                  )}
+                </TabPanel>
               )}
             </div>
           </div>

@@ -18,6 +18,7 @@ export interface EngineConnectionInfo {
   sessionId: string;
   mitmproxyVersion: string;
   enginePid: number;
+  generation?: number;
 }
 
 export interface ProxyConflictDiagnostic {
@@ -49,6 +50,7 @@ export interface UpstreamTestResult {
 
 export interface EngineCrashInfo {
   pid: number;
+  generation?: number;
   proxyRestored: boolean;
   message: string;
 }
@@ -59,6 +61,22 @@ export interface CaCertStatus {
   certPath: string;
   fingerprintSha256: string | null;
   platform: string;
+}
+
+export interface ExportCaBundleResult {
+  savedPath: string;
+  filename: string;
+  sizeBytes: number;
+  restrictedPermissions: boolean;
+}
+
+export interface ImportCaBundleResult {
+  imported: boolean;
+  fingerprint_sha256: string;
+  subject: string;
+  issuer: string;
+  not_before: string;
+  not_after: string;
 }
 
 export interface LanInterface {
@@ -80,6 +98,7 @@ export interface EngineHealth {
   local_capture_filter: string;
   wireguard_enabled: boolean;
   wireguard_port: number;
+  wireguard_restore_state?: "idle" | "restoring" | "ok" | "failed";
   cert_portal_port: number;
   flow_count: number;
 }
@@ -114,20 +133,70 @@ export interface AdbDevice {
   model: string | null;
   device: string | null;
   currentProxy: string | null;
+  proxyUnknown?: boolean;
+  /** Frontend-only hint carrying the last verified proxy when the latest probe returned `proxyUnknown`. */
+  lastKnownProxy?: string | null;
   reversePorts: number[];
+  ownedReversePorts?: number[];
+  reverseUnknown?: boolean;
+  externalReversePorts?: number[];
+  managedByGlass?: boolean;
+  proxyManagedByGlass?: boolean;
+  autoReverseError?: string | null;
 }
+
+export type AdbProxyActionOutcome =
+  | { kind: "restored"; proxy: string }
+  | { kind: "cleared" }
+  | { kind: "unverified" };
 
 export interface AdbDeviceList {
   available: boolean;
   adbPath: string | null;
   devices: AdbDevice[];
   error: string | null;
+  probeSkipped?: boolean;
+  availabilityUnverified?: boolean;
+  proxyOutcome?: AdbProxyActionOutcome;
 }
 
 export interface AndroidCertExportResult {
   hash: string;
   filename: string;
   exportedPath: string;
+}
+
+export interface AdbCertPushResult {
+  remotePath: string;
+  settingsOpened: boolean;
+}
+
+export interface ExportWireGuardKeysResult {
+  savedPath: string;
+  filename: string;
+  sizeBytes: number;
+  restrictedPermissions: boolean;
+}
+
+export interface ImportWireGuardKeysResult {
+  imported: boolean;
+  server_public_key: string;
+  client_public_key: string;
+  enabled: boolean;
+  port: number;
+}
+
+export interface SetWireGuardResult {
+  enabled: boolean;
+  port: number;
+  settings: AppSettings;
+  preferenceError: string | null;
+}
+
+export interface SavedAttachmentResult {
+  savedPath: string;
+  filename: string;
+  sizeBytes: number;
 }
 
 export interface SslRule {
@@ -404,6 +473,9 @@ export interface AppSettings {
   maxSessions: number;
   maxStorageMb: number;
   closeToTray: boolean;
+  wireguardEnabled: boolean;
+  wireguardPort: number;
+  adbAutoReverse: boolean;
   dataDir: string;
 }
 
@@ -415,6 +487,9 @@ export interface UpdateAppSettingsArgs {
   maxSessions?: number;
   maxStorageMb?: number;
   closeToTray?: boolean;
+  wireguardEnabled?: boolean;
+  wireguardPort?: number;
+  adbAutoReverse?: boolean;
 }
 
 export interface UpdateAppSettingsResult {
@@ -501,6 +576,7 @@ export type ServerWsMessage =
       local_capture_filter?: string;
       wireguard_enabled?: boolean;
       wireguard_port?: number;
+      wireguard_restore_state?: "idle" | "restoring" | "ok" | "failed";
       cert_portal_port?: number;
       ssl_rules?: SslRulesConfig;
       rewrite_rules?: RewriteRulesConfig;
@@ -515,7 +591,13 @@ export type ServerWsMessage =
   | { type: "session.cleared"; session_id: string }
   | { type: "recording.changed"; recording: boolean }
   | { type: "local_capture.changed"; enabled: boolean; app_filter: string }
-  | { type: "wireguard.changed"; enabled: boolean; port: number }
+  | {
+      type: "wireguard.changed";
+      enabled: boolean;
+      port: number;
+      server_public_key?: string;
+      restore_state?: "idle" | "restoring" | "ok" | "failed";
+    }
   | { type: "ssl_rules.changed"; ssl_rules: SslRulesConfig }
   | { type: "rewrite_rules.changed"; rewrite_rules: RewriteRulesConfig }
   | { type: "breakpoints.changed"; breakpoints: BreakpointsConfig }
@@ -524,5 +606,6 @@ export type ServerWsMessage =
   | { type: "hooks.changed"; decrypt_hooks: DecryptHooksConfig }
   | { type: "host_mapping.changed"; host_mapping: HostMappingConfig }
   | { type: "network_profile.changed"; network_profile: NetworkProfileConfig }
+  | { type: "ca_cert.changed"; fingerprint_sha256: string }
   | { type: "heartbeat"; ts_ms: number }
   | { type: "pong"; ts_ms: number };

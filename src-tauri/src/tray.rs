@@ -6,6 +6,7 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Emitter, Manager, Runtime, State, Wry};
 
 use crate::error::AppError;
+use crate::mobile::adb::AdbProxyGuard;
 use crate::proxy_guard::ProxyGuard;
 use crate::sidecar::EngineManager;
 
@@ -113,6 +114,9 @@ pub fn init_tray(app: &tauri::App) -> tauri::Result<TrayState> {
             MENU_ID_QUIT => {
                 if let Some(guard) = app_handle.try_state::<Arc<ProxyGuard>>() {
                     guard.restore_on_exit_best_effort();
+                }
+                if let Some(adb_g) = app_handle.try_state::<Arc<AdbProxyGuard>>() {
+                    crate::mobile::adb::restore_all_managed_devices(adb_g.inner());
                 }
                 if let Some(eng) = app_handle.try_state::<EngineManager>() {
                     eng.shutdown_blocking();

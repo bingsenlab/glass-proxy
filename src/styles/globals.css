@@ -435,6 +435,22 @@
     background-position: -0.5px -0.5px;
   }
 
+  /* Subtle warm-graphite transparency checkerboard for inspecting transparent PNG/SVG/WebP assets */
+  .gp-checkerboard {
+    background-color: var(--gp-surface);
+    background-image:
+      linear-gradient(45deg, var(--gp-border-subtle) 25%, transparent 25%),
+      linear-gradient(-45deg, var(--gp-border-subtle) 25%, transparent 25%),
+      linear-gradient(45deg, transparent 75%, var(--gp-border-subtle) 75%),
+      linear-gradient(-45deg, transparent 75%, var(--gp-border-subtle) 75%);
+    background-size: 16px 16px;
+    background-position:
+      0 0,
+      0 8px,
+      8px -8px,
+      -8px 0;
+  }
+
   /* Frosted Glass Panel (14px radius, hairline border, soft downward shadow, top inner sheen) */
   .gp-glass-panel {
     background-color: var(--gp-glass-soft);
@@ -548,8 +564,40 @@
     }
   }
 
-  /* Native [popover] top-layer panel: Frosted Glass 14px radius, clean breathing room, never overrides p-* */
-  [popover].gp-popover {
+  /* Native [popover] top-layer panel AND fallback panel for older WebViews (e.g. macOS 12 WKWebView) */
+  @keyframes gp-popover-enter-down {
+    from {
+      opacity: 0;
+      transform: translate3d(0, -6px, 0);
+    }
+    to {
+      opacity: 1;
+      transform: translate3d(0, 0, 0);
+    }
+  }
+
+  @keyframes gp-popover-enter-up {
+    from {
+      opacity: 0;
+      transform: translate3d(0, 6px, 0);
+    }
+    to {
+      opacity: 1;
+      transform: translate3d(0, 0, 0);
+    }
+  }
+
+  @keyframes gp-popover-fade-only {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+
+  [popover].gp-popover,
+  .gp-popover[data-fallback-open] {
     border: 1px solid var(--gp-border);
     border-radius: var(--gp-radius-lg);
     background-color: var(--gp-glass);
@@ -562,30 +610,49 @@
     overscroll-behavior: contain;
     opacity: 0;
     transition-property: opacity, transform, display, overlay;
-    transition-duration: 0.16s;
-    transition-timing-function: cubic-bezier(0.2, 0.8, 0.2, 1);
+    transition-duration: 120ms;
+    transition-timing-function: ease-out;
     transition-behavior: allow-discrete;
+  }
+
+  .gp-popover[data-fallback-open="false"] {
+    display: none;
+  }
+
+  .gp-popover[data-fallback-open="true"] {
+    position: fixed;
+    z-index: 60;
+    inset: auto;
+    margin: 0;
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
   }
 
   @media (prefers-reduced-motion: no-preference) {
     [popover].gp-popover {
-      transform: translateY(-4px) scale(0.985);
+      transform: translate3d(0, -4px, 0);
+    }
+
+    [popover].gp-popover[data-placement="top"] {
+      transform: translate3d(0, 4px, 0);
     }
   }
 
-  [popover].gp-popover:where(:popover-open, .\:popover-open):where(:not([data-closing])) {
+  [popover].gp-popover:where(:popover-open, .\:popover-open):where(:not([data-closing])),
+  [popover].gp-popover[data-placement="top"]:where(:popover-open, .\:popover-open):where(:not([data-closing])) {
     opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
 
-    @starting-style {
-      opacity: 0;
+  @media (prefers-reduced-motion: no-preference) {
+    [popover].gp-popover:where(:popover-open, .\:popover-open):where(:not([data-closing])),
+    .gp-popover[data-fallback-open="true"] {
+      animation: gp-popover-enter-down 160ms ease-out backwards;
     }
 
-    @media (prefers-reduced-motion: no-preference) {
-      transform: translateY(0) scale(1);
-
-      @starting-style {
-        transform: translateY(-4px) scale(0.985);
-      }
+    [popover].gp-popover[data-placement="top"]:where(:popover-open, .\:popover-open):where(:not([data-closing])),
+    .gp-popover[data-fallback-open="true"][data-placement="top"] {
+      animation-name: gp-popover-enter-up;
     }
   }
 
@@ -615,9 +682,207 @@
 
   @media (prefers-reduced-motion: reduce) {
     dialog.gp-dialog,
-    dialog.gp-dialog::backdrop,
+    dialog.gp-dialog::backdrop {
+      transition-duration: 0.01s;
+    }
+
     [popover].gp-popover {
       transition-duration: 0.01s;
+    }
+
+    [popover].gp-popover:where(:popover-open, .\:popover-open):where(:not([data-closing])),
+    .gp-popover[data-fallback-open="true"] {
+      animation: gp-popover-fade-only 90ms linear backwards;
+    }
+  }
+
+  /* Continuous layout & tab transitions (Frosted Grid Operate motion language) */
+  .gp-sidebar-shell {
+    transition:
+      width 240ms cubic-bezier(0.22, 1, 0.36, 1),
+      visibility 0s linear 0s;
+  }
+
+  .gp-sidebar-shell[data-open="false"] {
+    visibility: hidden;
+    pointer-events: none;
+    transition:
+      width 240ms cubic-bezier(0.22, 1, 0.36, 1),
+      visibility 0s linear 240ms;
+  }
+
+  .gp-sidebar-shell[data-resizing="true"] {
+    transition: none;
+  }
+
+  .gp-sidebar-inner {
+    transition:
+      transform 220ms cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 180ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .gp-sidebar-shell[data-open="false"] .gp-sidebar-inner {
+    transform: translate3d(-12px, 0, 0);
+    opacity: 0;
+  }
+
+  .gp-sidebar-shell[data-open="true"] .gp-sidebar-inner {
+    transform: translate3d(0, 0, 0);
+    opacity: 1;
+  }
+
+  .gp-collapsible {
+    display: grid;
+    grid-template-rows: 0fr;
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+    transition:
+      grid-template-rows 220ms cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 180ms cubic-bezier(0.22, 1, 0.36, 1),
+      visibility 0s linear 220ms;
+  }
+
+  .gp-collapsible[data-open="true"] {
+    grid-template-rows: 1fr;
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
+    transition:
+      grid-template-rows 220ms cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 180ms cubic-bezier(0.22, 1, 0.36, 1),
+      visibility 0s linear 0s;
+  }
+
+  .gp-collapsible > .gp-collapsible-inner {
+    overflow: hidden;
+    min-height: 0;
+  }
+
+  .gp-tab-indicator {
+    position: absolute;
+    top: 0;
+    left: 0;
+    pointer-events: none;
+    transition:
+      transform 220ms cubic-bezier(0.22, 1, 0.36, 1),
+      width 220ms cubic-bezier(0.22, 1, 0.36, 1),
+      height 220ms cubic-bezier(0.22, 1, 0.36, 1),
+      background-color 180ms ease,
+      opacity 140ms ease;
+  }
+
+  .gp-tab-indicator[data-animated="false"] {
+    transition: none;
+  }
+
+  @keyframes gp-tab-enter-forward {
+    from {
+      opacity: 0;
+      transform: translate3d(8px, 0, 0);
+    }
+    to {
+      opacity: 1;
+      transform: translate3d(0, 0, 0);
+    }
+  }
+
+  @keyframes gp-tab-enter-backward {
+    from {
+      opacity: 0;
+      transform: translate3d(-8px, 0, 0);
+    }
+    to {
+      opacity: 1;
+      transform: translate3d(0, 0, 0);
+    }
+  }
+
+  @keyframes gp-tab-enter-fade {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+
+  @keyframes gp-panel-enter {
+    from {
+      opacity: 0;
+      transform: translate3d(0, 4px, 0);
+    }
+    to {
+      opacity: 1;
+      transform: translate3d(0, 0, 0);
+    }
+  }
+
+  @keyframes gp-toast-enter {
+    from {
+      opacity: 0;
+      transform: translate3d(0, 8px, 0) scale(0.985);
+    }
+    to {
+      opacity: 1;
+      transform: translate3d(0, 0, 0) scale(1);
+    }
+  }
+
+  .gp-tab-panel-forward {
+    animation: gp-tab-enter-forward 180ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+
+  .gp-tab-panel-backward {
+    animation: gp-tab-enter-backward 180ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+
+  .gp-tab-panel-fade {
+    animation: gp-tab-enter-fade 150ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+
+  .gp-panel-enter {
+    animation: gp-panel-enter 180ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+
+  .gp-toast-enter {
+    animation: gp-toast-enter 200ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .gp-sidebar-shell:not([data-resizing="true"]) {
+      transition-duration: 90ms, 0s;
+    }
+    .gp-sidebar-shell[data-open="false"]:not([data-resizing="true"]) {
+      transition-delay: 0s, 90ms;
+    }
+    .gp-sidebar-inner {
+      transition: opacity 90ms linear;
+    }
+    .gp-sidebar-shell[data-open="false"] .gp-sidebar-inner {
+      transform: none;
+    }
+    .gp-collapsible {
+      transition:
+        opacity 90ms linear,
+        visibility 0s linear 90ms;
+    }
+    .gp-collapsible[data-open="true"] {
+      transition:
+        opacity 90ms linear,
+        visibility 0s linear 0s;
+    }
+    .gp-tab-indicator:not([data-animated="false"]) {
+      transition:
+        background-color 90ms linear,
+        opacity 90ms linear;
+    }
+    .gp-tab-panel-forward,
+    .gp-tab-panel-backward,
+    .gp-tab-panel-fade,
+    .gp-panel-enter,
+    .gp-toast-enter {
+      animation: gp-tab-enter-fade 90ms linear;
     }
   }
 

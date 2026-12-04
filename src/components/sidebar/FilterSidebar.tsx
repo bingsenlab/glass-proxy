@@ -14,7 +14,8 @@ import {
   Smartphone,
   Wifi,
 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { type ReactNode, useMemo, useState } from "react";
+import { Collapsible } from "@/components/ui";
 import { formatLocalizedNumber, useT } from "@/i18n";
 import { useAppStore } from "@/store/useAppStore";
 import { useFlowStore } from "@/store/useFlowStore";
@@ -22,6 +23,39 @@ import { useLayoutStore } from "@/store/useLayoutStore";
 import type { ProtocolFilter, StatusGroupFilter } from "@/types/filter";
 import { formatClientLabel } from "@/utils/format";
 import { isHostDecrypted } from "@/utils/sslRules";
+
+function SidebarSection({
+  title,
+  defaultOpen = true,
+  children,
+}: {
+  title: ReactNode;
+  defaultOpen?: boolean;
+  children: ReactNode;
+}) {
+  const [open, setOpen] = useState(defaultOpen);
+  return (
+    <div>
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+        className="group flex w-full cursor-pointer items-center justify-between rounded-[6px] px-2 py-1 text-[11px] font-medium text-fg-muted transition-colors hover:text-fg-secondary"
+      >
+        <span>{title}</span>
+        <ChevronRight
+          aria-hidden="true"
+          className={`h-3 w-3 shrink-0 opacity-60 transition-transform duration-200 ease-out group-hover:opacity-100 ${
+            open ? "rotate-90" : ""
+          }`}
+        />
+      </button>
+      <Collapsible open={open} innerClassName="pt-1">
+        {children}
+      </Collapsible>
+    </div>
+  );
+}
 
 export function FilterSidebar() {
   const { t, locale } = useT();
@@ -109,12 +143,9 @@ export function FilterSidebar() {
         )}
       </div>
 
-      <div className="flex-1 overflow-y-auto px-2.5 py-2.5 space-y-4">
+      <div className="flex-1 overflow-y-auto px-2.5 py-2.5 space-y-3.5">
         {/* Protocols */}
-        <details open className="group">
-          <summary className="flex cursor-pointer list-none items-center justify-between px-2 pb-1.5 text-[11px] font-medium text-fg-muted hover:text-fg-secondary">
-            <span>{t("sidebar.protocols")}</span>
-          </summary>
+        <SidebarSection title={t("sidebar.protocols")}>
           <div className="space-y-0.5">
             {protocolItems.map((item) => {
               const Icon = item.icon;
@@ -138,13 +169,10 @@ export function FilterSidebar() {
               );
             })}
           </div>
-        </details>
+        </SidebarSection>
 
         {/* Status Groups */}
-        <details open className="group">
-          <summary className="flex cursor-pointer list-none items-center justify-between px-2 pb-1.5 text-[11px] font-medium text-fg-muted hover:text-fg-secondary">
-            <span>{t("sidebar.status")}</span>
-          </summary>
+        <SidebarSection title={t("sidebar.status")}>
           <div className="space-y-0.5">
             {statusItems.map((item) => {
               const active = filter.statusGroup === item.id;
@@ -171,14 +199,11 @@ export function FilterSidebar() {
               );
             })}
           </div>
-        </details>
+        </SidebarSection>
 
         {/* Clients */}
         {(facets.clients?.length ?? 0) > 0 && (
-          <details open className="group">
-            <summary className="flex cursor-pointer list-none items-center justify-between px-2 pb-1.5 text-[11px] font-medium text-fg-muted hover:text-fg-secondary">
-              <span>{t("sidebar.clients", { count: facets.clients.length })}</span>
-            </summary>
+          <SidebarSection title={t("sidebar.clients", { count: facets.clients.length })}>
             <div className="space-y-0.5">
               {facets.clients.map((entry) => {
                 const active = filter.clientIp === entry.ip;
@@ -224,14 +249,11 @@ export function FilterSidebar() {
                 );
               })}
             </div>
-          </details>
+          </SidebarSection>
         )}
 
         {/* Domains Tree */}
-        <details open className="flex flex-col min-h-0">
-          <summary className="flex cursor-pointer list-none items-center justify-between px-2 pb-1.5 text-[11px] font-medium text-fg-muted hover:text-fg-secondary">
-            <span>{t("sidebar.domains", { count: facets.hosts.length })}</span>
-          </summary>
+        <SidebarSection title={t("sidebar.domains", { count: facets.hosts.length })}>
           {facets.hosts.length > 6 && (
             <input
               type="search"
@@ -299,7 +321,7 @@ export function FilterSidebar() {
               })
             )}
           </div>
-        </details>
+        </SidebarSection>
       </div>
     </aside>
   );

@@ -17,6 +17,16 @@ from .ws_hub import WsHub
 class ControlServer:
     """Loopback-only HTTP + WebSocket server sharing mitmproxy's asyncio event loop."""
 
+    _HOST_ONLY_PATHS = frozenset(
+        {
+            "/api/v1/cert/export",
+            "/api/v1/cert/import",
+            "/api/v1/wireguard/keys/identity",
+            "/api/v1/wireguard/keys/export",
+            "/api/v1/wireguard/keys/import",
+        }
+    )
+
     def __init__(
         self,
         *,
@@ -29,6 +39,7 @@ class ControlServer:
         self._config = config
         self._allowed_origins = set(config.allowed_origins)
         self._session_token = config.session_token
+        self._host_token = config.host_token
         self._ws_hub = ws_hub
 
         self.app = web.Application(middlewares=[self._security_middleware])
@@ -50,6 +61,11 @@ class ControlServer:
             return web.json_response({"error": "origin not allowed"}, status=403)
 
         if request.method == "OPTIONS":
+            if request.path in self._HOST_ONLY_PATHS:
+                return web.json_response(
+                    {"error": "host-only authorization required", "code": "forbidden"},
+                    status=403,
+                )
             resp: web.StreamResponse = web.Response(status=204)
             self._apply_cors(resp, origin)
             return resp
@@ -67,6 +83,22 @@ class ControlServer:
                 resp = web.json_response({"error": "invalid bearer token"}, status=401)
                 self._apply_cors(resp, origin)
                 return resp
+
+            # Sensitive Root CA private key operations (export & replacement import) are restricted
+            # strictly to the native desktop host (non-browser caller presenting the stdin-only
+            # host_token, never exposed to WebView JS or ordinary REST clients).
+            if request.path in self._HOST_ONLY_PATHS:
+                if origin is not None or not self._host_token:
+                    return web.json_response(
+                        {"error": "host-only authorization required", "code": "forbidden"},
+                        status=403,
+                    )
+                provided_host = request.headers.get("X-Glass-Host-Token", "")
+                if not hmac.compare_digest(provided_host, self._host_token):
+                    return web.json_response(
+                        {"error": "host-only authorization required", "code": "forbidden"},
+                        status=403,
+                    )
 
         try:
             response = await handler(request)

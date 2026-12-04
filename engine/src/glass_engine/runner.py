@@ -7,6 +7,7 @@ import errno
 import logging
 import os
 import signal
+import stat
 import sys
 import threading
 import uuid
@@ -17,8 +18,17 @@ from mitmproxy import options
 from mitmproxy.proxy import mode_servers, mode_specs
 from mitmproxy.tools import dump
 
-from .addon import GlassAddon
+from .addon import GlassAddon, _install_mitmproxy_quic_ignore_guard
 from .breakpoints import BreakpointManager
+from .ca_bundle import (
+    CaBundleError,
+    build_mitmproxy_certstore,
+    export_ca_bundle as build_ca_export_bundle,
+    get_active_ca_fingerprint,
+    install_ca_bundle as write_ca_bundle_files,
+    parse_and_validate_ca_bundle,
+    sync_derived_ca_files,
+)
 from .composer import execute_composed_request, repeat_existing_flow
 from .config import EngineConfig
 from .control.server import ControlServer
@@ -26,7 +36,11 @@ from .control.ws_hub import WsHub
 from .har import export_session_to_har, parse_har_archive
 from .host_mapping import HostMappingStore
 from .network_profile import NetworkProfileStore
-from .onboarding import CertPortalServer, compute_android_subject_hash_old
+from .onboarding import (
+    CertPortalServer,
+    compute_android_subject_hash_old,
+    load_authoritative_public_cert_pem,
+)
 from .protobuf_codec import ProtoSchemaStore
 from .proxy_recovery import restore_system_proxy_if_dirty
 from .rewrite_rules import RewriteRuleStore
@@ -37,12 +51,106 @@ from .storage.reader import StorageReader
 from .storage.writer import StorageWriter
 from .wireguard import (
     DEFAULT_WIREGUARD_PORT,
+    WireGuardKeysError,
     build_wireguard_client_conf,
+    build_wireguard_keys_export,
     build_wireguard_mode_spec,
     ensure_wireguard_keys,
+    ensure_wireguard_keys_strict,
+    install_wireguard_keys,
+    parse_and_validate_wireguard_keys,
+    read_wireguard_key_identity,
 )
 
 logger = logging.getLogger("glass_engine")
+
+# Valid non-empty positive spec whose Swift `InterceptConf.defaultAction` is `false` (reject all flows).
+# Used on macOS instead of `""`, which causes mitmproxy-rs 0.12.x's Network Extension to trap/skip clearing
+# `self.spec` and silently blackhole local traffic.
+_MACOS_NOOP_INTERCEPT_SPEC = "__glassproxy_noop_disabled__"
+_LOCAL_REDIRECTOR_SOCKET_DIR = Path("/tmp")
+_MACOS_SILENCE_FLUSH_SECONDS = 0.05
+# Set to True while `set_local_capture(...)` runs `_apply_modes` on macOS so `_guarded_stop()` only
+# detaches `_instance`: filter updates reuse the live `_server` in-place without dropping active flows,
+# and manual disable performs strict teardown + error reporting right after `_apply_modes`.
+_DEFER_LOCAL_REDIRECTOR_CLOSE = False
+
+
+def _cleanup_own_local_redirector_socket(
+    pid: int | None = None,
+    socket_dir: Path | None = None,
+) -> bool:
+    """Remove this process's own `/tmp/mitmproxy-<pid>` Unix socket after shutdown so same-PID re-enable succeeds."""
+    target_pid = os.getpid() if pid is None else pid
+    base_dir = _LOCAL_REDIRECTOR_SOCKET_DIR if socket_dir is None else socket_dir
+    sock_path = base_dir / f"mitmproxy-{target_pid}"
+    try:
+        st = sock_path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return False
+    if not stat.S_ISSOCK(st.st_mode):
+        return False
+    try:
+        sock_path.unlink(missing_ok=True)
+        return True
+    except OSError:
+        return False
+
+
+def _install_mitmproxy_local_stop_guard() -> None:
+    """Fix macOS LocalRedirectorInstance._stop() for both filter updates and full teardown.
+
+    - When updating the Local Capture filter while keeping capture enabled (`_REUSING_LOCAL_REDIRECTOR`),
+      only clear `_instance` so the immediately following `_start()` reuses the existing `_server` and
+      calls `set_intercept(new_spec)` atomically without disconnecting live flows.
+    - When genuinely disabling Local Capture or shutting down on macOS, silence the Network Extension
+      with `_MACOS_NOOP_INTERCEPT_SPEC` (avoiding upstream's broken `set_intercept("")`), flush briefly,
+      close IPC, wait for `wait_closed()`, and unlink our own `/tmp/mitmproxy-<pid>` socket.
+    """
+    orig_stop = mode_servers.LocalRedirectorInstance._stop
+    if getattr(orig_stop, "_glass_local_stop_guarded", False):
+        return
+
+    async def _guarded_stop(self: Any) -> None:
+        if sys.platform != "darwin":
+            if self.__class__._instance is None or self.__class__._server is None:
+                self.__class__._instance = None
+                return
+            await orig_stop(self)
+            return
+
+        cls = self.__class__
+        server = cls._server
+        cls._instance = None
+        if _DEFER_LOCAL_REDIRECTOR_CLOSE and server is not None:
+            # Caller (`set_local_capture`) either reuses `_server` for an updated filter or runs
+            # strict teardown immediately after `_apply_modes` completes.
+            return
+        if server is None:
+            _cleanup_own_local_redirector_socket()
+            return
+        try:
+            server.set_intercept(_MACOS_NOOP_INTERCEPT_SPEC)
+        except Exception:  # noqa: BLE001
+            pass
+        await asyncio.sleep(_MACOS_SILENCE_FLUSH_SECONDS)
+        wait_ok = False
+        try:
+            server.close()
+            await asyncio.wait_for(server.wait_closed(), timeout=2.0)
+            wait_ok = True
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            cls._instance = None
+            if wait_ok:
+                cls._server = None
+                _cleanup_own_local_redirector_socket()
+
+    setattr(_guarded_stop, "_glass_local_stop_guarded", True)
+    mode_servers.LocalRedirectorInstance._stop = _guarded_stop  # type: ignore[method-assign]
 
 
 def _install_mitmproxy_close_connection_guard() -> None:
@@ -85,7 +193,8 @@ def _install_mitmproxy_close_connection_guard() -> None:
     setattr(_guarded_close_connection, "_glass_close_guard", True)
     ConnectionHandler.close_connection = _guarded_close_connection  # type: ignore[method-assign]
 
-# Always excluded in "all apps" local transparent capture mode to avoid VPN loops and SSH/git hangs
+# Always excluded in "all apps" local transparent capture mode to avoid VPN loops,
+# macOS mDNSResponder/Surge Fake-IP DNS poisoning on NE teardown, and system daemon breakage.
 DEFAULT_LOCAL_EXCLUDES = (
     "!Surge",
     "!surge-mac",
@@ -95,8 +204,22 @@ DEFAULT_LOCAL_EXCLUDES = (
     "!tailscale",
     "!sing-box",
     "!Shadowrocket",
+    "!AdGuard",
+    "!adguard",
+    "!AdLock",
+    "!adlock",
+    "!CloudflareWARP",
+    "!warp-svc",
     "!GlassProxy",
     "!glass-proxy",
+    "!glass-engine",
+    "!mDNSResponder",
+    "!trustd",
+    "!ocspd",
+    "!apsd",
+    "!usbmuxd",
+    "!AMPDeviceDiscoveryAgent",
+    "!timed",
     "!ssh",
     "!ssh-agent",
 )
@@ -166,7 +289,10 @@ class EngineRunner:
         self.local_capture: bool = False
         self.local_capture_filter: str = ""
         self.wireguard_enabled: bool = False
-        self.wireguard_port: int = DEFAULT_WIREGUARD_PORT
+        self.wireguard_port: int = config.wireguard_port
+        self.wireguard_restore_state: str = "restoring" if config.wireguard_enabled else "idle"
+        self._wg_user_touched: bool = False
+        self._wg_restore_task: asyncio.Task[None] | None = None
         self.control_port: int = 0
         self.max_sessions: int = max(1, int(config.max_sessions))
         self.max_storage_mb: int = max(50, int(config.max_storage_mb))
@@ -176,6 +302,7 @@ class EngineRunner:
         self._wireguard_mode_obj: mode_specs.ProxyMode | None = None
         self._modes_lock = asyncio.Lock()
         self._session_lock = asyncio.Lock()
+        self._cert_lock = asyncio.Lock()
         self.ssl_rules = SslRuleStore(config.ssl_rules_path)
         self.rewrite_rules = RewriteRuleStore(config.rewrite_rules_path)
         self.breakpoints = BreakpointManager(config.breakpoints_path)
@@ -191,6 +318,10 @@ class EngineRunner:
         self._control_server: ControlServer | None = None
         self._addon: GlassAddon | None = None
         self._master: dump.DumpMaster | None = None
+        self._master_task: asyncio.Task[None] | None = None
+        self._silenced_redirector: Any = None
+        self._closed_redirector: Any = None
+        self._delayed_close_handle: asyncio.TimerHandle | None = None
         self._shutdown_requested = asyncio.Event()
         self._parent_died_unexpectedly = False
         self._parent_pid: int = config.parent_pid if config.parent_pid is not None else os.getppid()
@@ -234,6 +365,7 @@ class EngineRunner:
 
     async def set_local_capture(self, enabled: bool, app_filter: str | None = None) -> dict[str, Any]:
         """Hot-toggle mitmproxy OS-level transparent local capture without restarting the sidecar."""
+        global _DEFER_LOCAL_REDIRECTOR_CLOSE
         async with self._modes_lock:
             if self._master is None or self._base_mode_obj is None:
                 raise RuntimeError("Proxy engine is not initialized yet")
@@ -244,19 +376,45 @@ class EngineRunner:
                 mode_specs.ProxyMode.parse(build_local_mode_spec(normalized_filter)) if enabled else None
             )
 
-            ok, errors = await self._apply_modes(self._compose_active_modes())
-            if not ok:
-                self._local_mode_obj = prev_local
-                rb_ok, rb_errors = await self._apply_modes(self._compose_active_modes())
-                if not rb_ok:
-                    self._local_mode_obj = None
-                    self.local_capture = False
-                    errors = [*errors, f"rollback also failed: {' | '.join(rb_errors) or 'unknown error'}"]
-                detail = " | ".join(errors) or (
-                    "Failed to start OS transparent capture (Mitmproxy Redirector). "
-                    "Please approve the Network Extension / permission prompt in macOS System Settings."
-                )
-                raise RuntimeError(detail)
+            # Before starting a brand-new Local Capture redirector on macOS, clear any stale socket
+            # for our own PID and reset lifecycle sentinels so a newly allocated server is never skipped.
+            if enabled and sys.platform == "darwin" and mode_servers.LocalRedirectorInstance._server is None:
+                self._silenced_redirector = None
+                self._closed_redirector = None
+                _cleanup_own_local_redirector_socket()
+
+            # Defer closing `_server` inside `_guarded_stop()` during `set_local_capture` on macOS:
+            # - When updating filter while staying enabled, `_start()` reuses the live `_server` in-place.
+            # - When manually disabling, `_shutdown_local_redirector_cleanly(strict=True)` below executes
+            #   the teardown and propagates any silence/close error instead of swallowing it.
+            defer_close = bool(
+                sys.platform == "darwin"
+                and mode_servers.LocalRedirectorInstance._server is not None
+            )
+            _DEFER_LOCAL_REDIRECTOR_CLOSE = defer_close
+            try:
+                ok, errors = await self._apply_modes(self._compose_active_modes())
+                if not ok:
+                    self._local_mode_obj = prev_local
+                    rb_ok, rb_errors = await self._apply_modes(self._compose_active_modes())
+                    if not rb_ok:
+                        self._local_mode_obj = None
+                        self.local_capture = False
+                        if sys.platform == "darwin":
+                            await self._shutdown_local_redirector_cleanly()
+                        errors = [*errors, f"rollback also failed: {' | '.join(rb_errors) or 'unknown error'}"]
+                    detail = " | ".join(errors) or (
+                        "Failed to start OS transparent capture (Mitmproxy Redirector). "
+                        "Please approve the Network Extension / permission prompt in macOS System Settings."
+                    )
+                    raise RuntimeError(detail)
+            finally:
+                _DEFER_LOCAL_REDIRECTOR_CLOSE = False
+
+            if not enabled and sys.platform == "darwin":
+                # Manual disable must verify clean redirector teardown and surface IPC/close failures
+                # instead of silently reporting success to the UI.
+                await self._shutdown_local_redirector_cleanly(strict=True)
 
             self.local_capture = enabled
             self.local_capture_filter = normalized_filter
@@ -265,50 +423,239 @@ class EngineRunner:
                 "app_filter": self.local_capture_filter,
             }
 
+    async def _set_wireguard_locked(
+        self,
+        enabled: bool,
+        port: int | None = None,
+        *,
+        strict_existing_keys: bool = False,
+    ) -> dict[str, Any]:
+        if self._master is None or self._base_mode_obj is None:
+            raise RuntimeError("Proxy engine is not initialized yet")
+
+        target_port = port if port is not None else self.wireguard_port
+        prev_wg = self._wireguard_mode_obj
+        if enabled:
+            spec = build_wireguard_mode_spec(self.wireguard_conf_path, target_port)
+            parsed_mode = mode_specs.ProxyMode.parse(spec)
+            key_loader = ensure_wireguard_keys_strict if strict_existing_keys else ensure_wireguard_keys
+            await asyncio.to_thread(key_loader, self.wireguard_conf_path)
+            self._wireguard_mode_obj = parsed_mode
+        else:
+            self._wireguard_mode_obj = None
+
+        ok, errors = await self._apply_modes(self._compose_active_modes())
+        if not ok:
+            self._wireguard_mode_obj = prev_wg
+            rb_ok, rb_errors = await self._apply_modes(self._compose_active_modes())
+            if not rb_ok:
+                self._wireguard_mode_obj = None
+                self.wireguard_enabled = False
+                errors = [*errors, f"rollback also failed: {' | '.join(rb_errors) or 'unknown error'}"]
+            detail = " | ".join(errors) or f"Failed to start WireGuard server on UDP port {target_port}"
+            raise RuntimeError(detail)
+
+        self.wireguard_enabled = enabled
+        if enabled:
+            self.wireguard_port = target_port
+        self.wireguard_restore_state = "ok" if enabled else "idle"
+        return {
+            "enabled": self.wireguard_enabled,
+            "port": self.wireguard_port,
+            "restore_state": self.wireguard_restore_state,
+        }
+
+    async def _acquire_modes_lock_bounded(self, timeout: float = 8.0) -> None:
+        try:
+            await asyncio.wait_for(self._modes_lock.acquire(), timeout=timeout)
+        except asyncio.TimeoutError as exc:
+            raise WireGuardKeysError(
+                "mode_busy",
+                "Another capture mode operation (such as Local Capture authorization) is still in progress. Wait for it to finish and retry.",
+            ) from exc
+
     async def set_wireguard(self, enabled: bool, port: int | None = None) -> dict[str, Any]:
         """Hot-toggle mitmproxy WireGuard mode for zero-friction iOS/Android/Flutter capture."""
+        self._wg_user_touched = True
+        await self._acquire_modes_lock_bounded()
+        try:
+            return await self._set_wireguard_locked(enabled, port)
+        finally:
+            self._modes_lock.release()
+
+    async def _auto_restore_wireguard(self) -> None:
+        """Restore persisted WireGuard tunnel asynchronously after sidecar `ready`."""
         async with self._modes_lock:
-            if self._master is None or self._base_mode_obj is None:
-                raise RuntimeError("Proxy engine is not initialized yet")
+            if self._wg_user_touched or self._shutdown_requested.is_set():
+                return
+            try:
+                await self._set_wireguard_locked(
+                    True,
+                    self.config.wireguard_port,
+                    strict_existing_keys=True,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Failed to auto-restore WireGuard tunnel on UDP port %s: %s",
+                    self.config.wireguard_port,
+                    exc,
+                )
+                self.wireguard_enabled = False
+                self.wireguard_restore_state = "failed"
+            if self._ws_hub is not None:
+                await self._ws_hub.broadcast_immediate(
+                    {
+                        "type": "wireguard.changed",
+                        "enabled": self.wireguard_enabled,
+                        "port": self.wireguard_port,
+                        "restore_state": self.wireguard_restore_state,
+                    }
+                )
 
-            target_port = port if port is not None else self.wireguard_port
-            prev_wg = self._wireguard_mode_obj
-            if enabled:
-                ensure_wireguard_keys(self.wireguard_conf_path)
-                spec = build_wireguard_mode_spec(self.wireguard_conf_path, target_port)
-                self._wireguard_mode_obj = mode_specs.ProxyMode.parse(spec)
-            else:
-                self._wireguard_mode_obj = None
-
-            ok, errors = await self._apply_modes(self._compose_active_modes())
-            if not ok:
-                self._wireguard_mode_obj = prev_wg
-                rb_ok, rb_errors = await self._apply_modes(self._compose_active_modes())
-                if not rb_ok:
-                    self._wireguard_mode_obj = None
-                    self.wireguard_enabled = False
-                    errors = [*errors, f"rollback also failed: {' | '.join(rb_errors) or 'unknown error'}"]
-                detail = " | ".join(errors) or f"Failed to start WireGuard server on UDP port {target_port}"
-                raise RuntimeError(detail)
-
-            self.wireguard_enabled = enabled
-            if enabled:
-                self.wireguard_port = target_port
+    async def get_wireguard_client_config(self, endpoint_ip: str) -> dict[str, Any]:
+        await self._acquire_modes_lock_bounded()
+        try:
+            info = await asyncio.to_thread(
+                build_wireguard_client_conf,
+                conf_path=self.wireguard_conf_path,
+                endpoint_ip=endpoint_ip,
+                port=self.wireguard_port,
+            )
             return {
+                "enabled": self.wireguard_enabled,
+                **info,
+            }
+        finally:
+            self._modes_lock.release()
+
+    async def get_wireguard_key_identity(self) -> dict[str, str]:
+        await self._acquire_modes_lock_bounded()
+        try:
+            return await asyncio.to_thread(read_wireguard_key_identity, self.wireguard_conf_path)
+        finally:
+            self._modes_lock.release()
+
+    async def export_wireguard_keys(
+        self,
+        *,
+        expected_server_public_key: str | None = None,
+        expected_client_public_key: str | None = None,
+    ) -> tuple[bytes, str]:
+        await self._acquire_modes_lock_bounded()
+        try:
+            return await asyncio.to_thread(
+                build_wireguard_keys_export,
+                self.wireguard_conf_path,
+                expected_server_public_key=expected_server_public_key,
+                expected_client_public_key=expected_client_public_key,
+            )
+        finally:
+            self._modes_lock.release()
+
+    async def validate_wireguard_keys(self, raw: bytes) -> dict[str, Any]:
+        await self._acquire_modes_lock_bounded()
+        try:
+            validated = await asyncio.to_thread(parse_and_validate_wireguard_keys, raw)
+            return {
+                "valid": True,
+                "imported": False,
+                "server_public_key": validated["server_public_key"],
+                "client_public_key": validated["client_public_key"],
                 "enabled": self.wireguard_enabled,
                 "port": self.wireguard_port,
             }
+        finally:
+            self._modes_lock.release()
 
-    def get_wireguard_client_config(self, endpoint_ip: str) -> dict[str, Any]:
-        info = build_wireguard_client_conf(
-            conf_path=self.wireguard_conf_path,
-            endpoint_ip=endpoint_ip,
-            port=self.wireguard_port,
-        )
-        return {
-            "enabled": self.wireguard_enabled,
-            **info,
-        }
+    async def import_wireguard_keys(
+        self,
+        raw: bytes,
+        *,
+        expected_server_public_key: str | None = None,
+        expected_client_public_key: str | None = None,
+    ) -> dict[str, Any]:
+        await self._acquire_modes_lock_bounded()
+        try:
+            validated = await asyncio.to_thread(parse_and_validate_wireguard_keys, raw)
+            if (
+                expected_server_public_key
+                and validated["server_public_key"] != expected_server_public_key.strip()
+            ) or (
+                expected_client_public_key
+                and validated["client_public_key"] != expected_client_public_key.strip()
+            ):
+                raise WireGuardKeysError(
+                    "key_mismatch",
+                    "Imported WireGuard keypair changed between confirmation and commit.",
+                )
+
+            conf_path = self.wireguard_conf_path
+            prev_keys: dict[str, str] | None = None
+            if conf_path.exists():
+                try:
+                    prev_keys = await asyncio.to_thread(
+                        parse_and_validate_wireguard_keys,
+                        conf_path.read_bytes(),
+                    )
+                except Exception:  # noqa: BLE001
+                    prev_keys = None
+
+            meta = await asyncio.to_thread(install_wireguard_keys, conf_path, validated)
+
+            # Hot-reload running WireGuard listener so mitmproxy picks up the imported keypair.
+            if self.wireguard_enabled and self._master is not None and self._base_mode_obj is not None:
+                spec = build_wireguard_mode_spec(conf_path, self.wireguard_port)
+                self._wireguard_mode_obj = None
+                await self._apply_modes(self._compose_active_modes())
+                self._wireguard_mode_obj = mode_specs.ProxyMode.parse(spec)
+                ok, errors = await self._apply_modes(self._compose_active_modes())
+                if not ok:
+                    rollback_errors: list[str] = []
+                    if prev_keys is not None:
+                        try:
+                            await asyncio.to_thread(install_wireguard_keys, conf_path, prev_keys)
+                            self._wireguard_mode_obj = None
+                            await self._apply_modes(self._compose_active_modes())
+                            self._wireguard_mode_obj = mode_specs.ProxyMode.parse(spec)
+                            rb_ok, rb_errs = await self._apply_modes(self._compose_active_modes())
+                            if not rb_ok:
+                                self._wireguard_mode_obj = None
+                                await self._apply_modes(self._compose_active_modes())
+                                self.wireguard_enabled = False
+                                rollback_errors.append(f"rollback restart failed: {' | '.join(rb_errs)}")
+                        except Exception as rb_exc:  # noqa: BLE001
+                            self._wireguard_mode_obj = None
+                            self.wireguard_enabled = False
+                            rollback_errors.append(f"rollback failed: {rb_exc}")
+                    else:
+                        self._wireguard_mode_obj = None
+                        await self._apply_modes(self._compose_active_modes())
+                        self.wireguard_enabled = False
+
+                    if not self.wireguard_enabled and self._ws_hub is not None:
+                        await self._ws_hub.broadcast_immediate(
+                            {
+                                "type": "wireguard.changed",
+                                "enabled": False,
+                                "port": self.wireguard_port,
+                                "restore_state": self.wireguard_restore_state,
+                            }
+                        )
+                    detail = " | ".join([*errors, *rollback_errors]) or (
+                        "Failed to reload WireGuard server with imported keys"
+                    )
+                    raise RuntimeError(detail)
+
+            return {
+                "valid": True,
+                "imported": True,
+                "server_public_key": meta["server_public_key"],
+                "client_public_key": meta["client_public_key"],
+                "enabled": self.wireguard_enabled,
+                "port": self.wireguard_port,
+            }
+        finally:
+            self._modes_lock.release()
 
     async def set_cert_portal(self, enabled: bool) -> dict[str, Any]:
         if enabled:
@@ -318,11 +665,136 @@ class EngineRunner:
         return {"enabled": False, "port": 0}
 
     def get_android_cert_hash(self) -> dict[str, str]:
-        pem = self.config.certs_dir / "mitmproxy-ca-cert.pem"
-        if not pem.exists():
+        pem_bytes = load_authoritative_public_cert_pem(self.config.certs_dir)
+        if pem_bytes is None:
             raise FileNotFoundError("CA certificate not generated yet")
-        h = compute_android_subject_hash_old(pem)
+        pem = self.config.certs_dir / "mitmproxy-ca-cert.pem"
+        h = compute_android_subject_hash_old(pem_bytes)
         return {"hash": h, "filename": f"{h}.0", "pem_path": str(pem)}
+
+    async def export_ca_bundle(
+        self,
+        password: str,
+        *,
+        expected_fingerprint: str | None = None,
+    ) -> tuple[bytes, str]:
+        async with self._cert_lock:
+            return await asyncio.to_thread(
+                build_ca_export_bundle,
+                self.config.certs_dir,
+                password,
+                expected_fingerprint=expected_fingerprint,
+            )
+
+    async def validate_ca_bundle(
+        self,
+        raw: bytes,
+        *,
+        filename: str = "",
+        password: str | None = None,
+    ) -> dict[str, Any]:
+        bundle = await asyncio.to_thread(
+            parse_and_validate_ca_bundle,
+            raw,
+            filename=filename,
+            password=password,
+        )
+        return bundle.to_metadata_dict(imported=False)
+
+    async def import_ca_bundle(
+        self,
+        raw: bytes,
+        *,
+        filename: str = "",
+        password: str | None = None,
+        expected_fingerprint: str | None = None,
+        expected_current_fingerprint: str | None = None,
+    ) -> dict[str, Any]:
+        async with self._cert_lock:
+            # Snapshot mitmproxy options on the event loop so all crypto, disk fsync, and CertStore
+            # construction execute off-loop without stalling active TLS/HTTP traffic.
+            tlsconfig = self._master.addons.get("tlsconfig") if self._master is not None else None
+            should_prepare_store = tlsconfig is not None
+            key_size = 2048
+            passphrase: bytes | None = None
+            custom_certspecs: list[str] = []
+            if self._master is not None:
+                opts = getattr(self._master, "options", None)
+                if opts is not None:
+                    raw_key_size = getattr(opts, "key_size", 2048)
+                    if isinstance(raw_key_size, int) and raw_key_size > 0:
+                        key_size = raw_key_size
+                    raw_pass = getattr(opts, "cert_passphrase", None)
+                    if isinstance(raw_pass, str) and raw_pass:
+                        passphrase = raw_pass.encode("utf-8")
+                    raw_certs = getattr(opts, "certs", None)
+                    if isinstance(raw_certs, (list, tuple)):
+                        custom_certspecs = [str(c) for c in raw_certs]
+
+            expected_fp_upper = expected_fingerprint.strip().upper() if expected_fingerprint else None
+            expected_cur_upper = (
+                expected_current_fingerprint.strip().upper()
+                if expected_current_fingerprint
+                else None
+            )
+
+            def _validate_install_and_build() -> tuple[dict[str, Any], Any]:
+                if expected_cur_upper is not None:
+                    live_fp = get_active_ca_fingerprint(self.config.certs_dir)
+                    if expected_cur_upper == "NONE":
+                        if live_fp is not None:
+                            raise CaBundleError(
+                                "fingerprint_mismatch",
+                                "An active CA certificate was created before import completed. Please confirm and retry.",
+                            )
+                    elif (live_fp or "") != expected_cur_upper:
+                        raise CaBundleError(
+                            "fingerprint_mismatch",
+                            "Active CA certificate changed before import completed. Please confirm and retry.",
+                        )
+
+                bundle = parse_and_validate_ca_bundle(
+                    raw,
+                    filename=filename,
+                    password=password,
+                )
+                if expected_fp_upper and bundle.fingerprint_sha256.upper() != expected_fp_upper:
+                    raise CaBundleError(
+                        "fingerprint_mismatch",
+                        "Certificate fingerprint changed between confirmation and import.",
+                    )
+                prepared_store: list[Any] = []
+
+                def _prepare_certstore() -> None:
+                    prepared_store.clear()
+                    prepared_store.append(
+                        build_mitmproxy_certstore(
+                            self.config.certs_dir,
+                            key_size=key_size,
+                            passphrase=passphrase,
+                            custom_certspecs=custom_certspecs,
+                        )
+                    )
+
+                result = write_ca_bundle_files(
+                    self.config.certs_dir,
+                    bundle,
+                    on_after_replace=_prepare_certstore if should_prepare_store else None,
+                )
+                return result, (prepared_store[0] if prepared_store else None)
+
+            result, new_store = await asyncio.to_thread(_validate_install_and_build)
+
+            # Perform only the pointer swap back on the event loop (sub-microsecond, zero I/O).
+            if self._master is not None:
+                live_tlsconfig = self._master.addons.get("tlsconfig")
+                if live_tlsconfig is not None:
+                    if new_store is not None and hasattr(live_tlsconfig, "certstore"):
+                        live_tlsconfig.certstore = new_store
+                    else:
+                        live_tlsconfig.configure({"confdir"})
+
+            return result
 
     async def clear_session(self) -> str:
         async with self._session_lock:
@@ -409,6 +881,8 @@ class EngineRunner:
             raw_bytes,
             default_name=default_name,
         )
+        if not entries:
+            raise ValueError("HAR archive contains no valid request entries.")
         await self._writer.prune_storage(
             active_session_id=self.session_id,
             max_sessions=max(1, self.max_sessions - 1),
@@ -544,12 +1018,66 @@ class EngineRunner:
             "size_bytes": len(payload_bytes),
         }
 
+    def _silence_local_redirector_now(self, *, strict: bool = False) -> tuple[Any, bool, Exception | None]:
+        """Synchronously switch OS redirector to intercept nothing BEFORE closing its IPC channel.
+
+        Returns `(server, newly_silenced, intercept_error)`. On macOS, uses `_MACOS_NOOP_INTERCEPT_SPEC`
+        so the Swift Network Extension sets `defaultAction = false` without hitting its empty-spec trap.
+        """
+        self.local_capture = False
+        server = mode_servers.LocalRedirectorInstance._server
+        mode_servers.LocalRedirectorInstance._instance = None
+        if server is None:
+            return None, False, None
+        if self._silenced_redirector is server:
+            return server, False, None
+        spec = _MACOS_NOOP_INTERCEPT_SPEC if sys.platform == "darwin" else ""
+        intercept_error: Exception | None = None
+        try:
+            server.set_intercept(spec)
+        except Exception as exc:  # noqa: BLE001
+            intercept_error = exc
+            if not strict:
+                logger.warning("Failed to silence local redirector before close: %s", exc)
+        self._silenced_redirector = server
+        return server, True, intercept_error
+
+    def _close_local_redirector_now(self, server: Any) -> Exception | None:
+        if server is None:
+            return None
+        if self._closed_redirector is server:
+            return None
+        self._closed_redirector = server
+        try:
+            server.close()
+            return None
+        except Exception as exc:  # noqa: BLE001
+            return exc
+
     def request_shutdown(self) -> None:
         if not self._shutdown_requested.is_set():
             self._shutdown_requested.set()
             self.breakpoints.resume_all(action="resume")
+            # 1. Immediately switch the redirector to reject all new flows BEFORE closing IPC,
+            #    then schedule closing the IPC socket after a short flush window in case active
+            #    connections delay `master_task` from reaching `finally:`.
+            server, _, _ = self._silence_local_redirector_now(strict=False)
+            if server is not None:
+                try:
+                    loop = asyncio.get_running_loop()
+                    self._delayed_close_handle = loop.call_later(
+                        _MACOS_SILENCE_FLUSH_SECONDS,
+                        self._close_local_redirector_now,
+                        server,
+                    )
+                except RuntimeError:
+                    self._close_local_redirector_now(server)
             if self._master is not None:
                 self._master.shutdown()
+        elif self._master_task is not None and not self._master_task.done():
+            # Escalated shutdown signal (e.g. SIGTERM fallback after stdin shutdown timed out):
+            # cancel master_task so `finally:` cleanup runs instead of hitting SIGKILL.
+            self._master_task.cancel()
 
     def _start_stdin_watchdog(self, loop: asyncio.AbstractEventLoop) -> None:
         """Monitors stdin pipe EOF so sidecar exits immediately if parent dies unexpectedly."""
@@ -585,9 +1113,21 @@ class EngineRunner:
 
     async def run(self, on_ready: Callable[[dict[str, Any]], None] | None = None) -> None:
         _install_mitmproxy_close_connection_guard()
+        _install_mitmproxy_quic_ignore_guard()
+        _install_mitmproxy_local_stop_guard()
         loop = asyncio.get_running_loop()
         self.config.data_dir.mkdir(parents=True, exist_ok=True)
         self.config.certs_dir.mkdir(parents=True, exist_ok=True)
+        # Best-effort crash recovery: ensure derived CA files match authoritative mitmproxy-ca.pem
+        # before serving, without blocking startup when certs_dir is read-only and capture files exist.
+        try:
+            await asyncio.to_thread(sync_derived_ca_files, self.config.certs_dir)
+        except OSError as exc:
+            logger.warning(
+                "Could not synchronize derived CA artifacts in %s (capture will still start if mitmproxy-ca.pem is readable): %s",
+                self.config.certs_dir,
+                exc,
+            )
 
         self._blob_store = BlobStore(self.config.blobs_dir, threshold_bytes=self.config.blob_threshold_bytes)
         self._writer = StorageWriter(self.config.db_path, self._blob_store)
@@ -608,6 +1148,7 @@ class EngineRunner:
                 "local_capture_filter": self.local_capture_filter,
                 "wireguard_enabled": self.wireguard_enabled,
                 "wireguard_port": self.wireguard_port,
+                "wireguard_restore_state": self.wireguard_restore_state,
                 "cert_portal_port": self.cert_portal_port,
                 "ssl_rules": self.ssl_rules.snapshot(),
                 "rewrite_rules": self.rewrite_rules.snapshot(),
@@ -689,6 +1230,7 @@ class EngineRunner:
             self._start_stdin_watchdog(loop)
 
         master_task = asyncio.create_task(self._master.run(), name="glass-mitmproxy")
+        self._master_task = master_task
         try:
             ready_waiter = asyncio.create_task(proxy_ready.wait())
             done, pending = await asyncio.wait(
@@ -724,8 +1266,26 @@ class EngineRunner:
             if on_ready is not None:
                 on_ready(ready_payload)
 
-            await master_task
+            if self.config.wireguard_enabled and not self._wg_user_touched:
+                self._wg_restore_task = asyncio.create_task(
+                    self._auto_restore_wireguard(),
+                    name="glass-wireguard-restore",
+                )
+
+            try:
+                await master_task
+            except asyncio.CancelledError:
+                if not self._shutdown_requested.is_set():
+                    raise
         finally:
+            if self._wg_restore_task is not None and not self._wg_restore_task.done():
+                self._wg_restore_task.cancel()
+                try:
+                    await self._wg_restore_task
+                except asyncio.CancelledError:
+                    pass
+            self._wg_restore_task = None
+            self._master_task = None
             root_logger.removeHandler(startup_errors)
             # Stop accepting new captures and release any paused breakpoints so shutdown never hangs
             if self._addon is not None:
@@ -747,26 +1307,71 @@ class EngineRunner:
                     master_task.cancel()
             await self._cert_portal.stop()
             await self._control_server.stop()
-            await self._writer.close()
+            if self._writer is not None:
+                try:
+                    await asyncio.wait_for(
+                        self._writer.finalize_session_on_shutdown(self.session_id),
+                        timeout=5.0,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Failed to finalize session on shutdown: %s", exc)
+                await self._writer.close()
 
-    async def _shutdown_local_redirector_cleanly(self) -> None:
-        """Ensure OS transparent proxy stops intercepting and Mitmproxy Redirector tears down cleanly."""
-        self.local_capture = False
-        server = mode_servers.LocalRedirectorInstance._server
+    async def _shutdown_local_redirector_cleanly(self, *, strict: bool = False) -> None:
+        """Ensure OS transparent proxy stops intercepting, closes IPC, and unlinks our per-PID socket.
+
+        When `strict=True` (manual `set_local_capture(False)`), raises `RuntimeError` if silencing,
+        closing, or waiting for IPC teardown fails instead of silently reporting success to the UI.
+        """
+        if self._delayed_close_handle is not None:
+            self._delayed_close_handle.cancel()
+            self._delayed_close_handle = None
+
+        server, _newly_silenced, intercept_error = self._silence_local_redirector_now(strict=strict)
         if server is None:
+            if sys.platform == "darwin":
+                _cleanup_own_local_redirector_socket()
             return
+
+        # Give the noop intercept spec a brief window to flush to the Network Extension before
+        # dropping the control channel socket.
+        if sys.platform == "darwin" and self._closed_redirector is not server:
+            await asyncio.sleep(_MACOS_SILENCE_FLUSH_SECONDS)
+
+        close_error = self._close_local_redirector_now(server)
+        wait_error: Exception | None = None
         try:
-            server.set_intercept("")
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            server.close()
             await asyncio.wait_for(server.wait_closed(), timeout=2.0)
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            wait_error = exc
         finally:
-            mode_servers.LocalRedirectorInstance._server = None
             mode_servers.LocalRedirectorInstance._instance = None
+            if wait_error is None:
+                # Only clear `_server` and unlink the Unix socket once `wait_closed()` confirms
+                # teardown completed; on timeout keep `_server` intact so retries can wait again.
+                mode_servers.LocalRedirectorInstance._server = None
+                if self._silenced_redirector is server:
+                    self._silenced_redirector = None
+                if self._closed_redirector is server:
+                    self._closed_redirector = None
+                if sys.platform == "darwin":
+                    _cleanup_own_local_redirector_socket()
+
+        if strict:
+            failures = [
+                f"{label}: {err}"
+                for label, err in (
+                    ("set_intercept", intercept_error),
+                    ("close", close_error),
+                    ("wait_closed", wait_error),
+                )
+                if err is not None
+            ]
+            if failures:
+                raise RuntimeError(
+                    "Failed to cleanly disable OS transparent capture (Mitmproxy Redirector): "
+                    + "; ".join(failures)
+                )
 
     def _raise_startup_failure(self, exc: BaseException | None, messages: list[str]) -> None:
         combined = " | ".join(messages)

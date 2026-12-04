@@ -574,8 +574,80 @@ class StorageReader:
                 "total_bytes": total,
                 "encoding": row["encoding"],
                 "content_type": row["content_type"],
+                "sha256": row["sha256"],
                 "is_binary": bool(row["is_binary"]),
                 "is_truncated": bool(row["is_truncated"]) or len(data) < total,
+            }
+        finally:
+            conn.close()
+
+    def get_flow_body_meta(self, *, flow_id: str, side: str) -> dict[str, Any] | None:
+        """Read lightweight body metadata without loading payload bytes."""
+        if side not in ("request", "response"):
+            raise ValueError("side must be 'request' or 'response'")
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                """
+                SELECT encoding, content_type, size_bytes, decoded_size_bytes,
+                       is_binary, is_truncated, sha256,
+                       CASE WHEN blob_rel_path IS NOT NULL THEN 1 ELSE 0 END AS is_blob
+                FROM flow_bodies
+                WHERE flow_id = ? AND side = ?
+                """,
+                (flow_id, side),
+            ).fetchone()
+            if not row:
+                return None
+            return {
+                "encoding": row["encoding"],
+                "content_type": row["content_type"],
+                "size_bytes": int(row["size_bytes"] or 0),
+                "decoded_size_bytes": int(row["decoded_size_bytes"] or 0),
+                "is_binary": bool(row["is_binary"]),
+                "is_truncated": bool(row["is_truncated"]),
+                "is_blob": bool(row["is_blob"]),
+                "sha256": row["sha256"],
+            }
+        finally:
+            conn.close()
+
+    def read_flow_body_slice(
+        self,
+        *,
+        flow_id: str,
+        side: str,
+        offset: int,
+        limit: int,
+    ) -> dict[str, Any] | None:
+        """Read a targeted byte range directly from inline SQLite body or disk BlobStore."""
+        if side not in ("request", "response"):
+            raise ValueError("side must be 'request' or 'response'")
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                """
+                SELECT content_type, is_binary, is_truncated, sha256, inline_body, blob_rel_path
+                FROM flow_bodies
+                WHERE flow_id = ? AND side = ?
+                """,
+                (flow_id, side),
+            ).fetchone()
+            if not row:
+                return None
+            chunk, total = self.blob_store.read_slice(
+                row["inline_body"],
+                row["blob_rel_path"],
+                offset=offset,
+                limit=limit,
+            )
+            return {
+                "data": chunk,
+                "total_bytes": total,
+                "content_type": row["content_type"],
+                "sha256": row["sha256"],
+                "is_binary": bool(row["is_binary"]),
+                "is_truncated": bool(row["is_truncated"]),
             }
         finally:
             conn.close()

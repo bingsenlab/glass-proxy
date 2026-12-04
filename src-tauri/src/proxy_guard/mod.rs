@@ -2,7 +2,7 @@ pub mod state_file;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use tracing::{info, warn};
@@ -104,6 +104,7 @@ impl ProxyGuard {
 
         // Idempotent guard: NEVER overwrite original backups for already-managed services,
         // while still capturing any newly active interface (e.g. Wi-Fi -> Ethernet switch) before modifying it.
+        // Preserve original endpoints verbatim (including disabled ones) so user settings are never lost.
         let fresh = self.provider.capture_snapshot()?;
         let backup = match existing_state {
             Some(existing) if existing.active => merge_snapshots(existing.backup, fresh.clone()),
@@ -269,16 +270,37 @@ fn merge_snapshots(
 }
 
 fn restore_from_disk_best_effort(state_path: &Path, provider: &dyn SystemProxyProvider) -> bool {
+    restore_from_disk_with_retries(state_path, provider, 3, Duration::from_millis(120))
+}
+
+fn restore_from_disk_with_retries(
+    state_path: &Path,
+    provider: &dyn SystemProxyProvider,
+    max_attempts: usize,
+    retry_delay: Duration,
+) -> bool {
     let _flock = acquire_state_lock(state_path).ok();
     let my_pid = std::process::id();
+    let attempts = max_attempts.max(1);
     if let Ok(Some(existing)) = load_state(state_path) {
         if existing.active && (existing.owner_pid == my_pid || !is_pid_alive(existing.owner_pid)) {
-            if let Err(e) = provider.restore_snapshot(&existing.backup) {
-                eprintln!("[GlassProxy] Failed to restore system proxy during exit/panic: {e}");
-                return false;
+            for attempt in 1..=attempts {
+                match provider.restore_snapshot(&existing.backup) {
+                    Ok(()) => {
+                        remove_state(state_path);
+                        return true;
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "[GlassProxy] System proxy restore attempt {attempt}/{attempts} failed during exit/panic: {e}"
+                        );
+                        if attempt < attempts && !retry_delay.is_zero() {
+                            std::thread::sleep(retry_delay);
+                        }
+                    }
+                }
             }
-            remove_state(state_path);
-            return true;
+            return false;
         }
     }
     false
@@ -301,6 +323,7 @@ mod tests {
         restore_calls: Mutex<Vec<PlatformProxySnapshot>>,
         fail_enable: Mutex<bool>,
         fail_restore: Mutex<bool>,
+        fail_restore_times: Mutex<usize>,
     }
 
     impl MockProxyProvider {
@@ -326,6 +349,7 @@ mod tests {
                 restore_calls: Mutex::new(Vec::new()),
                 fail_enable: Mutex::new(false),
                 fail_restore: Mutex::new(false),
+                fail_restore_times: Mutex::new(0),
             }
         }
     }
@@ -367,6 +391,12 @@ mod tests {
             if *self.fail_restore.lock().unwrap() {
                 return Err(AppError::Platform("simulated restore failure".into()));
             }
+            let mut remaining = self.fail_restore_times.lock().unwrap();
+            if *remaining > 0 {
+                *remaining -= 1;
+                return Err(AppError::Platform("transient restore failure".into()));
+            }
+            drop(remaining);
             *self.current.lock().unwrap() = snapshot.clone();
             self.restore_calls.lock().unwrap().push(snapshot.clone());
             Ok(())
@@ -551,6 +581,58 @@ mod tests {
             let _ = child.kill();
             let _ = child.wait();
         }
+        remove_state(&tmp);
+        let _ = std::fs::remove_file(state_file::state_lock_path(&tmp));
+    }
+
+    #[test]
+    fn preserves_preexisting_disabled_endpoint_even_if_matching_host_port() {
+        let tmp = std::env::temp_dir().join(format!(
+            "glass-guard-preserve-{}.json",
+            std::process::id()
+        ));
+        remove_state(&tmp);
+        // Simulate another local tool's disabled 127.0.0.1:8888 saved before GlassProxy ran
+        let mock = Arc::new(MockProxyProvider::with_initial("127.0.0.1", 8888, false));
+        let guard = ProxyGuard::new(tmp.clone(), mock.clone());
+
+        guard.enable("127.0.0.1", 8888).expect("enable proxy");
+        guard.disable("127.0.0.1", 8888).expect("disable proxy");
+
+        let restored = mock.restore_calls.lock().unwrap();
+        assert_eq!(restored.len(), 1);
+        let PlatformProxySnapshot::Macos { services } = &restored[0] else {
+            panic!("expected macos snapshot");
+        };
+        assert!(!services[0].http.enabled);
+        assert_eq!(services[0].http.server, "127.0.0.1");
+        assert_eq!(services[0].http.port, 8888);
+        assert!(!services[0].https.enabled);
+        assert_eq!(services[0].https.server, "127.0.0.1");
+        assert_eq!(services[0].https.port, 8888);
+
+        remove_state(&tmp);
+        let _ = std::fs::remove_file(state_file::state_lock_path(&tmp));
+    }
+
+    #[test]
+    fn restore_on_exit_retries_transient_failure_and_clears_state() {
+        let tmp = std::env::temp_dir().join(format!(
+            "glass-guard-retry-{}.json",
+            std::process::id()
+        ));
+        remove_state(&tmp);
+        let mock = Arc::new(MockProxyProvider::with_initial("127.0.0.1", 6152, true));
+        let guard = ProxyGuard::new(tmp.clone(), mock.clone());
+
+        guard.enable("127.0.0.1", 8888).expect("enable proxy");
+        *mock.fail_restore_times.lock().unwrap() = 2;
+
+        let ok = restore_from_disk_with_retries(&tmp, mock.as_ref(), 3, Duration::ZERO);
+        assert!(ok);
+        assert!(!tmp.exists(), "state file should be removed after retry succeeds");
+        assert_eq!(mock.restore_calls.lock().unwrap().len(), 1);
+
         remove_state(&tmp);
         let _ = std::fs::remove_file(state_file::state_lock_path(&tmp));
     }

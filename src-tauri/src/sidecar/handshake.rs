@@ -14,6 +14,7 @@ pub struct SidecarHandshakeConfig {
     pub protocol_version: u32,
     pub parent_pid: u32,
     pub session_token: String,
+    pub host_token: String,
     pub data_dir: String,
     pub certs_dir: String,
     pub proxy_guard_state_path: String,
@@ -27,6 +28,8 @@ pub struct SidecarHandshakeConfig {
     pub blob_threshold_bytes: usize,
     pub max_sessions: u32,
     pub max_storage_mb: u32,
+    pub wireguard_enabled: bool,
+    pub wireguard_port: u16,
     pub allowed_origins: Vec<String>,
 }
 
@@ -57,12 +60,23 @@ pub struct EngineHealthResponse {
     pub recording: bool,
     pub proxy_host: String,
     pub proxy_port: u16,
+    #[serde(default)]
+    pub wireguard_enabled: bool,
+    #[serde(default = "default_health_wg_port")]
+    pub wireguard_port: u16,
+    #[serde(default)]
+    pub wireguard_restore_state: String,
     pub flow_count: u64,
+}
+
+fn default_health_wg_port() -> u16 {
+    51820
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EngineConnectionInfo {
+    pub generation: u64,
     pub status: String,
     pub control_base_url: String,
     pub ws_url: String,

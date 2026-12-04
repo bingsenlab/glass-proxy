@@ -1,11 +1,12 @@
 import { AlertTriangle, Copy, Download, Package, Upload } from "lucide-react";
-import { useRef, useState } from "react";
-import { Button, ModalDialog, Switch, Tabs, Textarea } from "@/components/ui";
+import { useId, useRef, useState } from "react";
+import { Button, ModalDialog, Switch, TabPanel, Tabs, Textarea } from "@/components/ui";
 import { type TranslationKey, useT } from "@/i18n";
 import { useAppStore } from "@/store/useAppStore";
 import { useLayoutStore } from "@/store/useLayoutStore";
 
 type BundleTab = "export" | "import";
+const BUNDLE_TAB_ORDER: readonly BundleTab[] = ["export", "import"];
 
 const EXPORT_SECTIONS: readonly { id: string; labelKey: TranslationKey }[] = [
   { id: "ssl_rules", labelKey: "bundle.secSsl" },
@@ -17,6 +18,7 @@ const EXPORT_SECTIONS: readonly { id: string; labelKey: TranslationKey }[] = [
 
 export function RulesBundleModal() {
   const { t } = useT();
+  const tabsId = useId();
   const open = useLayoutStore((s) => s.rulesBundleModalOpen);
   const setOpen = useLayoutStore((s) => s.setRulesBundleModalOpen);
 
@@ -142,6 +144,8 @@ export function RulesBundleModal() {
     >
       <div className="space-y-4">
         <Tabs<BundleTab>
+          idPrefix={tabsId}
+          ariaLabel={t("modal.rulesBundleTitle")}
           activeId={tab}
           onChange={setTab}
           items={[
@@ -158,7 +162,9 @@ export function RulesBundleModal() {
           ]}
         />
 
-        {tab === "export" ? (
+        <div className="min-h-[290px]">
+          <TabPanel activeKey={tab} order={BUNDLE_TAB_ORDER} idPrefix={tabsId}>
+            {tab === "export" ? (
           <div className="space-y-3.5">
             <div className="space-y-2.5 rounded-[10px] border border-border bg-surface-subtle p-4">
               {EXPORT_SECTIONS.map((sec) => (
@@ -266,6 +272,8 @@ export function RulesBundleModal() {
             </div>
           </div>
         )}
+          </TabPanel>
+        </div>
       </div>
     </ModalDialog>
   );

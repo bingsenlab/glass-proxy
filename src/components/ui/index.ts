@@ -7,10 +7,22 @@ export {
   type InputProps,
   Select,
   Switch,
-  type TabOption,
-  Tabs,
   Textarea,
   type TextareaProps,
 } from "./FormControls";
-export { type DialogSize, ModalDialog } from "./ModalDialog";
+export { ModalDialog, type DialogSize } from "./ModalDialog";
+export {
+  Collapsible,
+  type CollapsibleProps,
+  getTabElementId,
+  getTabPanelId,
+  TabPanel,
+  type TabPanelProps,
+  type TabOption,
+  Tabs,
+  type TabSize,
+  type TabsProps,
+  type TabTone,
+  type TabVariant,
+} from "./MotionPrimitives";
 export { PopoverPanel } from "./PopoverPanel";

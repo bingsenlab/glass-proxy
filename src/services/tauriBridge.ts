@@ -1,14 +1,21 @@
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type {
+  AdbCertPushResult,
   AdbDeviceList,
   AndroidCertExportResult,
   AppSettings,
   CaCertStatus,
   EngineConnectionInfo,
+  ExportCaBundleResult,
+  ExportWireGuardKeysResult,
+  ImportCaBundleResult,
+  ImportWireGuardKeysResult,
   IosSimulatorList,
   LanInterface,
   PlatformInfo,
+  SavedAttachmentResult,
+  SetWireGuardResult,
   SyncTrayStateArgs,
   SystemProxyStatus,
   UpdateAppSettingsArgs,
@@ -58,6 +65,14 @@ export async function revealCaCert(): Promise<void> {
   return invoke<void>("reveal_ca_cert");
 }
 
+export async function exportCaBundle(locale?: string): Promise<ExportCaBundleResult> {
+  return invoke<ExportCaBundleResult>("export_ca_bundle", { locale });
+}
+
+export async function importCaBundle(locale?: string): Promise<ImportCaBundleResult> {
+  return invoke<ImportCaBundleResult>("import_ca_bundle", { locale });
+}
+
 export async function getNetworkInterfaces(): Promise<LanInterface[]> {
   return invoke<LanInterface[]>("get_network_interfaces");
 }
@@ -74,8 +89,8 @@ export async function installCertToIosSimulator(udid: string): Promise<void> {
   return invoke<void>("install_cert_to_ios_simulator", { udid });
 }
 
-export async function listAdbDevices(): Promise<AdbDeviceList> {
-  return invoke<AdbDeviceList>("list_adb_devices");
+export async function listAdbDevices(passive = false): Promise<AdbDeviceList> {
+  return invoke<AdbDeviceList>("list_adb_devices", { passive });
 }
 
 export async function adbToggleReverse(
@@ -93,11 +108,42 @@ export async function adbSetProxy(
   return invoke<AdbDeviceList>("adb_set_proxy", { serial, proxyAddr });
 }
 
+export async function adbRestoreProxy(serial: string): Promise<AdbDeviceList> {
+  return invoke<AdbDeviceList>("adb_restore_proxy", { serial });
+}
+
+export async function adbConnectUsbProxy(serial: string, port: number): Promise<AdbDeviceList> {
+  return invoke<AdbDeviceList>("adb_connect_usb_proxy", { serial, port });
+}
+
+export async function adbDisconnectDevice(
+  serial: string,
+  port: number,
+): Promise<AdbDeviceList> {
+  return invoke<AdbDeviceList>("adb_disconnect_device", { serial, port });
+}
+
+export async function adbInstallCaCert(serial: string): Promise<AdbCertPushResult> {
+  return invoke<AdbCertPushResult>("adb_install_ca_cert", { serial });
+}
+
 export async function exportAndroidSystemCert(
   hash: string,
   reveal = true,
 ): Promise<AndroidCertExportResult> {
   return invoke<AndroidCertExportResult>("export_android_system_cert", { hash, reveal });
+}
+
+export async function exportWireGuardKeys(
+  locale?: string,
+): Promise<ExportWireGuardKeysResult> {
+  return invoke<ExportWireGuardKeysResult>("export_wireguard_keys", { locale });
+}
+
+export async function importWireGuardKeys(
+  locale?: string,
+): Promise<ImportWireGuardKeysResult> {
+  return invoke<ImportWireGuardKeysResult>("import_wireguard_keys", { locale });
 }
 
 export async function getPlatformInfo(): Promise<PlatformInfo> {
@@ -112,6 +158,19 @@ export async function openDataDir(): Promise<void> {
   return invoke<void>("open_data_dir");
 }
 
+export async function saveFlowAttachment(args: {
+  flowId: string;
+  side: "request" | "response";
+  attachmentId: string;
+  filename?: string;
+}): Promise<SavedAttachmentResult> {
+  return invoke<SavedAttachmentResult>("save_flow_attachment", { args });
+}
+
+export async function revealExportedFile(path: string): Promise<void> {
+  return invoke<void>("reveal_exported_file", { path });
+}
+
 export async function getAppSettings(): Promise<AppSettings> {
   return invoke<AppSettings>("get_app_settings");
 }
@@ -120,6 +179,13 @@ export async function updateAppSettings(
   args: UpdateAppSettingsArgs,
 ): Promise<UpdateAppSettingsResult> {
   return invoke<UpdateAppSettingsResult>("update_app_settings", { args });
+}
+
+export async function setWireGuardState(
+  enabled: boolean,
+  port?: number,
+): Promise<SetWireGuardResult> {
+  return invoke<SetWireGuardResult>("set_wireguard_state", { enabled, port });
 }
 
 export async function syncTrayState(args: SyncTrayStateArgs): Promise<void> {

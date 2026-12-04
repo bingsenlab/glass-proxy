@@ -219,56 +219,11 @@ export function Badge({
   );
 }
 
-/* ---------------- Tabs (Frosted Grid 10px track + 6px ink-wash active pill) ---------------- */
-
-export interface TabOption<T extends string> {
-  id: T;
-  label: ReactNode;
-  badge?: number;
-  icon?: ReactNode;
-}
-
-export function Tabs<T extends string>({
-  items,
-  activeId,
-  onChange,
-  className = "",
-}: {
-  items: TabOption<T>[];
-  activeId: T;
-  onChange: (id: T) => void;
-  className?: string;
-}) {
-  return (
-    <div
-      role="tablist"
-      className={`inline-flex items-center gap-0.5 rounded-[10px] border border-border bg-surface-subtle p-0.5 ${className}`}
-    >
-      {items.map((item) => {
-        const active = item.id === activeId;
-        return (
-          <button
-            key={item.id}
-            type="button"
-            role="tab"
-            aria-selected={active}
-            onClick={() => onChange(item.id)}
-            className={`inline-flex cursor-pointer items-center gap-1.5 rounded-[6px] px-2.5 py-1 text-xs font-medium transition-colors ${
-              active
-                ? "bg-accent-soft text-fg"
-                : "text-fg-muted hover:bg-surface-hover hover:text-fg"
-            }`}
-          >
-            {item.icon}
-            <span>{item.label}</span>
-            {item.badge != null && item.badge > 0 && (
-              <span className="rounded-[4px] bg-accent px-1 font-mono-code text-[10px] text-accent-fg">
-                {item.badge}
-              </span>
-            )}
-          </button>
-        );
-      })}
-    </div>
-  );
-}
+export {
+  type TabOption,
+  Tabs,
+  type TabSize,
+  type TabsProps,
+  type TabTone,
+  type TabVariant,
+} from "./MotionPrimitives";

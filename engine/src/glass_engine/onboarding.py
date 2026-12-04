@@ -11,23 +11,83 @@ from pathlib import Path
 
 from aiohttp import web
 from cryptography import x509
+from cryptography.hazmat.primitives import serialization
 
 ONBOARDING_HOSTS = frozenset({"glass.local", "glassproxy.local", "mitm.it"})
 
+# Small content-hash cache mapping SHA-256(mitmproxy-ca.pem) -> public certificate PEM bytes.
+# Avoids synchronously re-parsing RSA private keys (20–140 ms) on the asyncio event loop during
+# mobile onboarding page loads and certificate downloads, while invalidating immediately on any
+# byte-level change to mitmproxy-ca.pem.
+_PUBLIC_CERT_PEM_CACHE: dict[bytes, bytes] = {}
+_PUBLIC_CERT_PEM_CACHE_MAX = 16
 
-def compute_android_subject_hash_old(cert_pem_path: Path) -> str:
+
+def load_authoritative_public_cert_pem(certs_dir: Path) -> bytes | None:
+    """Extract strictly the PUBLIC X.509 certificate PEM matching the active CA in `certs_dir`.
+
+    Prefers authoritative `mitmproxy-ca.pem` (extracting ONLY the public certificate, never the
+    private key) so mobile onboarding never distributes a stale `mitmproxy-ca-cert.pem` if
+    `certs_dir` was read-only after an interrupted CA replacement.
+    """
+    ca_pem = certs_dir / "mitmproxy-ca.pem"
+    if ca_pem.exists():
+        try:
+            raw = ca_pem.read_bytes()
+            digest = hashlib.sha256(raw).digest()
+            cached = _PUBLIC_CERT_PEM_CACHE.get(digest)
+            if cached is not None:
+                return cached
+            certs = x509.load_pem_x509_certificates(raw)
+            if certs:
+                selected = certs[0]
+                if len(certs) > 1:
+                    try:
+                        key = serialization.load_pem_private_key(raw, password=None)
+                        key_pub = key.public_key().public_bytes(
+                            serialization.Encoding.DER,
+                            serialization.PublicFormat.SubjectPublicKeyInfo,
+                        )
+                        for c in certs:
+                            c_pub = c.public_key().public_bytes(
+                                serialization.Encoding.DER,
+                                serialization.PublicFormat.SubjectPublicKeyInfo,
+                            )
+                            if c_pub == key_pub:
+                                selected = c
+                                break
+                    except Exception:  # noqa: BLE001
+                        pass
+                pub_bytes = selected.public_bytes(serialization.Encoding.PEM)
+                if len(_PUBLIC_CERT_PEM_CACHE) >= _PUBLIC_CERT_PEM_CACHE_MAX:
+                    _PUBLIC_CERT_PEM_CACHE.clear()
+                _PUBLIC_CERT_PEM_CACHE[digest] = pub_bytes
+                return pub_bytes
+        except Exception:  # noqa: BLE001
+            pass
+
+    pub_pem = certs_dir / "mitmproxy-ca-cert.pem"
+    if pub_pem.exists():
+        try:
+            cert = x509.load_pem_x509_certificate(pub_pem.read_bytes())
+            return cert.public_bytes(serialization.Encoding.PEM)
+        except Exception:  # noqa: BLE001
+            return None
+    return None
+
+
+def compute_android_subject_hash_old(cert_source: Path | bytes) -> str:
     """Compute OpenSSL legacy `-subject_hash_old` (8 lowercase hex chars) cross-platform via cryptography."""
-    pem_bytes = cert_pem_path.read_bytes()
+    pem_bytes = cert_source if isinstance(cert_source, bytes) else cert_source.read_bytes()
     cert = x509.load_pem_x509_certificate(pem_bytes)
     digest = hashlib.md5(cert.subject.public_bytes()).digest()
     return f"{struct.unpack('<I', digest[:4])[0]:08x}"
 
 
-def build_ios_mobileconfig(cert_pem_path: Path) -> bytes:
+def build_ios_mobileconfig(cert_source: Path | bytes) -> bytes:
     """Wrap GlassProxy Root CA PEM into a signed-format Apple .mobileconfig profile for 1-tap iOS install."""
-    pem_text = cert_pem_path.read_text(encoding="utf-8")
-    cert = x509.load_pem_x509_certificate(pem_text.encode("utf-8"))
-    from cryptography.hazmat.primitives import serialization
+    pem_bytes = cert_source if isinstance(cert_source, bytes) else cert_source.read_bytes()
+    cert = x509.load_pem_x509_certificate(pem_bytes)
 
     der_bytes = cert.public_bytes(serialization.Encoding.DER)
     der_b64 = base64.b64encode(der_bytes).decode("ascii")
@@ -161,29 +221,25 @@ class CertPortalServer:
         self.bound_port: int = 0
         self.running: bool = False
 
-    def _cert_pem_path(self) -> Path:
-        return self._certs_dir / "mitmproxy-ca-cert.pem"
-
-    def _cert_cer_path(self) -> Path:
-        cer = self._certs_dir / "mitmproxy-ca-cert.cer"
-        return cer if cer.exists() else self._cert_pem_path()
+    def _load_public_cert_pem(self) -> bytes | None:
+        return load_authoritative_public_cert_pem(self._certs_dir)
 
     def _build_app(self) -> web.Application:
         app = web.Application()
 
         async def index(_request: web.Request) -> web.Response:
-            pem = self._cert_pem_path()
-            if not pem.exists():
+            pem_bytes = self._load_public_cert_pem()
+            if pem_bytes is None:
                 return web.Response(text="CA certificate not generated yet", status=503)
-            android_hash = compute_android_subject_hash_old(pem)
+            android_hash = compute_android_subject_hash_old(pem_bytes)
             html = render_onboarding_html(self._get_proxy_port(), android_hash)
             return web.Response(text=html, content_type="text/html", charset="utf-8")
 
         async def mobileconfig(_request: web.Request) -> web.Response:
-            pem = self._cert_pem_path()
-            if not pem.exists():
+            pem_bytes = self._load_public_cert_pem()
+            if pem_bytes is None:
                 return web.Response(text="CA certificate not found", status=404)
-            data = build_ios_mobileconfig(pem)
+            data = build_ios_mobileconfig(pem_bytes)
             return web.Response(
                 body=data,
                 headers={
@@ -193,11 +249,11 @@ class CertPortalServer:
             )
 
         async def cert_pem(_request: web.Request) -> web.Response:
-            pem = self._cert_pem_path()
-            if not pem.exists():
+            pem_bytes = self._load_public_cert_pem()
+            if pem_bytes is None:
                 return web.Response(text="CA certificate not found", status=404)
             return web.Response(
-                body=pem.read_bytes(),
+                body=pem_bytes,
                 headers={
                     "Content-Type": "application/x-pem-file",
                     "Content-Disposition": 'attachment; filename="glassproxy-ca-cert.pem"',
@@ -205,11 +261,11 @@ class CertPortalServer:
             )
 
         async def cert_cer(_request: web.Request) -> web.Response:
-            cer = self._cert_cer_path()
-            if not cer.exists():
+            pem_bytes = self._load_public_cert_pem()
+            if pem_bytes is None:
                 return web.Response(text="CA certificate not found", status=404)
             return web.Response(
-                body=cer.read_bytes(),
+                body=pem_bytes,
                 headers={
                     "Content-Type": "application/x-x509-ca-cert",
                     "Content-Disposition": 'attachment; filename="glassproxy-ca-cert.cer"',
@@ -217,12 +273,12 @@ class CertPortalServer:
             )
 
         async def android_sys(_request: web.Request) -> web.Response:
-            pem = self._cert_pem_path()
-            if not pem.exists():
+            pem_bytes = self._load_public_cert_pem()
+            if pem_bytes is None:
                 return web.Response(text="CA certificate not found", status=404)
-            h = compute_android_subject_hash_old(pem)
+            h = compute_android_subject_hash_old(pem_bytes)
             return web.Response(
-                body=pem.read_bytes(),
+                body=pem_bytes,
                 headers={
                     "Content-Type": "application/x-pem-file",
                     "Content-Disposition": f'attachment; filename="{h}.0"',

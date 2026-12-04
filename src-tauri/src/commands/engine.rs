@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -7,10 +8,11 @@ use url::Url;
 
 use crate::config::{normalize_upstream_proxy, AppPaths, EngineLaunchOptions};
 use crate::error::AppError;
+use crate::mobile::adb::{self, AdbProxyGuard};
 use crate::sidecar::handshake::EngineConnectionInfo;
 use crate::sidecar::EngineManager;
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettingsView {
     pub proxy_port: u16,
@@ -20,11 +22,14 @@ pub struct AppSettingsView {
     pub max_sessions: u32,
     pub max_storage_mb: u32,
     pub close_to_tray: bool,
+    pub wireguard_enabled: bool,
+    pub wireguard_port: u16,
+    pub adb_auto_reverse: bool,
     pub data_dir: String,
 }
 
 impl AppSettingsView {
-    fn from_opts(opts: &EngineLaunchOptions, paths: &AppPaths) -> Self {
+    pub(crate) fn from_opts(opts: &EngineLaunchOptions, paths: &AppPaths) -> Self {
         Self {
             proxy_port: opts.proxy_port,
             listen_lan: opts.listen_lan,
@@ -33,6 +38,9 @@ impl AppSettingsView {
             max_sessions: opts.max_sessions,
             max_storage_mb: opts.max_storage_mb,
             close_to_tray: opts.close_to_tray,
+            wireguard_enabled: opts.wireguard_enabled,
+            wireguard_port: opts.wireguard_port,
+            adb_auto_reverse: opts.adb_auto_reverse,
             data_dir: paths.root_dir.to_string_lossy().to_string(),
         }
     }
@@ -48,6 +56,9 @@ pub struct UpdateAppSettingsArgs {
     pub max_sessions: Option<u32>,
     pub max_storage_mb: Option<u32>,
     pub close_to_tray: Option<bool>,
+    pub wireguard_enabled: Option<bool>,
+    pub wireguard_port: Option<u16>,
+    pub adb_auto_reverse: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -89,88 +100,115 @@ pub fn get_app_settings(
 pub async fn update_app_settings(
     engine: State<'_, EngineManager>,
     paths: State<'_, AppPaths>,
+    adb_guard: State<'_, Arc<AdbProxyGuard>>,
     args: UpdateAppSettingsArgs,
 ) -> Result<UpdateAppSettingsResult, AppError> {
-    let prev = engine.current_options();
-    let mut next = prev.clone();
+    let adb_g = adb_guard.inner().clone();
+    let (saved, restarted, connection) = engine
+        .apply_settings_update(
+            move |prev| {
+                let mut next = prev.clone();
 
-    if let Some(p) = args.proxy_port {
-        if p == 0 {
-            return Err(AppError::Config(
-                "Proxy listen port must be between 1 and 65535.".into(),
-            ));
-        }
-        next.proxy_port = p;
-    }
-    if let Some(lan) = args.listen_lan {
-        next.listen_lan = lan;
-    }
-    if let Some(stream) = args.stream_large_bodies {
-        let cleaned = stream.trim().to_ascii_lowercase();
-        let valid = !cleaned.is_empty()
-            && cleaned
-                .trim_end_matches(['k', 'm', 'g'])
-                .parse::<u64>()
-                .is_ok_and(|n| n > 0);
-        if !valid {
-            return Err(AppError::Config(
-                "streamLargeBodies must be a positive size like '2m', '5m', or '10m'.".into(),
-            ));
-        }
-        next.stream_large_bodies = cleaned;
-    }
-    if let Some(blob_thresh) = args.blob_threshold_bytes {
-        if !(16_384..=10_485_760).contains(&blob_thresh) {
-            return Err(AppError::Config(
-                "blobThresholdBytes must be between 16 KiB and 10 MiB.".into(),
-            ));
-        }
-        next.blob_threshold_bytes = blob_thresh;
-    }
-    if let Some(ms) = args.max_sessions {
-        if !(1..=200).contains(&ms) {
-            return Err(AppError::Config(
-                "maxSessions must be between 1 and 200.".into(),
-            ));
-        }
-        next.max_sessions = ms;
-    }
-    if let Some(mb) = args.max_storage_mb {
-        if !(50..=51200).contains(&mb) {
-            return Err(AppError::Config(
-                "maxStorageMb must be between 50 and 51200 MiB.".into(),
-            ));
-        }
-        next.max_storage_mb = mb;
-    }
-    if let Some(tray) = args.close_to_tray {
-        next.close_to_tray = tray;
-    }
+                if let Some(p) = args.proxy_port {
+                    if p == 0 {
+                        return Err(AppError::Config(
+                            "Proxy listen port must be between 1 and 65535.".into(),
+                        ));
+                    }
+                    next.proxy_port = p;
+                }
+                if let Some(lan) = args.listen_lan {
+                    next.listen_lan = lan;
+                }
+                if let Some(stream) = args.stream_large_bodies {
+                    let cleaned = stream.trim().to_ascii_lowercase();
+                    let valid = !cleaned.is_empty()
+                        && cleaned
+                            .trim_end_matches(['k', 'm', 'g'])
+                            .parse::<u64>()
+                            .is_ok_and(|n| n > 0);
+                    if !valid {
+                        return Err(AppError::Config(
+                            "streamLargeBodies must be a positive size like '2m', '5m', or '10m'."
+                                .into(),
+                        ));
+                    }
+                    next.stream_large_bodies = cleaned;
+                }
+                if let Some(blob_thresh) = args.blob_threshold_bytes {
+                    if !(16_384..=10_485_760).contains(&blob_thresh) {
+                        return Err(AppError::Config(
+                            "blobThresholdBytes must be between 16 KiB and 10 MiB.".into(),
+                        ));
+                    }
+                    next.blob_threshold_bytes = blob_thresh;
+                }
+                if let Some(ms) = args.max_sessions {
+                    if !(1..=200).contains(&ms) {
+                        return Err(AppError::Config(
+                            "maxSessions must be between 1 and 200.".into(),
+                        ));
+                    }
+                    next.max_sessions = ms;
+                }
+                if let Some(mb) = args.max_storage_mb {
+                    if !(50..=51200).contains(&mb) {
+                        return Err(AppError::Config(
+                            "maxStorageMb must be between 50 and 51200 MiB.".into(),
+                        ));
+                    }
+                    next.max_storage_mb = mb;
+                }
+                if let Some(tray) = args.close_to_tray {
+                    next.close_to_tray = tray;
+                }
+                if let Some(wg_enabled) = args.wireguard_enabled {
+                    next.wireguard_enabled = wg_enabled;
+                }
+                if let Some(wg_port) = args.wireguard_port {
+                    if wg_port == 0 {
+                        return Err(AppError::Config(
+                            "WireGuard UDP port must be between 1 and 65535.".into(),
+                        ));
+                    }
+                    next.wireguard_port = wg_port;
+                }
+                if let Some(auto_rev) = args.adb_auto_reverse {
+                    next.adb_auto_reverse = auto_rev;
+                }
 
-    if let Some(ref existing_up) = next.upstream_proxy {
-        next.upstream_proxy = normalize_upstream_proxy(Some(existing_up), next.proxy_port)?;
-    }
+                if let Some(ref existing_up) = next.upstream_proxy {
+                    next.upstream_proxy =
+                        normalize_upstream_proxy(Some(existing_up), next.proxy_port)?;
+                }
 
-    let needs_restart = next.proxy_port != prev.proxy_port
-        || next.listen_lan != prev.listen_lan
-        || next.stream_large_bodies != prev.stream_large_bodies
-        || next.blob_threshold_bytes != prev.blob_threshold_bytes;
+                let needs_restart = next.proxy_port != prev.proxy_port
+                    || next.listen_lan != prev.listen_lan
+                    || next.stream_large_bodies != prev.stream_large_bodies
+                    || next.blob_threshold_bytes != prev.blob_threshold_bytes;
+                Ok((next, needs_restart))
+            },
+            move |prev, next| {
+                if next.proxy_port != prev.proxy_port {
+                    let g = adb_g.clone();
+                    std::thread::spawn(move || {
+                        adb::restore_managed_devices_for_route_change(&g);
+                    });
+                } else if prev.listen_lan && !next.listen_lan {
+                    let g = adb_g.clone();
+                    std::thread::spawn(move || {
+                        adb::restore_lan_managed_devices(&g);
+                    });
+                }
+            },
+        )
+        .await?;
 
-    if needs_restart {
-        let conn = engine.restart(next.clone()).await?;
-        Ok(UpdateAppSettingsResult {
-            settings: AppSettingsView::from_opts(&engine.current_options(), &paths),
-            restarted: true,
-            connection: Some(conn),
-        })
-    } else {
-        engine.save_options_without_restart(next.clone())?;
-        Ok(UpdateAppSettingsResult {
-            settings: AppSettingsView::from_opts(&next, &paths),
-            restarted: false,
-            connection: None,
-        })
-    }
+    Ok(UpdateAppSettingsResult {
+        settings: AppSettingsView::from_opts(&saved, &paths),
+        restarted,
+        connection,
+    })
 }
 
 #[tauri::command]
@@ -183,55 +221,75 @@ pub async fn get_engine_connection(
 #[tauri::command]
 pub async fn restart_engine(
     engine: State<'_, EngineManager>,
+    adb_guard: State<'_, Arc<AdbProxyGuard>>,
     args: RestartEngineArgs,
 ) -> Result<EngineConnectionInfo, AppError> {
-    let mut opts = engine.current_options();
-    let prev_upstream = opts.upstream_proxy.clone();
-    if let Some(p) = args.proxy_port {
-        if p == 0 {
-            return Err(AppError::Config(
-                "Proxy listen port must be between 1 and 65535.".into(),
-            ));
-        }
-        opts.proxy_port = p;
-    }
-    if let Some(lan) = args.listen_lan {
-        opts.listen_lan = lan;
-    }
-    if args.clear_upstream == Some(true) {
-        opts.upstream_proxy = None;
-        opts.upstream_auth = None;
-    } else if let Some(raw_up) = args.upstream_proxy.as_deref() {
-        opts.upstream_proxy = normalize_upstream_proxy(Some(raw_up), opts.proxy_port)?;
-        if opts.upstream_proxy.is_none() {
-            opts.upstream_auth = None;
-        } else if let Some(auth) = args.upstream_auth {
-            let trimmed = auth.trim();
-            opts.upstream_auth = if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_string())
-            };
-        } else if opts.upstream_proxy != prev_upstream {
-            // Origin changed without supplying new credentials: never leak previous proxy's credentials
-            opts.upstream_auth = None;
-        }
-    } else if let Some(auth) = args.upstream_auth {
-        let trimmed = auth.trim();
-        opts.upstream_auth = if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed.to_string())
-        };
-    }
+    let adb_g = adb_guard.inner().clone();
+    let (_, _, conn) = engine
+        .apply_settings_update(
+            move |prev| {
+                let mut opts = prev.clone();
+                let prev_upstream = opts.upstream_proxy.clone();
+                if let Some(p) = args.proxy_port {
+                    if p == 0 {
+                        return Err(AppError::Config(
+                            "Proxy listen port must be between 1 and 65535.".into(),
+                        ));
+                    }
+                    opts.proxy_port = p;
+                }
+                if let Some(lan) = args.listen_lan {
+                    opts.listen_lan = lan;
+                }
+                if args.clear_upstream == Some(true) {
+                    opts.upstream_proxy = None;
+                    opts.upstream_auth = None;
+                } else if let Some(raw_up) = args.upstream_proxy.as_deref() {
+                    opts.upstream_proxy = normalize_upstream_proxy(Some(raw_up), opts.proxy_port)?;
+                    if opts.upstream_proxy.is_none() {
+                        opts.upstream_auth = None;
+                    } else if let Some(auth) = args.upstream_auth {
+                        let trimmed = auth.trim();
+                        opts.upstream_auth = if trimmed.is_empty() {
+                            None
+                        } else {
+                            Some(trimmed.to_string())
+                        };
+                    } else if opts.upstream_proxy != prev_upstream {
+                        opts.upstream_auth = None;
+                    }
+                } else if let Some(auth) = args.upstream_auth {
+                    let trimmed = auth.trim();
+                    opts.upstream_auth = if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    };
+                }
 
-    // Always validate the final merged (proxy_port, upstream_proxy) BEFORE touching proxy or engine
-    // so changing only proxy_port to match an existing upstream_proxy fails cleanly without downtime.
-    if let Some(ref existing_up) = opts.upstream_proxy {
-        opts.upstream_proxy = normalize_upstream_proxy(Some(existing_up), opts.proxy_port)?;
-    }
+                if let Some(ref existing_up) = opts.upstream_proxy {
+                    opts.upstream_proxy =
+                        normalize_upstream_proxy(Some(existing_up), opts.proxy_port)?;
+                }
+                Ok((opts, true))
+            },
+            move |prev, next| {
+                if next.proxy_port != prev.proxy_port {
+                    let g = adb_g.clone();
+                    std::thread::spawn(move || {
+                        adb::restore_managed_devices_for_route_change(&g);
+                    });
+                } else if prev.listen_lan && !next.listen_lan {
+                    let g = adb_g.clone();
+                    std::thread::spawn(move || {
+                        adb::restore_lan_managed_devices(&g);
+                    });
+                }
+            },
+        )
+        .await?;
 
-    engine.restart(opts).await
+    conn.ok_or_else(|| AppError::engine("RESTART_FAILED", "Engine restart returned no connection"))
 }
 
 #[tauri::command]

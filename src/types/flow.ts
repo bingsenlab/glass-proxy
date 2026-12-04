@@ -76,6 +76,47 @@ export interface FlowBodyPayload {
   content: string;
 }
 
+export type AttachmentKind = "image" | "video" | "audio" | "pdf" | "text" | "binary";
+
+export interface FlowMultipartField {
+  index: number;
+  name: string;
+  value: string;
+  content_type: string | null;
+  size_bytes: number;
+  truncated: boolean;
+  headers: [string, string][];
+}
+
+export interface FlowAttachmentItem {
+  id: string;
+  part_index: number | null;
+  field_name: string | null;
+  filename: string;
+  content_type: string | null;
+  detected_mime: string;
+  kind: AttachmentKind;
+  size_bytes: number;
+  sha256: string | null;
+  width: number | null;
+  height: number | null;
+  previewable: boolean;
+  text_preview: string | null;
+  headers: [string, string][];
+}
+
+export interface FlowAttachmentsAnalysis {
+  flow_id: string;
+  side: "request" | "response";
+  kind: "multipart" | "media" | "file" | "none";
+  content_type: string | null;
+  boundary: string | null;
+  total_bytes: number;
+  is_truncated: boolean;
+  fields: FlowMultipartField[];
+  attachments: FlowAttachmentItem[];
+}
+
 export interface FlowEvent {
   id?: number;
   flow_id: string;

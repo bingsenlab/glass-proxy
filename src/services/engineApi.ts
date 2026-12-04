@@ -1,4 +1,5 @@
 import type {
+  FlowAttachmentsAnalysis,
   FlowBodyPayload,
   FlowDetail,
   FlowEvent,
@@ -52,6 +53,20 @@ export interface FlowsQueryParams {
   method?: string | null;
 }
 
+export class EngineApiError extends Error {
+  readonly status: number;
+  readonly code?: string;
+  readonly detail?: string;
+
+  constructor(status: number, message: string, code?: string, detail?: string) {
+    super(message);
+    this.name = "EngineApiError";
+    this.status = status;
+    this.code = code;
+    this.detail = detail;
+  }
+}
+
 export class EngineApiClient {
   private readonly baseUrl: string;
   private readonly token: string;
@@ -72,7 +87,23 @@ export class EngineApiClient {
     });
     if (!resp.ok) {
       const text = await resp.text().catch(() => "");
-      throw new Error(`Engine API ${resp.status}: ${text || resp.statusText}`);
+      let code: string | undefined;
+      let detail: string | undefined;
+      if (text) {
+        try {
+          const parsed = JSON.parse(text) as { code?: unknown; error?: unknown };
+          if (typeof parsed.code === "string") code = parsed.code;
+          if (typeof parsed.error === "string") detail = parsed.error;
+        } catch {
+          // Non-JSON error body; keep raw text
+        }
+      }
+      throw new EngineApiError(
+        resp.status,
+        `Engine API ${resp.status}: ${text || resp.statusText}`,
+        code,
+        detail,
+      );
     }
     return (await resp.json()) as T;
   }
@@ -297,6 +328,39 @@ export class EngineApiClient {
     return this.request<FlowBodyPayload>(
       `/flows/${encodeURIComponent(flowId)}/body/${side}${suffix}`,
     );
+  }
+
+  getFlowAttachments(
+    flowId: string,
+    side: "request" | "response",
+    signal?: AbortSignal,
+  ): Promise<FlowAttachmentsAnalysis> {
+    return this.request<FlowAttachmentsAnalysis>(
+      `/flows/${encodeURIComponent(flowId)}/attachments/${side}`,
+      signal ? { signal } : undefined,
+    );
+  }
+
+  async fetchFlowAttachmentBlob(
+    flowId: string,
+    side: "request" | "response",
+    attachmentId: string,
+    signal?: AbortSignal,
+  ): Promise<{ blob: Blob; contentType: string }> {
+    const resp = await fetch(
+      `${this.baseUrl}/flows/${encodeURIComponent(flowId)}/attachments/${side}/${encodeURIComponent(attachmentId)}`,
+      {
+        headers: { Authorization: `Bearer ${this.token}` },
+        signal,
+      },
+    );
+    if (!resp.ok) {
+      const text = await resp.text().catch(() => "");
+      throw new Error(`Engine API ${resp.status}: ${text || resp.statusText}`);
+    }
+    const blob = await resp.blob();
+    const contentType = resp.headers.get("Content-Type") || blob.type || "application/octet-stream";
+    return { blob, contentType };
   }
 
   async getFlowEvents(

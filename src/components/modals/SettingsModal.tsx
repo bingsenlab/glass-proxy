@@ -10,8 +10,17 @@ import {
   Sliders,
   Sun,
 } from "lucide-react";
-import { useEffect, useState } from "react";
-import { Button, FormField, Input, ModalDialog, Select, Switch, Tabs } from "@/components/ui";
+import { useEffect, useId, useState } from "react";
+import {
+  Button,
+  FormField,
+  Input,
+  ModalDialog,
+  Select,
+  Switch,
+  TabPanel,
+  Tabs,
+} from "@/components/ui";
 import { useT } from "@/i18n";
 import { openDataDir } from "@/services/tauriBridge";
 import { useAppStore } from "@/store/useAppStore";
@@ -27,11 +36,18 @@ import { formatBytes } from "@/utils/format";
 
 type SettingsTab = "general" | "appearance" | "capture" | "shortcuts";
 
+const SETTINGS_TAB_ORDER: readonly SettingsTab[] = [
+  "general",
+  "appearance",
+  "capture",
+  "shortcuts",
+];
 const STREAM_OPTIONS = ["1m", "2m", "5m", "10m", "20m", "50m"] as const;
 const CODE_FONT_SIZES: CodeFontSize[] = [11, 12, 13, 14];
 
 export function SettingsModal() {
   const { t } = useT();
+  const tabsId = useId();
   const open = useLayoutStore((s) => s.settingsModalOpen);
   const setOpen = useLayoutStore((s) => s.setSettingsModalOpen);
 
@@ -150,15 +166,17 @@ export function SettingsModal() {
       icon={<Settings className="h-4 w-4 text-accent" aria-hidden="true" />}
       size="lg"
       footer={
-        tab === "general" || tab === "capture" ? (
-          <div className="flex w-full items-center justify-between gap-2">
-            <span className="text-[11px] text-fg-muted">
-              {engineRestartNeeded ? t("settings.proxyPortHelp") : ""}
-            </span>
-            <div className="flex items-center gap-2">
-              <Button variant="ghost" size="sm" onClick={() => setOpen(false)}>
-                {t("common.close")}
-              </Button>
+        <div className="flex w-full items-center justify-between gap-2">
+          <span className="text-[11px] text-fg-muted">
+            {(tab === "general" || tab === "capture") && engineRestartNeeded
+              ? t("settings.proxyPortHelp")
+              : ""}
+          </span>
+          <div className="flex items-center gap-2">
+            <Button variant="ghost" size="sm" onClick={() => setOpen(false)}>
+              {t("common.close")}
+            </Button>
+            {(tab === "general" || tab === "capture") && (
               <Button
                 variant="primary"
                 size="sm"
@@ -170,13 +188,15 @@ export function SettingsModal() {
                   ? t("settings.applyEngineChanges")
                   : t("settings.saveChanges")}
               </Button>
-            </div>
+            )}
           </div>
-        ) : undefined
+        </div>
       }
     >
       <div className="space-y-4">
         <Tabs<SettingsTab>
+          idPrefix={tabsId}
+          ariaLabel={t("settings.title")}
           activeId={tab}
           onChange={setTab}
           items={[
@@ -203,7 +223,9 @@ export function SettingsModal() {
           ]}
         />
 
-        {tab === "general" && (
+        <div className="min-h-[340px]">
+          <TabPanel activeKey={tab} order={SETTINGS_TAB_ORDER} idPrefix={tabsId}>
+            {tab === "general" && (
           <div className="space-y-4">
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <FormField
@@ -494,6 +516,8 @@ export function SettingsModal() {
             </table>
           </div>
         )}
+          </TabPanel>
+        </div>
       </div>
     </ModalDialog>
   );

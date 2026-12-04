@@ -14,6 +14,7 @@ pub struct AppPaths {
     pub data_dir: PathBuf,
     pub certs_dir: PathBuf,
     pub proxy_guard_state_path: PathBuf,
+    pub adb_guard_state_path: PathBuf,
     pub settings_path: PathBuf,
 }
 
@@ -22,6 +23,7 @@ impl AppPaths {
         let data_dir = root_dir.join("data");
         let certs_dir = root_dir.join("certs");
         let proxy_guard_state_path = root_dir.join("proxy_guard_state.json");
+        let adb_guard_state_path = root_dir.join("adb_guard_state.json");
         let settings_path = root_dir.join("settings.json");
         fs::create_dir_all(&data_dir)?;
         fs::create_dir_all(&certs_dir)?;
@@ -30,6 +32,7 @@ impl AppPaths {
             data_dir,
             certs_dir,
             proxy_guard_state_path,
+            adb_guard_state_path,
             settings_path,
         })
     }
@@ -51,6 +54,10 @@ fn default_max_storage_mb() -> u32 {
     1024
 }
 
+fn default_wireguard_port() -> u16 {
+    51820
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EngineLaunchOptions {
@@ -68,6 +75,12 @@ pub struct EngineLaunchOptions {
     pub max_storage_mb: u32,
     #[serde(default)]
     pub close_to_tray: bool,
+    #[serde(default)]
+    pub wireguard_enabled: bool,
+    #[serde(default = "default_wireguard_port")]
+    pub wireguard_port: u16,
+    #[serde(default)]
+    pub adb_auto_reverse: bool,
 }
 
 impl Default for EngineLaunchOptions {
@@ -82,6 +95,9 @@ impl Default for EngineLaunchOptions {
             max_sessions: default_max_sessions(),
             max_storage_mb: default_max_storage_mb(),
             close_to_tray: false,
+            wireguard_enabled: false,
+            wireguard_port: default_wireguard_port(),
+            adb_auto_reverse: false,
         }
     }
 }

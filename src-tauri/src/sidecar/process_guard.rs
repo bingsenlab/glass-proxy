@@ -150,7 +150,129 @@ pub fn is_pid_alive(pid: u32) -> bool {
     }
 }
 
-/// Extract PIDs of orphan `Mitmproxy Redirector` helper processes whose owner `glass_engine` PID is dead.
+const REDIRECTOR_EXE_SUFFIX: &str =
+    "/Mitmproxy Redirector.app/Contents/MacOS/Mitmproxy Redirector";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrphanRedirector {
+    pub pid: u32,
+    pub lstart: String,
+    pub owner_pid: u32,
+    pub socket_path: String,
+}
+
+/// Parse a `Mitmproxy Redirector` command line strictly:
+/// - The command itself must start with an absolute path ending in `REDIRECTOR_EXE_SUFFIX`
+///   (rejecting wrapper commands like `sh -c ...`, `grep ...`, or `python3 ...`).
+/// - The trailing arguments must include a standalone `/tmp/mitmproxy-<digits>` socket token.
+fn parse_redirector_args(args: &str) -> Option<(u32, String)> {
+    let trimmed = args.trim();
+    let idx = trimmed.find(REDIRECTOR_EXE_SUFFIX)?;
+    let prefix = &trimmed[..idx];
+    // Prefix before `/Mitmproxy Redirector.app/...` must be empty (root) or an absolute path
+    // with no shell wrapper arguments (e.g. `/Applications`, `/Users/foo/Applications`).
+    if !prefix.is_empty()
+        && (!prefix.starts_with('/')
+            || prefix.contains(" -")
+            || prefix.contains(" /")
+            || prefix.contains('\'')
+            || prefix.contains('"'))
+    {
+        return None;
+    }
+
+    let after_exe = &trimmed[idx + REDIRECTOR_EXE_SUFFIX.len()..];
+    // Executable path must be immediately followed by whitespace and standalone arguments.
+    if !after_exe.starts_with(char::is_whitespace) {
+        return None;
+    }
+
+    for token in after_exe.split_whitespace() {
+        if let Some(pid_part) = token.strip_prefix("/tmp/mitmproxy-") {
+            if !pid_part.is_empty() && pid_part.bytes().all(|b| b.is_ascii_digit()) {
+                if let Ok(owner_pid) = pid_part.parse::<u32>() {
+                    return Some((owner_pid, token.to_string()));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Parse `LC_ALL=C ps -eo pid=,lstart=,args=` lines into strictly matched orphan `Mitmproxy Redirector` entries.
+pub fn find_orphan_redirectors<F>(ps_output: &str, is_owner_alive: F) -> Vec<OrphanRedirector>
+where
+    F: Fn(u32) -> bool,
+{
+    let mut orphans = Vec::new();
+    for line in ps_output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // `LC_ALL=C ps -o pid=,lstart=,args=` emits: `<pid> <Dow> <Mon> <Day> <HH:MM:SS> <Year> <args...>`
+        let mut iter = trimmed.split_whitespace();
+        let Some(pid_str) = iter.next() else {
+            continue;
+        };
+        let Ok(helper_pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        let mut lstart_parts = Vec::with_capacity(5);
+        for _ in 0..5 {
+            let Some(tok) = iter.next() else {
+                break;
+            };
+            lstart_parts.push(tok);
+        }
+        if lstart_parts.len() != 5 {
+            continue;
+        }
+        let lstart = lstart_parts.join(" ");
+
+        // Locate the start of `<args...>` right after the 5th `lstart` token (the year).
+        let Some(year_end) = find_nth_token_end(trimmed, 6) else {
+            continue;
+        };
+        let args = trimmed[year_end..].trim_start();
+        if let Some((owner_pid, socket_path)) = parse_redirector_args(args) {
+            if !is_owner_alive(owner_pid) {
+                orphans.push(OrphanRedirector {
+                    pid: helper_pid,
+                    lstart,
+                    owner_pid,
+                    socket_path,
+                });
+            }
+        }
+    }
+    orphans
+}
+
+fn find_nth_token_end(s: &str, count: usize) -> Option<usize> {
+    let mut in_token = false;
+    let mut seen = 0usize;
+    for (idx, ch) in s.char_indices() {
+        if ch.is_whitespace() {
+            if in_token {
+                in_token = false;
+                if seen == count {
+                    return Some(idx);
+                }
+            }
+        } else if !in_token {
+            in_token = true;
+            seen += 1;
+        }
+    }
+    if in_token && seen == count {
+        return Some(s.len());
+    }
+    None
+}
+
+/// Extract PIDs of orphan `Mitmproxy Redirector` helper processes from `pid=,args=` output
+/// whose owner `glass_engine` PID is dead.
 pub fn find_orphan_redirector_pids<F>(ps_output: &str, is_owner_alive: F) -> Vec<u32>
 where
     F: Fn(u32) -> bool,
@@ -158,45 +280,158 @@ where
     let mut orphans = Vec::new();
     for line in ps_output.lines() {
         let trimmed = line.trim();
-        if !trimmed.contains("Mitmproxy Redirector") {
-            continue;
-        }
         let Some((pid_str, args)) = trimmed.split_once(char::is_whitespace) else {
             continue;
         };
         let Ok(helper_pid) = pid_str.trim().parse::<u32>() else {
             continue;
         };
-        if let Some(idx) = args.find("/tmp/mitmproxy-") {
-            let after = &args[idx + "/tmp/mitmproxy-".len()..];
-            let owner_digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
-            if let Ok(owner_pid) = owner_digits.parse::<u32>() {
-                if !is_owner_alive(owner_pid) {
-                    orphans.push(helper_pid);
-                }
+        if let Some((owner_pid, _)) = parse_redirector_args(args) {
+            if !is_owner_alive(owner_pid) {
+                orphans.push(helper_pid);
             }
         }
     }
     orphans
 }
 
-/// Clean up stale `/tmp/mitmproxy-<dead_pid>` sockets and orphan `Mitmproxy Redirector` helpers
-/// left behind by hard crashes (SIGKILL / power loss), strictly skipping live owner PIDs.
+#[cfg(target_os = "macos")]
+fn executable_matches_redirector(pid: u32) -> bool {
+    extern "C" {
+        fn proc_pidpath(pid: libc::c_int, buffer: *mut libc::c_void, buffersize: u32) -> libc::c_int;
+    }
+    let mut buf = [0u8; 4096];
+    let ret = unsafe {
+        proc_pidpath(
+            pid as libc::c_int,
+            buf.as_mut_ptr() as *mut libc::c_void,
+            buf.len() as u32,
+        )
+    };
+    if ret <= 0 {
+        return false;
+    }
+    let path = String::from_utf8_lossy(&buf[..ret as usize]);
+    path.ends_with(REDIRECTOR_EXE_SUFFIX)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn executable_matches_redirector(_pid: u32) -> bool {
+    true
+}
+
 #[cfg(unix)]
-pub fn cleanup_stale_mitmproxy_artifacts() {
-    // 1. Terminate any orphan Mitmproxy Redirector whose parent mitmproxy PID is already dead
-    if let Ok(out) = Command::new("/bin/ps").args(["-eo", "pid=,args="]).output() {
-        if out.status.success() {
-            let text = String::from_utf8_lossy(&out.stdout);
-            for helper_pid in find_orphan_redirector_pids(&text, is_pid_alive) {
+fn verify_orphan_redirector_identity(candidate: &OrphanRedirector) -> bool {
+    if !executable_matches_redirector(candidate.pid) {
+        return false;
+    }
+    let Ok(out) = Command::new("/bin/ps")
+        .env("LC_ALL", "C")
+        .args(["-p", &candidate.pid.to_string(), "-o", "pid=,lstart=,args="])
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    find_orphan_redirectors(&text, is_pid_alive)
+        .iter()
+        .any(|live| live == candidate)
+}
+
+#[cfg(unix)]
+fn remove_unix_socket_if_socket(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_socket() {
+        return false;
+    }
+    std::fs::remove_file(path).is_ok()
+}
+
+#[cfg(unix)]
+fn terminate_verified_orphans(candidates: Vec<OrphanRedirector>) {
+    let mut signaled: Vec<OrphanRedirector> = Vec::new();
+    for candidate in candidates {
+        if verify_orphan_redirector_identity(&candidate) {
+            unsafe {
+                libc::kill(candidate.pid as i32, libc::SIGTERM);
+            }
+            signaled.push(candidate);
+        }
+    }
+
+    if !signaled.is_empty() {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while std::time::Instant::now() < deadline {
+            if signaled.iter().all(|c| !is_pid_alive(c.pid)) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        for candidate in &signaled {
+            // Re-verify process identity (exe + lstart + standalone socket arg) before SIGKILL
+            // so a reused PID or unrelated process can never be killed.
+            if verify_orphan_redirector_identity(candidate) {
                 unsafe {
-                    libc::kill(helper_pid as i32, libc::SIGTERM);
+                    libc::kill(candidate.pid as i32, libc::SIGKILL);
                 }
             }
         }
     }
+}
 
-    // 2. Remove stale /tmp/mitmproxy-<dead_pid> unix domain socket files
+/// Clean up ONLY the orphan `Mitmproxy Redirector` helper and `/tmp/mitmproxy-<owner_pid>` Unix socket
+/// belonging to a specific terminated sidecar PID. Safe for normal exits and in-process restarts.
+#[cfg(unix)]
+pub fn cleanup_mitmproxy_artifacts_for_owner(owner_pid: u32) {
+    if is_pid_alive(owner_pid) {
+        return;
+    }
+    if let Ok(out) = Command::new("/bin/ps")
+        .env("LC_ALL", "C")
+        .args(["-eo", "pid=,lstart=,args="])
+        .output()
+    {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let candidates: Vec<OrphanRedirector> = find_orphan_redirectors(&text, is_pid_alive)
+                .into_iter()
+                .filter(|c| c.owner_pid == owner_pid)
+                .collect();
+            terminate_verified_orphans(candidates);
+        }
+    }
+    let sock_path = std::path::PathBuf::from(format!("/tmp/mitmproxy-{owner_pid}"));
+    let _ = remove_unix_socket_if_socket(&sock_path);
+}
+
+#[cfg(not(unix))]
+pub fn cleanup_mitmproxy_artifacts_for_owner(_owner_pid: u32) {}
+
+/// Clean up stale `/tmp/mitmproxy-<dead_pid>` Unix sockets and orphan `Mitmproxy Redirector` helpers
+/// left behind by hard crashes (SIGKILL / power loss), strictly skipping live owner PIDs and non-sockets.
+#[cfg(unix)]
+pub fn cleanup_stale_mitmproxy_artifacts() {
+    // 1. Identify and terminate orphan Mitmproxy Redirector helpers whose parent PID is dead,
+    //    verifying executable path, standalone socket arg, and process start timestamp before each signal.
+    if let Ok(out) = Command::new("/bin/ps")
+        .env("LC_ALL", "C")
+        .args(["-eo", "pid=,lstart=,args="])
+        .output()
+    {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let candidates = find_orphan_redirectors(&text, is_pid_alive);
+            terminate_verified_orphans(candidates);
+        }
+    }
+
+    // 2. Remove stale /tmp/mitmproxy-<dead_pid> Unix domain socket files only (never regular files)
     if let Ok(entries) = std::fs::read_dir("/tmp") {
         for entry in entries.flatten() {
             let name = entry.file_name();
@@ -206,9 +441,11 @@ pub fn cleanup_stale_mitmproxy_artifacts() {
             let Some(pid_part) = name_str.strip_prefix("mitmproxy-") else {
                 continue;
             };
-            if let Ok(owner_pid) = pid_part.parse::<u32>() {
-                if !is_pid_alive(owner_pid) {
-                    let _ = std::fs::remove_file(entry.path());
+            if !pid_part.is_empty() && pid_part.bytes().all(|b| b.is_ascii_digit()) {
+                if let Ok(owner_pid) = pid_part.parse::<u32>() {
+                    if !is_pid_alive(owner_pid) {
+                        let _ = remove_unix_socket_if_socket(&entry.path());
+                    }
                 }
             }
         }
@@ -227,9 +464,65 @@ mod tests {
         let sample = "\
   51227 /Applications/Mitmproxy Redirector.app/Contents/MacOS/Mitmproxy Redirector /tmp/mitmproxy-51148
   62001 /Applications/Mitmproxy Redirector.app/Contents/MacOS/Mitmproxy Redirector /tmp/mitmproxy-61999
+  63000 /bin/sh -c /Applications/Mitmproxy Redirector.app/Contents/MacOS/Mitmproxy Redirector /tmp/mitmproxy-51148
+  64000 /usr/bin/grep Mitmproxy Redirector /tmp/mitmproxy-51148
+  65000 /Applications/Mitmproxy Redirector.app/Contents/MacOS/Mitmproxy Redirector /tmp/mitmproxy-51148.bak
   70000 /usr/bin/python3 -m glass_engine
 ";
         let orphans = find_orphan_redirector_pids(sample, |owner_pid| owner_pid == 61999);
         assert_eq!(orphans, vec![51227]);
+    }
+
+    #[test]
+    fn parses_lstart_and_rejects_wrappers_or_pid_reuse_mismatch() {
+        let sample = "\
+  51227 Thu Dec  3 11:00:01 2026 /Applications/Mitmproxy Redirector.app/Contents/MacOS/Mitmproxy Redirector /tmp/mitmproxy-51148
+  51228 Thu Dec  3 11:00:02 2026 /bin/sh -c '/Applications/Mitmproxy Redirector.app/Contents/MacOS/Mitmproxy Redirector /tmp/mitmproxy-51148'
+  51229 Thu Dec  3 11:00:03 2026 /Applications/Mitmproxy Redirector.app/Contents/MacOS/Mitmproxy Redirector /tmp/mitmproxy-61999
+";
+        let orphans = find_orphan_redirectors(sample, |owner_pid| owner_pid == 61999);
+        assert_eq!(
+            orphans,
+            vec![OrphanRedirector {
+                pid: 51227,
+                lstart: "Thu Dec 3 11:00:01 2026".to_string(),
+                owner_pid: 51148,
+                socket_path: "/tmp/mitmproxy-51148".to_string(),
+            }]
+        );
+
+        // Simulate PID reuse with a later start time
+        let reused = "  51227 Thu Dec  3 11:00:09 2026 /Applications/Mitmproxy Redirector.app/Contents/MacOS/Mitmproxy Redirector /tmp/mitmproxy-51148\n";
+        let after_reuse = find_orphan_redirectors(reused, |_| false);
+        assert_ne!(after_reuse[0], orphans[0]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_cleanup_removes_only_unix_sockets_never_regular_files() {
+        use std::os::unix::net::UnixListener;
+
+        let regular = std::path::PathBuf::from(format!(
+            "/tmp/gp-test-regular-{}",
+            std::process::id()
+        ));
+        let sock = std::path::PathBuf::from(format!(
+            "/tmp/gp-test-sock-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&regular);
+        let _ = std::fs::remove_file(&sock);
+
+        std::fs::write(&regular, b"do not delete").expect("create regular file");
+        let listener = UnixListener::bind(&sock).expect("bind unix socket");
+        drop(listener);
+
+        assert!(!remove_unix_socket_if_socket(&regular));
+        assert!(regular.exists(), "regular file must never be deleted");
+
+        assert!(remove_unix_socket_if_socket(&sock));
+        assert!(!sock.exists(), "unix socket should be removed");
+
+        let _ = std::fs::remove_file(&regular);
     }
 }

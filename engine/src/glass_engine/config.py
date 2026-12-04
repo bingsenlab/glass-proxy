@@ -50,6 +50,7 @@ class EngineConfig:
     protocol_version: int = 1
     parent_pid: int | None = None
     session_token: str = ""
+    host_token: str = ""
     data_dir: Path = field(default_factory=lambda: Path.cwd() / ".glass-proxy-dev" / "data")
     certs_dir: Path = field(default_factory=lambda: Path.cwd() / ".glass-proxy-dev" / "certs")
     proxy_guard_state_path: Path | None = None
@@ -63,6 +64,8 @@ class EngineConfig:
     blob_threshold_bytes: int = BLOB_THRESHOLD_DEFAULT
     max_sessions: int = 20
     max_storage_mb: int = 1024
+    wireguard_enabled: bool = False
+    wireguard_port: int = 51820
     allowed_origins: list[str] = field(default_factory=lambda: list(DEFAULT_ALLOWED_ORIGINS))
     enable_stdin_watchdog: bool = True
 
@@ -116,10 +119,17 @@ class EngineConfig:
         raw_parent_pid = raw.get("parent_pid")
         parent_pid = int(raw_parent_pid) if isinstance(raw_parent_pid, int) and not isinstance(raw_parent_pid, bool) and raw_parent_pid > 0 else None
 
+        raw_wg_port = raw.get("wireguard_port", 51820)
+        if isinstance(raw_wg_port, int) and not isinstance(raw_wg_port, bool) and 1 <= raw_wg_port <= 65535:
+            wg_port = raw_wg_port
+        else:
+            wg_port = 51820
+
         return cls(
             protocol_version=int(raw.get("protocol_version", 1)),
             parent_pid=parent_pid,
             session_token=str(raw.get("session_token", "")),
+            host_token=str(raw.get("host_token", "")),
             data_dir=Path(raw["data_dir"]) if raw.get("data_dir") else Path.cwd() / ".glass-proxy-dev" / "data",
             certs_dir=Path(raw["certs_dir"]) if raw.get("certs_dir") else Path.cwd() / ".glass-proxy-dev" / "certs",
             proxy_guard_state_path=proxy_guard_state_path,
@@ -133,6 +143,8 @@ class EngineConfig:
             blob_threshold_bytes=int(raw.get("blob_threshold_bytes", BLOB_THRESHOLD_DEFAULT)),
             max_sessions=max(1, min(int(raw.get("max_sessions", 20)), 500)),
             max_storage_mb=max(50, min(int(raw.get("max_storage_mb", 1024)), 51200)),
+            wireguard_enabled=raw.get("wireguard_enabled", False) is True,
+            wireguard_port=wg_port,
             allowed_origins=list(origins) if isinstance(origins, list) and origins else list(DEFAULT_ALLOWED_ORIGINS),
             enable_stdin_watchdog=bool(raw.get("enable_stdin_watchdog", True)),
         )

@@ -10,7 +10,18 @@ from typing import Any, Protocol
 from aiohttp import web
 from mitmproxy.version import VERSION as MITMPROXY_VERSION
 
+from ..attachments import (
+    MAX_ATTACHMENT_BODY_BYTES,
+    MultipartIndexCache,
+    analyze_and_index_body_attachments,
+    build_content_disposition,
+    build_multipart_spans,
+    decode_part_slice,
+    extract_body_attachment,
+    resolve_effective_content_type,
+)
 from ..breakpoints import BreakpointManager, PauseIdMismatchError
+from ..ca_bundle import CaBundleError, MAX_CA_IMPORT_BYTES
 from ..code_export import export_flow_code
 from ..config import BLOB_THRESHOLD_DEFAULT
 from ..har import MAX_HAR_IMPORT_BYTES
@@ -23,6 +34,7 @@ from ..script_hooks import DecryptHookStore
 from ..ssl_rules import SslRuleStore
 from ..storage.reader import StorageReader
 from ..storage.writer import StorageWriter
+from ..wireguard import MAX_WIREGUARD_KEYS_BYTES, WireGuardKeysError
 from .ws_hub import WsHub
 
 
@@ -36,6 +48,7 @@ class EngineController(Protocol):
     local_capture_filter: str
     wireguard_enabled: bool
     wireguard_port: int
+    wireguard_restore_state: str
     cert_portal_port: int
     max_sessions: int
     max_storage_mb: int
@@ -50,9 +63,46 @@ class EngineController(Protocol):
     def set_recording(self, enabled: bool) -> None: ...
     async def set_local_capture(self, enabled: bool, app_filter: str | None = None) -> dict[str, Any]: ...
     async def set_wireguard(self, enabled: bool, port: int | None = None) -> dict[str, Any]: ...
-    def get_wireguard_client_config(self, endpoint_ip: str) -> dict[str, Any]: ...
+    async def get_wireguard_client_config(self, endpoint_ip: str) -> dict[str, Any]: ...
+    async def get_wireguard_key_identity(self) -> dict[str, str]: ...
+    async def export_wireguard_keys(
+        self,
+        *,
+        expected_server_public_key: str | None = None,
+        expected_client_public_key: str | None = None,
+    ) -> tuple[bytes, str]: ...
+    async def validate_wireguard_keys(self, raw: bytes) -> dict[str, Any]: ...
+    async def import_wireguard_keys(
+        self,
+        raw: bytes,
+        *,
+        expected_server_public_key: str | None = None,
+        expected_client_public_key: str | None = None,
+    ) -> dict[str, Any]: ...
     async def set_cert_portal(self, enabled: bool) -> dict[str, Any]: ...
     def get_android_cert_hash(self) -> dict[str, str]: ...
+    async def export_ca_bundle(
+        self,
+        password: str,
+        *,
+        expected_fingerprint: str | None = None,
+    ) -> tuple[bytes, str]: ...
+    async def validate_ca_bundle(
+        self,
+        raw: bytes,
+        *,
+        filename: str = "",
+        password: str | None = None,
+    ) -> dict[str, Any]: ...
+    async def import_ca_bundle(
+        self,
+        raw: bytes,
+        *,
+        filename: str = "",
+        password: str | None = None,
+        expected_fingerprint: str | None = None,
+        expected_current_fingerprint: str | None = None,
+    ) -> dict[str, Any]: ...
     async def clear_session(self) -> str: ...
     async def create_new_session(self, name: str | None = None) -> dict[str, Any]: ...
     async def update_session(
@@ -112,6 +162,8 @@ def register_routes(
     reader: StorageReader,
     ws_hub: WsHub,
 ) -> None:
+    multipart_index_cache = MultipartIndexCache(max_entries=32)
+
     async def health(_request: web.Request) -> web.Response:
         flow_count = await asyncio.to_thread(reader.count_flows, controller.session_id)
         return web.json_response(
@@ -128,6 +180,7 @@ def register_routes(
                 "local_capture_filter": controller.local_capture_filter,
                 "wireguard_enabled": controller.wireguard_enabled,
                 "wireguard_port": controller.wireguard_port,
+                "wireguard_restore_state": getattr(controller, "wireguard_restore_state", "idle"),
                 "cert_portal_port": controller.cert_portal_port,
                 "flow_count": flow_count,
             }
@@ -162,7 +215,23 @@ def register_routes(
         except ValueError as exc:
             return web.json_response({"error": str(exc)}, status=400)
         except Exception as exc:  # noqa: BLE001
-            return web.json_response({"error": str(exc)}, status=500)
+            # Sync actual engine state to all connected UIs even on partial teardown failures
+            # (e.g. LocalMode already removed while strict redirector cleanup raised an error).
+            await ws_hub.broadcast_immediate(
+                {
+                    "type": "local_capture.changed",
+                    "enabled": controller.local_capture,
+                    "app_filter": controller.local_capture_filter,
+                }
+            )
+            return web.json_response(
+                {
+                    "error": str(exc),
+                    "enabled": controller.local_capture,
+                    "app_filter": controller.local_capture_filter,
+                },
+                status=500,
+            )
 
         await ws_hub.broadcast_immediate(
             {
@@ -183,20 +252,34 @@ def register_routes(
         port_raw = body.get("port")
         port: int | None = None
         if port_raw is not None:
-            if not isinstance(port_raw, int) or not (1 <= port_raw <= 65535):
+            if isinstance(port_raw, bool) or not isinstance(port_raw, int) or not (1 <= port_raw <= 65535):
                 return web.json_response({"error": "field 'port' must be an integer 1..65535"}, status=400)
             port = port_raw
         try:
             result = await controller.set_wireguard(body["enabled"], port)
+        except WireGuardKeysError as exc:
+            return _wg_keys_error_response(exc)
         except ValueError as exc:
             return web.json_response({"error": str(exc)}, status=400)
         except Exception as exc:  # noqa: BLE001
+            await ws_hub.broadcast_immediate(
+                {
+                    "type": "wireguard.changed",
+                    "enabled": controller.wireguard_enabled,
+                    "port": controller.wireguard_port,
+                    "restore_state": getattr(controller, "wireguard_restore_state", "idle"),
+                }
+            )
             return web.json_response({"error": str(exc)}, status=500)
         await ws_hub.broadcast_immediate(
             {
                 "type": "wireguard.changed",
                 "enabled": result["enabled"],
                 "port": result["port"],
+                "restore_state": result.get(
+                    "restore_state",
+                    getattr(controller, "wireguard_restore_state", "idle"),
+                ),
             }
         )
         return web.json_response(result)
@@ -204,10 +287,141 @@ def register_routes(
     async def get_wireguard_config(request: web.Request) -> web.Response:
         endpoint_ip = request.rel_url.query.get("endpoint_ip", "127.0.0.1")
         try:
-            result = controller.get_wireguard_client_config(endpoint_ip)
+            result = await controller.get_wireguard_client_config(endpoint_ip)
         except Exception as exc:  # noqa: BLE001
             return web.json_response({"error": str(exc)}, status=500)
         return web.json_response(result)
+
+    def _wg_keys_error_response(exc: WireGuardKeysError) -> web.Response:
+        if exc.code == "file_too_large":
+            status = 413
+        elif exc.code == "key_mismatch":
+            status = 409
+        elif exc.code == "mode_busy":
+            status = 409
+        elif exc.code == "invalid_keys":
+            status = 422
+        else:
+            status = 400
+        return web.json_response({"error": exc.message, "code": exc.code}, status=status)
+
+    async def get_wireguard_keys_identity_handler(_request: web.Request) -> web.Response:
+        try:
+            return web.json_response(await controller.get_wireguard_key_identity())
+        except WireGuardKeysError as exc:
+            return _wg_keys_error_response(exc)
+        except Exception as exc:  # noqa: BLE001
+            return web.json_response({"error": str(exc)}, status=500)
+
+    async def export_wireguard_keys_handler(request: web.Request) -> web.Response:
+        expected_srv: str | None = None
+        expected_cli: str | None = None
+        raw_body = await request.read()
+        if raw_body.strip():
+            try:
+                body = json.loads(raw_body.decode("utf-8"))
+            except Exception:  # noqa: BLE001
+                return web.json_response(
+                    {"error": "invalid json body", "code": "invalid_format"},
+                    status=400,
+                )
+            if not isinstance(body, dict):
+                return web.json_response(
+                    {"error": "expected json object", "code": "invalid_format"},
+                    status=400,
+                )
+            if body.get("expected_server_public_key") is not None:
+                if not isinstance(body["expected_server_public_key"], str):
+                    return web.json_response(
+                        {"error": "field 'expected_server_public_key' must be a string", "code": "invalid_format"},
+                        status=400,
+                    )
+                expected_srv = body["expected_server_public_key"].strip() or None
+            if body.get("expected_client_public_key") is not None:
+                if not isinstance(body["expected_client_public_key"], str):
+                    return web.json_response(
+                        {"error": "field 'expected_client_public_key' must be a string", "code": "invalid_format"},
+                        status=400,
+                    )
+                expected_cli = body["expected_client_public_key"].strip() or None
+        try:
+            payload, filename = await controller.export_wireguard_keys(
+                expected_server_public_key=expected_srv,
+                expected_client_public_key=expected_cli,
+            )
+        except WireGuardKeysError as exc:
+            return _wg_keys_error_response(exc)
+        except Exception as exc:  # noqa: BLE001
+            return web.json_response({"error": str(exc)}, status=500)
+        return web.Response(
+            body=payload,
+            content_type="application/json",
+            headers={
+                "Content-Disposition": build_content_disposition(filename),
+                "Cache-Control": "no-store",
+                "Pragma": "no-cache",
+            },
+        )
+
+    async def import_wireguard_keys_handler(request: web.Request) -> web.Response:
+        buf = bytearray()
+        async for chunk in request.content.iter_chunked(16384):
+            buf.extend(chunk)
+            if len(buf) > MAX_WIREGUARD_KEYS_BYTES * 2:
+                return web.json_response(
+                    {"error": "WireGuard key import payload is too large.", "code": "file_too_large"},
+                    status=413,
+                )
+        try:
+            body = json.loads(buf.decode("utf-8"))
+        except Exception:  # noqa: BLE001
+            return web.json_response(
+                {"error": "invalid json body", "code": "invalid_format"},
+                status=400,
+            )
+        if not isinstance(body, dict) or not isinstance(body.get("raw_text"), str):
+            return web.json_response(
+                {"error": "string field 'raw_text' is required", "code": "invalid_format"},
+                status=400,
+            )
+        dry_run = bool(body.get("dry_run", False))
+        expected_srv = body.get("expected_server_public_key")
+        expected_cli = body.get("expected_client_public_key")
+        if expected_srv is not None and not isinstance(expected_srv, str):
+            return web.json_response(
+                {"error": "field 'expected_server_public_key' must be a string", "code": "invalid_format"},
+                status=400,
+            )
+        if expected_cli is not None and not isinstance(expected_cli, str):
+            return web.json_response(
+                {"error": "field 'expected_client_public_key' must be a string", "code": "invalid_format"},
+                status=400,
+            )
+
+        raw_bytes = body["raw_text"].encode("utf-8")
+        try:
+            if dry_run:
+                res = await controller.validate_wireguard_keys(raw_bytes)
+            else:
+                res = await controller.import_wireguard_keys(
+                    raw_bytes,
+                    expected_server_public_key=expected_srv,
+                    expected_client_public_key=expected_cli,
+                )
+                await ws_hub.broadcast_immediate(
+                    {
+                        "type": "wireguard.changed",
+                        "enabled": res["enabled"],
+                        "port": res["port"],
+                        "server_public_key": res["server_public_key"],
+                        "restore_state": getattr(controller, "wireguard_restore_state", "idle"),
+                    }
+                )
+        except WireGuardKeysError as exc:
+            return _wg_keys_error_response(exc)
+        except Exception as exc:  # noqa: BLE001
+            return web.json_response({"error": str(exc)}, status=500)
+        return web.json_response(res)
 
     async def set_cert_portal(request: web.Request) -> web.Response:
         try:
@@ -227,6 +441,265 @@ def register_routes(
             return web.json_response(controller.get_android_cert_hash())
         except FileNotFoundError as exc:
             return web.json_response({"error": str(exc)}, status=404)
+
+    def _ca_bundle_error_response(exc: CaBundleError) -> web.Response:
+        if exc.code == "file_too_large":
+            status = 413
+        elif exc.code == "missing_ca":
+            status = 404
+        elif exc.code == "fingerprint_mismatch":
+            status = 409
+        elif exc.code in {
+            "missing_private_key",
+            "missing_certificate",
+            "key_cert_mismatch",
+            "not_ca_cert",
+            "not_root_ca",
+            "cert_expired",
+            "cert_not_yet_valid",
+            "unsupported_key",
+            "mitmproxy_incompatible",
+        }:
+            status = 422
+        else:
+            status = 400
+        return web.json_response({"error": exc.message, "code": exc.code}, status=status)
+
+    async def export_ca_bundle_handler(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            return web.json_response(
+                {"error": "invalid json body", "code": "invalid_format"},
+                status=400,
+            )
+        password = body.get("password") if isinstance(body, dict) else None
+        if not isinstance(password, str):
+            return web.json_response(
+                {"error": "string field 'password' is required", "code": "invalid_password"},
+                status=400,
+            )
+        expected_fp_raw = body.get("expected_fingerprint") if isinstance(body, dict) else None
+        expected_fp: str | None = None
+        if expected_fp_raw is not None:
+            if not isinstance(expected_fp_raw, str):
+                return web.json_response(
+                    {"error": "field 'expected_fingerprint' must be a string", "code": "invalid_format"},
+                    status=400,
+                )
+            expected_fp = expected_fp_raw.strip().upper() or None
+        try:
+            p12_bytes, filename = await controller.export_ca_bundle(
+                password,
+                expected_fingerprint=expected_fp,
+            )
+        except CaBundleError as exc:
+            return _ca_bundle_error_response(exc)
+        except Exception as exc:  # noqa: BLE001
+            return web.json_response({"error": str(exc)}, status=500)
+        return web.Response(
+            body=p12_bytes,
+            content_type="application/x-pkcs12",
+            headers={
+                "Content-Disposition": build_content_disposition(filename),
+                "Cache-Control": "no-store",
+                "Pragma": "no-cache",
+            },
+        )
+
+    async def import_ca_bundle_handler(request: web.Request) -> web.Response:
+        if not request.content_type.startswith("multipart/"):
+            return web.json_response(
+                {"error": "Expected multipart/form-data upload.", "code": "invalid_format"},
+                status=400,
+            )
+        try:
+            reader = await request.multipart()
+        except Exception:  # noqa: BLE001
+            return web.json_response(
+                {"error": "Malformed multipart/form-data payload.", "code": "invalid_format"},
+                status=400,
+            )
+
+        file_bytes: bytes | None = None
+        filename = ""
+        password: str | None = None
+        dry_run = False
+        expected_fingerprint: str | None = None
+        expected_current_fingerprint: str | None = None
+        part_count = 0
+        max_password_field_bytes = 4096
+
+        try:
+            async for part in reader:
+                part_count += 1
+                if part_count > 8:
+                    return web.json_response(
+                        {"error": "Too many multipart fields.", "code": "invalid_format"},
+                        status=400,
+                    )
+                if not hasattr(part, "read_chunk"):
+                    return web.json_response(
+                        {"error": "Nested multipart fields are not supported.", "code": "invalid_format"},
+                        status=400,
+                    )
+                if part.name == "file":
+                    if file_bytes is not None:
+                        return web.json_response(
+                            {"error": "Multiple certificate files are not supported.", "code": "invalid_format"},
+                            status=400,
+                        )
+                    filename = part.filename or ""
+                    buf = bytearray()
+                    while True:
+                        chunk = await part.read_chunk(65536)
+                        if not chunk:
+                            break
+                        buf.extend(chunk)
+                        if len(buf) > MAX_CA_IMPORT_BYTES:
+                            return web.json_response(
+                                {
+                                    "error": f"Certificate file exceeds the {MAX_CA_IMPORT_BYTES // (1024 * 1024)} MiB size limit.",
+                                    "code": "file_too_large",
+                                },
+                                status=413,
+                            )
+                    file_bytes = bytes(buf)
+                elif part.name == "password":
+                    pbuf = bytearray()
+                    while True:
+                        chunk = await part.read_chunk(8192)
+                        if not chunk:
+                            break
+                        pbuf.extend(chunk)
+                        if len(pbuf) > max_password_field_bytes:
+                            return web.json_response(
+                                {"error": "Password field is too long.", "code": "invalid_password"},
+                                status=400,
+                            )
+                    try:
+                        password = pbuf.decode("utf-8")
+                    except UnicodeDecodeError:
+                        return web.json_response(
+                            {"error": "Password must be valid UTF-8.", "code": "invalid_password"},
+                            status=400,
+                        )
+                elif part.name == "dry_run":
+                    dbuf = bytearray()
+                    while True:
+                        chunk = await part.read_chunk(8192)
+                        if not chunk:
+                            break
+                        dbuf.extend(chunk)
+                        if len(dbuf) > 64:
+                            return web.json_response(
+                                {"error": "Invalid dry_run flag.", "code": "invalid_format"},
+                                status=400,
+                            )
+                    try:
+                        flag = dbuf.decode("utf-8").strip().lower()
+                    except UnicodeDecodeError:
+                        return web.json_response(
+                            {"error": "Invalid dry_run flag.", "code": "invalid_format"},
+                            status=400,
+                        )
+                    if flag in ("1", "true"):
+                        dry_run = True
+                    elif flag in ("0", "false"):
+                        dry_run = False
+                    else:
+                        return web.json_response(
+                            {"error": "Invalid dry_run flag; expected 'true', 'false', '1', or '0'.", "code": "invalid_format"},
+                            status=400,
+                        )
+                elif part.name == "expected_fingerprint":
+                    fbuf = bytearray()
+                    while True:
+                        chunk = await part.read_chunk(8192)
+                        if not chunk:
+                            break
+                        fbuf.extend(chunk)
+                        if len(fbuf) > 256:
+                            return web.json_response(
+                                {"error": "Invalid expected_fingerprint field.", "code": "invalid_format"},
+                                status=400,
+                            )
+                    fp_val = fbuf.decode("utf-8", errors="ignore").strip().upper()
+                    expected_fingerprint = fp_val or None
+                elif part.name == "expected_current_fingerprint":
+                    cbuf = bytearray()
+                    while True:
+                        chunk = await part.read_chunk(8192)
+                        if not chunk:
+                            break
+                        cbuf.extend(chunk)
+                        if len(cbuf) > 256:
+                            return web.json_response(
+                                {"error": "Invalid expected_current_fingerprint field.", "code": "invalid_format"},
+                                status=400,
+                            )
+                    cur_val = cbuf.decode("utf-8", errors="ignore").strip().upper()
+                    expected_current_fingerprint = cur_val or None
+                else:
+                    # Drain unknown small parts safely without unbounded buffering
+                    skipped = 0
+                    while True:
+                        chunk = await part.read_chunk(8192)
+                        if not chunk:
+                            break
+                        skipped += len(chunk)
+                        if skipped > 65536:
+                            return web.json_response(
+                                {"error": "Unexpected oversized form field.", "code": "invalid_format"},
+                                status=400,
+                            )
+        except Exception:  # noqa: BLE001
+            return web.json_response(
+                {"error": "Failed to read uploaded multipart certificate payload.", "code": "invalid_format"},
+                status=400,
+            )
+
+        if not file_bytes:
+            return web.json_response(
+                {"error": "Missing certificate file.", "code": "invalid_format"},
+                status=400,
+            )
+
+        try:
+            if dry_run:
+                preview = await controller.validate_ca_bundle(
+                    file_bytes,
+                    filename=filename,
+                    password=password if password else None,
+                )
+                return web.json_response(preview)
+            if not expected_fingerprint:
+                return web.json_response(
+                    {
+                        "error": "Committing a CA import requires 'expected_fingerprint' matching the confirmed certificate.",
+                        "code": "invalid_format",
+                    },
+                    status=400,
+                )
+            result = await controller.import_ca_bundle(
+                file_bytes,
+                filename=filename,
+                password=password if password else None,
+                expected_fingerprint=expected_fingerprint,
+                expected_current_fingerprint=expected_current_fingerprint,
+            )
+        except CaBundleError as exc:
+            return _ca_bundle_error_response(exc)
+        except Exception as exc:  # noqa: BLE001
+            return web.json_response({"error": str(exc)}, status=500)
+
+        await ws_hub.broadcast_immediate(
+            {
+                "type": "ca_cert.changed",
+                "fingerprint_sha256": result["fingerprint_sha256"],
+            }
+        )
+        return web.json_response(result)
 
     async def get_ssl_rules(_request: web.Request) -> web.Response:
         return web.json_response(controller.ssl_rules.snapshot())
@@ -497,6 +970,184 @@ def register_routes(
         if payload is None:
             return web.json_response({"error": "body not found"}, status=404)
         return web.json_response(payload)
+
+    async def get_flow_attachments(request: web.Request) -> web.Response:
+        flow_id = request.match_info["flow_id"]
+        side = request.match_info["side"]
+        if side not in ("request", "response"):
+            return web.json_response({"error": "side must be 'request' or 'response'"}, status=400)
+
+        await writer.flush()
+        detail = await asyncio.to_thread(reader.get_flow_detail, flow_id)
+        if detail is None:
+            return web.json_response({"error": "flow not found"}, status=404)
+        body_meta = await asyncio.to_thread(reader.get_flow_body_meta, flow_id=flow_id, side=side)
+        if body_meta is None:
+            return web.json_response({"error": "body not found"}, status=404)
+
+        headers_list = detail["req_headers"] if side == "request" else detail["res_headers"]
+        effective_ct = resolve_effective_content_type(body_meta["content_type"], headers_list)
+        if body_meta["is_truncated"] or body_meta["decoded_size_bytes"] > MAX_ATTACHMENT_BODY_BYTES:
+            return web.json_response(
+                {
+                    "flow_id": flow_id,
+                    "side": side,
+                    "kind": "none",
+                    "content_type": effective_ct,
+                    "boundary": None,
+                    "total_bytes": body_meta["decoded_size_bytes"],
+                    "is_truncated": True,
+                    "fields": [],
+                    "attachments": [],
+                }
+            )
+
+        raw_body = await asyncio.to_thread(
+            reader.get_flow_body_raw,
+            flow_id=flow_id,
+            side=side,
+            max_bytes=MAX_ATTACHMENT_BODY_BYTES,
+        )
+        if raw_body is None:
+            return web.json_response({"error": "body not found"}, status=404)
+
+        analysis, spans = await asyncio.to_thread(
+            analyze_and_index_body_attachments,
+            flow_id=flow_id,
+            side=side,
+            data=raw_body["data"],
+            content_type=raw_body["content_type"],
+            is_binary=raw_body["is_binary"],
+            is_truncated=raw_body["is_truncated"],
+            headers=headers_list,
+            url=detail["url"],
+            total_bytes=raw_body["total_bytes"],
+        )
+        if spans is not None and not raw_body["is_truncated"]:
+            cache_key = (flow_id, side, raw_body.get("sha256"), raw_body["total_bytes"])
+            multipart_index_cache.put(cache_key, spans)
+        return web.json_response(analysis)
+
+    async def get_flow_attachment_content(request: web.Request) -> web.Response:
+        flow_id = request.match_info["flow_id"]
+        side = request.match_info["side"]
+        attachment_id = request.match_info["attachment_id"]
+        if side not in ("request", "response"):
+            return web.json_response({"error": "side must be 'request' or 'response'"}, status=400)
+
+        await writer.flush()
+        detail = await asyncio.to_thread(reader.get_flow_detail, flow_id)
+        if detail is None:
+            return web.json_response({"error": "flow not found"}, status=404)
+        body_meta = await asyncio.to_thread(reader.get_flow_body_meta, flow_id=flow_id, side=side)
+        if body_meta is None:
+            return web.json_response({"error": "body not found"}, status=404)
+        if body_meta["is_truncated"] or body_meta["decoded_size_bytes"] > MAX_ATTACHMENT_BODY_BYTES:
+            return web.json_response(
+                {"error": "Cannot export attachment because the stored body is truncated."},
+                status=409,
+            )
+
+        headers_list = detail["req_headers"] if side == "request" else detail["res_headers"]
+        extracted: tuple[bytes, str, str] | None = None
+
+        if attachment_id.startswith("part-") and attachment_id[5:].isdigit():
+            target_idx = int(attachment_id[5:])
+            cache_key = (flow_id, side, body_meta.get("sha256"), body_meta["decoded_size_bytes"])
+            cached_spans = multipart_index_cache.get(cache_key)
+            if cached_spans is not None:
+                if 0 <= target_idx < len(cached_spans):
+                    span = cached_spans[target_idx]
+                    part_len = max(0, span.payload_end - span.payload_start)
+                    sliced = await asyncio.to_thread(
+                        reader.read_flow_body_slice,
+                        flow_id=flow_id,
+                        side=side,
+                        offset=span.payload_start,
+                        limit=part_len,
+                    )
+                    if sliced is None:
+                        return web.json_response({"error": "body not found"}, status=404)
+                    if sliced["is_truncated"] or sliced["total_bytes"] != body_meta["decoded_size_bytes"]:
+                        return web.json_response(
+                            {"error": "Cannot export attachment because the stored body changed or is truncated."},
+                            status=409,
+                        )
+                    extracted = await asyncio.to_thread(decode_part_slice, sliced["data"], span)
+                else:
+                    return web.json_response({"error": "attachment not found"}, status=404)
+            else:
+                raw_body = await asyncio.to_thread(
+                    reader.get_flow_body_raw,
+                    flow_id=flow_id,
+                    side=side,
+                    max_bytes=MAX_ATTACHMENT_BODY_BYTES,
+                )
+                if raw_body is None:
+                    return web.json_response({"error": "body not found"}, status=404)
+                if raw_body["is_truncated"]:
+                    return web.json_response(
+                        {"error": "Cannot export attachment because the stored body is truncated."},
+                        status=409,
+                    )
+                spans = await asyncio.to_thread(
+                    build_multipart_spans,
+                    data=raw_body["data"],
+                    content_type=raw_body["content_type"],
+                    headers=headers_list,
+                    side=side,
+                    url=detail["url"],
+                )
+                if spans is not None:
+                    multipart_index_cache.put(
+                        (flow_id, side, raw_body.get("sha256"), raw_body["total_bytes"]),
+                        spans,
+                    )
+                    if 0 <= target_idx < len(spans):
+                        span = spans[target_idx]
+                        extracted = await asyncio.to_thread(
+                            decode_part_slice,
+                            raw_body["data"][span.payload_start : span.payload_end],
+                            span,
+                        )
+        else:
+            raw_body = await asyncio.to_thread(
+                reader.get_flow_body_raw,
+                flow_id=flow_id,
+                side=side,
+                max_bytes=MAX_ATTACHMENT_BODY_BYTES,
+            )
+            if raw_body is None:
+                return web.json_response({"error": "body not found"}, status=404)
+            if raw_body["is_truncated"]:
+                return web.json_response(
+                    {"error": "Cannot export attachment because the stored body is truncated."},
+                    status=409,
+                )
+            extracted = await asyncio.to_thread(
+                extract_body_attachment,
+                data=raw_body["data"],
+                content_type=raw_body["content_type"],
+                headers=headers_list,
+                attachment_id=attachment_id,
+                side=side,
+                url=detail["url"],
+            )
+
+        if extracted is None:
+            return web.json_response({"error": "attachment not found"}, status=404)
+
+        payload_bytes, detected_mime, filename = extracted
+        safe_mime = detected_mime if "/" in detected_mime and ";" not in detected_mime else "application/octet-stream"
+        return web.Response(
+            body=payload_bytes,
+            content_type=safe_mime,
+            headers={
+                "Content-Disposition": build_content_disposition(filename),
+                "X-Content-Type-Options": "nosniff",
+                "Cache-Control": "no-store",
+            },
+        )
 
     async def get_flow_events(request: web.Request) -> web.Response:
         flow_id = request.match_info["flow_id"]
@@ -1062,8 +1713,13 @@ def register_routes(
     app.router.add_post("/api/v1/control/local-capture", set_local_capture)
     app.router.add_post("/api/v1/control/wireguard", set_wireguard)
     app.router.add_get("/api/v1/wireguard/config", get_wireguard_config)
+    app.router.add_get("/api/v1/wireguard/keys/identity", get_wireguard_keys_identity_handler)
+    app.router.add_post("/api/v1/wireguard/keys/export", export_wireguard_keys_handler)
+    app.router.add_post("/api/v1/wireguard/keys/import", import_wireguard_keys_handler)
     app.router.add_post("/api/v1/control/cert-portal", set_cert_portal)
     app.router.add_get("/api/v1/cert/android-hash", get_android_cert_hash)
+    app.router.add_post("/api/v1/cert/export", export_ca_bundle_handler)
+    app.router.add_post("/api/v1/cert/import", import_ca_bundle_handler)
     app.router.add_post("/api/v1/control/clear", clear_session)
     app.router.add_get("/api/v1/ssl-rules", get_ssl_rules)
     app.router.add_put("/api/v1/ssl-rules", update_ssl_rules)
@@ -1103,6 +1759,8 @@ def register_routes(
     app.router.add_put("/api/v1/storage/quotas", update_storage_quotas)
     app.router.add_get("/api/v1/flows/{flow_id}", get_flow_detail)
     app.router.add_get("/api/v1/flows/{flow_id}/body/{side}", get_flow_body)
+    app.router.add_get("/api/v1/flows/{flow_id}/attachments/{side}", get_flow_attachments)
+    app.router.add_get("/api/v1/flows/{flow_id}/attachments/{side}/{attachment_id}", get_flow_attachment_content)
     app.router.add_get("/api/v1/flows/{flow_id}/events", get_flow_events)
     app.router.add_get("/api/v1/events/{event_id}/payload", get_event_payload)
     app.router.add_get("/api/v1/flows/{flow_id}/export/curl", export_curl)

@@ -246,10 +246,19 @@ export function FlowTable() {
                     </div>
                     <div className="border-t border-border-subtle pt-3">
                       {certTrusted ? (
-                        <span className="inline-flex items-center gap-1.5 text-xs font-medium text-success">
-                          <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
-                          <span>{t("toolbar.caTrusted")}</span>
-                        </span>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-success">
+                            <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>{t("toolbar.caTrusted")}</span>
+                          </span>
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            onClick={() => setCertModalOpen(true)}
+                          >
+                            {t("table.stepCaManage")}
+                          </Button>
+                        </div>
                       ) : (
                         <Button
                           variant="secondary"

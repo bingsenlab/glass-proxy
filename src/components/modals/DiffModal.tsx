@@ -1,6 +1,6 @@
 import { AlertTriangle, ArrowLeftRight, Columns2, GitCompare, Loader2, RefreshCw, Rows2 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
-import { ModalDialog } from "@/components/ui";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { ModalDialog, TabPanel, Tabs } from "@/components/ui";
 import { useT } from "@/i18n";
 import { useAppStore } from "@/store/useAppStore";
 import { useFlowStore } from "@/store/useFlowStore";
@@ -10,6 +10,7 @@ import { computeHeaderDiff, computeLineDiff, prettyFormatForDiff } from "@/utils
 import { formatBytes, formatDuration } from "@/utils/format";
 
 type DiffTab = "overview" | "request" | "response";
+const DIFF_TAB_ORDER: readonly DiffTab[] = ["overview", "request", "response"];
 
 interface LoadedSide {
   detail: FlowDetail | null;
@@ -31,6 +32,7 @@ const EMPTY_SIDE: LoadedSide = {
 
 export function DiffModal() {
   const { t } = useT();
+  const tabsId = useId();
   const open = useLayoutStore((s) => s.diffModalOpen);
   const baseId = useLayoutStore((s) => s.diffBaseFlowId);
   const compareId = useLayoutStore((s) => s.diffCompareFlowId);
@@ -282,28 +284,19 @@ export function DiffModal() {
 
         {/* Sub-toolbar */}
         <div className="flex h-9 shrink-0 items-center justify-between border-b border-border bg-canvas px-4 text-xs">
-          <div className="flex items-center gap-1">
-            {(
-              [
-                { id: "overview", label: t("diff.tabOverview") },
-                { id: "request", label: t("diff.tabRequestBody") },
-                { id: "response", label: t("diff.tabResponseBody") },
-              ] as const
-            ).map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setTab(item.id)}
-                className={`cursor-pointer rounded-[6px] px-2.5 py-1 font-medium transition-colors ${
-                  tab === item.id
-                    ? "bg-accent-soft text-fg"
-                    : "text-fg-muted hover:bg-surface-hover hover:text-fg"
-                }`}
-              >
-                {item.label}
-              </button>
-            ))}
-          </div>
+          <Tabs<DiffTab>
+            variant="ghost"
+            size="sm"
+            idPrefix={tabsId}
+            ariaLabel={t("modal.diffTitle")}
+            activeId={tab}
+            onChange={setTab}
+            items={[
+              { id: "overview", label: t("diff.tabOverview") },
+              { id: "request", label: t("diff.tabRequestBody") },
+              { id: "response", label: t("diff.tabResponseBody") },
+            ]}
+          />
 
           {tab !== "overview" && (
             <div className="flex items-center gap-3 text-[11px]">
@@ -375,7 +368,9 @@ export function DiffModal() {
             <div className="flex h-full items-center justify-center text-fg-muted">
               {t("diff.selectTwoPrompt")}
             </div>
-          ) : tab === "overview" ? (
+          ) : (
+            <TabPanel activeKey={tab} order={DIFF_TAB_ORDER} idPrefix={tabsId}>
+              {tab === "overview" ? (
             <div className="space-y-4 p-5">
               {/* Metadata table */}
               <div className="overflow-hidden rounded-[10px] border border-border bg-surface">
@@ -614,6 +609,8 @@ export function DiffModal() {
                 ))}
               </div>
             </div>
+              )}
+            </TabPanel>
           )}
         </div>
       </div>
