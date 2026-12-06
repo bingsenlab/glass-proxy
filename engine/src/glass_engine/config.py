@@ -51,6 +51,9 @@ class EngineConfig:
     parent_pid: int | None = None
     session_token: str = ""
     host_token: str = ""
+    cli_token: str = ""
+    agent_access_mode: str = "debug"
+    allow_cli_unredacted: bool = True
     data_dir: Path = field(default_factory=lambda: Path.cwd() / ".glass-proxy-dev" / "data")
     certs_dir: Path = field(default_factory=lambda: Path.cwd() / ".glass-proxy-dev" / "certs")
     proxy_guard_state_path: Path | None = None
@@ -125,11 +128,18 @@ class EngineConfig:
         else:
             wg_port = 51820
 
+        raw_access_mode = str(raw.get("agent_access_mode", "debug")).strip().lower()
+        agent_access_mode = raw_access_mode if raw_access_mode in ("off", "read", "debug") else "debug"
+        allow_cli_unredacted = raw.get("allow_cli_unredacted", True) is not False
+
         return cls(
             protocol_version=int(raw.get("protocol_version", 1)),
             parent_pid=parent_pid,
             session_token=str(raw.get("session_token", "")),
             host_token=str(raw.get("host_token", "")),
+            cli_token=str(raw.get("cli_token", "")),
+            agent_access_mode=agent_access_mode,
+            allow_cli_unredacted=allow_cli_unredacted,
             data_dir=Path(raw["data_dir"]) if raw.get("data_dir") else Path.cwd() / ".glass-proxy-dev" / "data",
             certs_dir=Path(raw["certs_dir"]) if raw.get("certs_dir") else Path.cwd() / ".glass-proxy-dev" / "certs",
             proxy_guard_state_path=proxy_guard_state_path,

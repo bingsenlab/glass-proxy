@@ -13,6 +13,7 @@ from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
 from ..config import BLOB_THRESHOLD_DEFAULT
+from ..redaction import redact_body_text, redact_header_value, redact_url
 from .blob_store import BlobStore
 from .schema import apply_pragmas
 
@@ -177,6 +178,7 @@ class StorageReader:
         protocol: str | None = None,
         status_group: str | None = None,
         method: str | None = None,
+        since_ms: int | None = None,
     ) -> dict[str, Any]:
         limit = max(1, min(limit, 1000))
         parsed = parse_search_query(q)
@@ -224,6 +226,10 @@ class StorageReader:
             _apply_status_group(where, params, status_group)
         for st in parsed.status_filters:
             _apply_status_group(where, params, st)
+
+        if since_ms is not None and since_ms > 0:
+            where.append("f.started_at_ms >= ?")
+            params.append(int(since_ms))
 
         fts_expr = _build_fts_match(parsed.free_terms)
         if fts_expr:
@@ -652,12 +658,19 @@ class StorageReader:
         finally:
             conn.close()
 
-    def export_curl(self, flow_id: str) -> str | None:
+    def export_curl(
+        self,
+        flow_id: str,
+        *,
+        sanitize: bool = False,
+        reveal_headers: set[str] | None = None,
+    ) -> str | None:
         detail = self.get_flow_detail(flow_id)
         if not detail:
             return None
 
-        parts = ["curl", "-X", shlex.quote(detail["method"]), shlex.quote(detail["url"])]
+        url_out = redact_url(detail["url"]) if sanitize else detail["url"]
+        parts = ["curl", "-X", shlex.quote(detail["method"]), shlex.quote(url_out)]
         skip_headers = {
             "host",
             "content-length",
@@ -670,10 +683,12 @@ class StorageReader:
             ":path",
             ":scheme",
         }
+        revealed = {h.strip().lower() for h in reveal_headers} if reveal_headers else None
         for k, v in detail["req_headers"]:
             if k.lower() in skip_headers:
                 continue
-            parts.extend(["-H", shlex.quote(f"{k}: {v}")])
+            val = redact_header_value(k, v, reveal_headers=revealed) if sanitize else v
+            parts.extend(["-H", shlex.quote(f"{k}: {val}")])
 
         if detail.get("is_req_streamed"):
             raise ValueError("Cannot export complete cURL command for a streamed request (>5 MiB) whose body was not buffered.")
@@ -687,7 +702,10 @@ class StorageReader:
                 return f"printf %s {shlex.quote(b64_payload)} | base64 -d | " + " ".join(
                     [*parts, "--data-binary", "@-"]
                 )
-            parts.extend(["--data-raw", shlex.quote(raw_body["data"].decode("utf-8", errors="replace"))])
+            text_body = raw_body["data"].decode("utf-8", errors="replace")
+            if sanitize:
+                text_body = redact_body_text(text_body, raw_body.get("content_type") or detail.get("req_content_type"))
+            parts.extend(["--data-raw", shlex.quote(text_body)])
         return " ".join(parts)
 
     def list_sessions(self, *, active_session_id: str | None = None) -> list[dict[str, Any]]:

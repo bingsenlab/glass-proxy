@@ -10,23 +10,13 @@ from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
+from .redaction import ALWAYS_STRIP_HEADERS as _ALWAYS_STRIP_HEADERS
+from .redaction import SENSITIVE_HEADERS as _SENSITIVE_HEADERS
 from .storage.reader import StorageReader
 
 MAX_HAR_IMPORT_BYTES = 64 * 1024 * 1024  # 64 MiB hard cap
 MAX_HAR_EXPORT_ENTRIES = 5000
 MAX_HAR_ENTRY_BODY_BYTES = 10 * 1024 * 1024
-
-_ALWAYS_STRIP_HEADERS = frozenset({"proxy-authorization", "proxy-authenticate"})
-_SENSITIVE_HEADERS = frozenset(
-    {
-        "authorization",
-        "cookie",
-        "set-cookie",
-        "x-api-key",
-        "x-auth-token",
-        "x-csrf-token",
-    }
-)
 
 
 def _epoch_ms_to_iso(epoch_ms: int) -> str:

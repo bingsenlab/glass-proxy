@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import threading
+import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -186,6 +187,10 @@ class MapLocalRule:
     source_type: SourceType = "inline"
     body_text: str = ""
     file_path: str = ""
+    ephemeral: bool = False
+    source: str = "user"
+    created_at_ms: int | None = None
+    expires_at_ms: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -201,6 +206,10 @@ class MapLocalRule:
             "source_type": self.source_type,
             "body_text": self.body_text,
             "file_path": self.file_path,
+            "ephemeral": self.ephemeral,
+            "source": self.source,
+            "created_at_ms": self.created_at_ms,
+            "expires_at_ms": self.expires_at_ms,
         }
 
     @classmethod
@@ -250,6 +259,10 @@ class MapRemoteRule:
     methods: list[str] = field(default_factory=list)
     preserve_path: bool = True
     preserve_host_header: bool = False
+    ephemeral: bool = False
+    source: str = "user"
+    created_at_ms: int | None = None
+    expires_at_ms: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -262,6 +275,10 @@ class MapRemoteRule:
             "methods": list(self.methods),
             "preserve_path": self.preserve_path,
             "preserve_host_header": self.preserve_host_header,
+            "ephemeral": self.ephemeral,
+            "source": self.source,
+            "created_at_ms": self.created_at_ms,
+            "expires_at_ms": self.expires_at_ms,
         }
 
     @classmethod
@@ -289,7 +306,11 @@ class MapRemoteRule:
 
 
 class RewriteRuleStore:
-    """Thread-safe, hot-reloadable Map Local & Map Remote rule store persisted as JSON."""
+    """Thread-safe, hot-reloadable Map Local & Map Remote rule store persisted as JSON.
+
+    Supports an in-memory ephemeral overlay (never persisted to disk, cleared on exit,
+    optional TTL) that takes precedence over persisted rules.
+    """
 
     def __init__(self, path: Path) -> None:
         self._path = path
@@ -298,6 +319,8 @@ class RewriteRuleStore:
         self._map_remote_enabled: bool = True
         self._map_local_rules: list[MapLocalRule] = []
         self._map_remote_rules: list[MapRemoteRule] = []
+        self._ephemeral_local_rules: list[MapLocalRule] = []
+        self._ephemeral_remote_rules: list[MapRemoteRule] = []
         self._load()
 
     def _load(self) -> None:
@@ -318,20 +341,146 @@ class RewriteRuleStore:
             r for item in data.get("map_remote_rules", []) if (r := MapRemoteRule.from_dict(item)) is not None
         ]
 
+    def _prune_expired_locked(self, now_ms: int | None = None) -> bool:
+        now = int(time.time() * 1000) if now_ms is None else now_ms
+        before_l = len(self._ephemeral_local_rules)
+        before_r = len(self._ephemeral_remote_rules)
+        self._ephemeral_local_rules = [
+            r for r in self._ephemeral_local_rules if r.expires_at_ms is None or r.expires_at_ms > now
+        ]
+        self._ephemeral_remote_rules = [
+            r for r in self._ephemeral_remote_rules if r.expires_at_ms is None or r.expires_at_ms > now
+        ]
+        return len(self._ephemeral_local_rules) != before_l or len(self._ephemeral_remote_rules) != before_r
+
+    def prune_expired(self) -> bool:
+        with self._lock:
+            return self._prune_expired_locked()
+
+    def ephemeral_count(self) -> int:
+        with self._lock:
+            self._prune_expired_locked()
+            return len(self._ephemeral_local_rules) + len(self._ephemeral_remote_rules)
+
+    def _persisted_payload_locked(self) -> dict[str, Any]:
+        return {
+            "map_local_enabled": self._map_local_enabled,
+            "map_remote_enabled": self._map_remote_enabled,
+            "map_local_rules": [r.to_dict() for r in self._map_local_rules],
+            "map_remote_rules": [r.to_dict() for r in self._map_remote_rules],
+        }
+
     def _save_locked(self) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self._path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(self.snapshot(), indent=2, ensure_ascii=False), encoding="utf-8")
+        tmp.write_text(json.dumps(self._persisted_payload_locked(), indent=2, ensure_ascii=False), encoding="utf-8")
         os.replace(tmp, self._path)
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
+            self._prune_expired_locked()
             return {
                 "map_local_enabled": self._map_local_enabled,
                 "map_remote_enabled": self._map_remote_enabled,
-                "map_local_rules": [r.to_dict() for r in self._map_local_rules],
-                "map_remote_rules": [r.to_dict() for r in self._map_remote_rules],
+                "map_local_rules": [
+                    *[r.to_dict() for r in self._ephemeral_local_rules],
+                    *[r.to_dict() for r in self._map_local_rules],
+                ],
+                "map_remote_rules": [
+                    *[r.to_dict() for r in self._ephemeral_remote_rules],
+                    *[r.to_dict() for r in self._map_remote_rules],
+                ],
+                "ephemeral_count": len(self._ephemeral_local_rules) + len(self._ephemeral_remote_rules),
             }
+
+    def list_ephemeral(self) -> dict[str, Any]:
+        with self._lock:
+            self._prune_expired_locked()
+            return {
+                "map_local_rules": [r.to_dict() for r in self._ephemeral_local_rules],
+                "map_remote_rules": [r.to_dict() for r in self._ephemeral_remote_rules],
+                "count": len(self._ephemeral_local_rules) + len(self._ephemeral_remote_rules),
+            }
+
+    def add_ephemeral_rule(
+        self,
+        *,
+        kind: str,
+        payload: dict[str, Any],
+        source: str = "agent",
+        ttl_seconds: int | None = None,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        norm_kind = kind.strip().lower()
+        if norm_kind not in ("map_local", "map_remote"):
+            raise ValueError("kind must be 'map_local' or 'map_remote'")
+        if ttl_seconds is not None and (isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, int) or ttl_seconds <= 0):
+            raise ValueError("ttl_seconds must be a positive integer")
+        if ttl_seconds is not None and ttl_seconds > 86400:
+            raise ValueError("ttl_seconds cannot exceed 86400 (24 hours)")
+
+        now_ms = int(time.time() * 1000)
+        expires_at_ms = now_ms + ttl_seconds * 1000 if ttl_seconds is not None else None
+        norm_source = source if source in ("agent", "cli", "user") else "agent"
+
+        if norm_kind == "map_local":
+            rule_data = dict(payload)
+            rule_data.setdefault("id", f"eml-{uuid.uuid4().hex[:10]}")
+            rule = MapLocalRule.from_dict(rule_data)
+            if rule is None:
+                raise ValueError("Ephemeral Map Local rule requires a non-empty url_pattern")
+            if rule.is_regex:
+                try:
+                    re.compile(rule.url_pattern)
+                except re.error as exc:
+                    raise ValueError(f"Map Local rule '{rule.name}' has invalid regex: {exc}") from exc
+            rule.ephemeral = True
+            rule.source = norm_source
+            rule.created_at_ms = now_ms
+            rule.expires_at_ms = expires_at_ms
+            with self._lock:
+                self._prune_expired_locked(now_ms)
+                self._ephemeral_local_rules = [r for r in self._ephemeral_local_rules if r.id != rule.id]
+                self._ephemeral_local_rules.insert(0, rule)
+                return rule.to_dict(), self.snapshot()
+
+        rule_data = dict(payload)
+        rule_data.setdefault("id", f"emr-{uuid.uuid4().hex[:10]}")
+        rule_remote = MapRemoteRule.from_dict(rule_data)
+        if rule_remote is None:
+            raise ValueError("Ephemeral Map Remote rule requires non-empty url_pattern and target_url")
+        if rule_remote.is_regex:
+            try:
+                re.compile(rule_remote.url_pattern)
+            except re.error as exc:
+                raise ValueError(f"Map Remote rule '{rule_remote.name}' has invalid regex: {exc}") from exc
+        rule_remote.ephemeral = True
+        rule_remote.source = norm_source
+        rule_remote.created_at_ms = now_ms
+        rule_remote.expires_at_ms = expires_at_ms
+        with self._lock:
+            self._prune_expired_locked(now_ms)
+            self._ephemeral_remote_rules = [r for r in self._ephemeral_remote_rules if r.id != rule_remote.id]
+            self._ephemeral_remote_rules.insert(0, rule_remote)
+            return rule_remote.to_dict(), self.snapshot()
+
+    def remove_ephemeral(self, rule_id: str) -> tuple[bool, dict[str, Any]]:
+        target = rule_id.strip()
+        with self._lock:
+            self._prune_expired_locked()
+            before_l = len(self._ephemeral_local_rules)
+            before_r = len(self._ephemeral_remote_rules)
+            self._ephemeral_local_rules = [r for r in self._ephemeral_local_rules if r.id != target]
+            self._ephemeral_remote_rules = [r for r in self._ephemeral_remote_rules if r.id != target]
+            removed = len(self._ephemeral_local_rules) != before_l or len(self._ephemeral_remote_rules) != before_r
+            return removed, self.snapshot()
+
+    def clear_ephemeral(self) -> tuple[int, dict[str, Any]]:
+        with self._lock:
+            self._prune_expired_locked()
+            count = len(self._ephemeral_local_rules) + len(self._ephemeral_remote_rules)
+            self._ephemeral_local_rules = []
+            self._ephemeral_remote_rules = []
+            return count, self.snapshot()
 
     def replace(
         self,
@@ -343,6 +492,8 @@ class RewriteRuleStore:
     ) -> dict[str, Any]:
         parsed_local: list[MapLocalRule] = []
         for idx, item in enumerate(map_local_rules):
+            if isinstance(item, dict) and item.get("ephemeral") is True:
+                continue
             rule = MapLocalRule.from_dict(item)
             if rule is None:
                 raise ValueError(f"Map Local rule #{idx + 1} requires a non-empty url_pattern")
@@ -355,6 +506,8 @@ class RewriteRuleStore:
 
         parsed_remote: list[MapRemoteRule] = []
         for idx, item in enumerate(map_remote_rules):
+            if isinstance(item, dict) and item.get("ephemeral") is True:
+                continue
             rule = MapRemoteRule.from_dict(item)
             if rule is None:
                 raise ValueError(f"Map Remote rule #{idx + 1} requires non-empty url_pattern and target_url")
@@ -375,6 +528,18 @@ class RewriteRuleStore:
 
     def match_map_remote(self, *, method: str, url: str, host: str, path: str) -> MapRemoteRule | None:
         with self._lock:
+            self._prune_expired_locked()
+            for rule in self._ephemeral_remote_rules:
+                if rule.enabled and url_matches_rule(
+                    pattern=rule.url_pattern,
+                    is_regex=rule.is_regex,
+                    methods=rule.methods,
+                    method=method,
+                    url=url,
+                    host=host,
+                    path=path,
+                ):
+                    return rule
             if not self._map_remote_enabled:
                 return None
             for rule in self._map_remote_rules:
@@ -392,6 +557,18 @@ class RewriteRuleStore:
 
     def match_map_local(self, *, method: str, url: str, host: str, path: str) -> MapLocalRule | None:
         with self._lock:
+            self._prune_expired_locked()
+            for rule in self._ephemeral_local_rules:
+                if rule.enabled and url_matches_rule(
+                    pattern=rule.url_pattern,
+                    is_regex=rule.is_regex,
+                    methods=rule.methods,
+                    method=method,
+                    url=url,
+                    host=host,
+                    path=path,
+                ):
+                    return rule
             if not self._map_local_enabled:
                 return None
             for rule in self._map_local_rules:

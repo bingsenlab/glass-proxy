@@ -10,6 +10,8 @@ from typing import Any, Callable
 
 from aiohttp import WSMsgType, web
 
+from ..redaction import redact_flow_summary
+
 AUTH_TIMEOUT_S = 3.0
 BATCH_INTERVAL_S = 0.03
 HEARTBEAT_INTERVAL_S = 25.0
@@ -46,15 +48,33 @@ class WsHub:
         *,
         session_token: str,
         get_state: Callable[[], dict[str, Any]],
+        cli_token: str = "",
+        agent_access_mode: str = "debug",
     ) -> None:
         self._session_token = session_token
+        self._cli_token = cli_token
+        self._agent_access_mode = agent_access_mode if agent_access_mode in ("off", "read", "debug") else "debug"
         self._get_state = get_state
-        self._clients: set[web.WebSocketResponse] = set()
+        self._clients: dict[web.WebSocketResponse, str] = {}
         self._pending_upserts: dict[str, dict[str, Any]] = {}
         self._pending_events: dict[str, list[dict[str, Any]]] = {}
         self._flush_task: asyncio.Task[None] | None = None
         self._heartbeat_task: asyncio.Task[None] | None = None
         self._running = False
+
+    def update_cli_auth(self, *, cli_token: str, agent_access_mode: str) -> None:
+        self._cli_token = cli_token
+        self._agent_access_mode = agent_access_mode if agent_access_mode in ("off", "read", "debug") else "off"
+
+    async def disconnect_cli_clients(self, reason: bytes = b"cli token rotated or disabled") -> int:
+        cli_sockets = [ws for ws, role in list(self._clients.items()) if role == "cli"]
+        for ws in cli_sockets:
+            self._clients.pop(ws, None)
+            try:
+                await asyncio.wait_for(ws.close(code=4003, message=reason), timeout=0.5)
+            except Exception:  # noqa: BLE001
+                _abort_ws_transport(ws)
+        return len(cli_sockets)
 
     def start(self) -> None:
         if self._running:
@@ -75,7 +95,7 @@ class WsHub:
         self._flush_task = None
         self._heartbeat_task = None
 
-        clients = list(self._clients)
+        clients = list(self._clients.keys())
         self._clients.clear()
         for ws in clients:
             try:
@@ -109,45 +129,50 @@ class WsHub:
         await ws.prepare(request)
 
         # Require first-frame auth message within AUTH_TIMEOUT_S
-        authenticated = False
+        role: str | None = None
+        origin = request.headers.get("Origin")
         try:
             first_msg = await asyncio.wait_for(ws.receive(), timeout=AUTH_TIMEOUT_S)
             if first_msg.type == WSMsgType.TEXT:
                 data = json.loads(first_msg.data)
-                if (
-                    isinstance(data, dict)
-                    and data.get("type") == "auth"
-                    and isinstance(data.get("token"), str)
-                    and hmac.compare_digest(data["token"], self._session_token)
-                ):
-                    authenticated = True
+                if isinstance(data, dict) and data.get("type") == "auth" and isinstance(data.get("token"), str):
+                    provided = data["token"]
+                    if hmac.compare_digest(provided, self._session_token):
+                        role = "session"
+                    elif (
+                        origin is None
+                        and self._agent_access_mode != "off"
+                        and self._cli_token
+                        and hmac.compare_digest(provided, self._cli_token)
+                    ):
+                        role = "cli"
         except (asyncio.TimeoutError, json.JSONDecodeError, ValueError):
-            authenticated = False
+            role = None
 
-        if not authenticated:
+        if role is None:
             await ws.close(code=4001, message=b"unauthorized")
             return ws
 
         state = self._get_state()
-        await ws.send_json(
-            {
-                "type": "auth_ok",
-                "session_id": state["session_id"],
-                "recording": state["recording"],
-                "local_capture": state.get("local_capture", False),
-                "local_capture_filter": state.get("local_capture_filter", ""),
-                "wireguard_enabled": state.get("wireguard_enabled", False),
-                "wireguard_port": state.get("wireguard_port", 51820),
-                "wireguard_restore_state": state.get("wireguard_restore_state", "idle"),
-                "cert_portal_port": state.get("cert_portal_port", 0),
-                "ssl_rules": state.get("ssl_rules"),
-                "rewrite_rules": state.get("rewrite_rules"),
-                "breakpoints": state.get("breakpoints"),
-                "paused_breakpoints": state.get("paused_breakpoints", []),
-                "decrypt_hooks": state.get("decrypt_hooks"),
-            }
-        )
-        self._clients.add(ws)
+        auth_ok_payload: dict[str, Any] = {
+            "type": "auth_ok",
+            "role": role,
+            "session_id": state["session_id"],
+            "recording": state["recording"],
+            "local_capture": state.get("local_capture", False),
+            "local_capture_filter": state.get("local_capture_filter", ""),
+            "wireguard_enabled": state.get("wireguard_enabled", False),
+            "wireguard_port": state.get("wireguard_port", 51820),
+            "wireguard_restore_state": state.get("wireguard_restore_state", "idle"),
+            "cert_portal_port": state.get("cert_portal_port", 0),
+            "ssl_rules": state.get("ssl_rules"),
+            "rewrite_rules": state.get("rewrite_rules"),
+            "breakpoints": state.get("breakpoints"),
+            "paused_breakpoints": state.get("paused_breakpoints", []) if role == "session" else [],
+            "decrypt_hooks": state.get("decrypt_hooks") if role == "session" else None,
+        }
+        await ws.send_json(auth_ok_payload)
+        self._clients[ws] = role
 
         try:
             async for msg in ws:
@@ -161,7 +186,7 @@ class WsHub:
                 elif msg.type in (WSMsgType.ERROR, WSMsgType.CLOSE):
                     break
         finally:
-            self._clients.discard(ws)
+            self._clients.pop(ws, None)
 
         return ws
 
@@ -176,8 +201,15 @@ class WsHub:
             if self._pending_upserts:
                 upserts = sorted(self._pending_upserts.values(), key=lambda x: x["seq_id"])
                 self._pending_upserts.clear()
-                raw = _safe_json_dumps({"type": "flow.batch", "upserts": upserts})
-                await self._send_raw_to_all(raw)
+                has_cli = any(role == "cli" for role in self._clients.values())
+                has_session = any(role == "session" for role in self._clients.values())
+                session_raw = _safe_json_dumps({"type": "flow.batch", "upserts": upserts}) if has_session else ""
+                cli_raw = (
+                    _safe_json_dumps({"type": "flow.batch", "upserts": [redact_flow_summary(u) for u in upserts]})
+                    if has_cli
+                    else ""
+                )
+                await self._send_role_split(session_raw=session_raw, cli_raw=cli_raw)
 
             if self._pending_events:
                 events_map = self._pending_events
@@ -198,26 +230,32 @@ class WsHub:
         except Exception:  # noqa: BLE001
             _abort_ws_transport(ws)
 
-    async def _send_raw_to_all(self, raw: str) -> None:
-        clients = list(self._clients)
-        if not clients:
+    async def _send_role_split(self, *, session_raw: str, cli_raw: str) -> None:
+        items = list(self._clients.items())
+        if not items:
             return
 
-        async def _send_one(ws: web.WebSocketResponse) -> web.WebSocketResponse | None:
+        async def _send_one(ws: web.WebSocketResponse, payload: str) -> web.WebSocketResponse | None:
+            if not payload:
+                return None
             if ws.closed:
-                self._clients.discard(ws)
+                self._clients.pop(ws, None)
                 return ws
             try:
-                await asyncio.wait_for(ws.send_str(raw), timeout=1.5)
+                await asyncio.wait_for(ws.send_str(payload), timeout=1.5)
                 return None
             except Exception:  # noqa: BLE001
-                # Remove immediately and tear down with a strict timeout so a stalled peer
-                # whose TCP buffer won't drain can never block subsequent broadcasts.
-                self._clients.discard(ws)
+                self._clients.pop(ws, None)
                 asyncio.create_task(self._close_slow_client(ws), name="glass-ws-close-slow")
                 return ws
 
-        results = await asyncio.gather(*(_send_one(ws) for ws in clients), return_exceptions=True)
-        for ws, res in zip(clients, results):
+        results = await asyncio.gather(
+            *(_send_one(ws, cli_raw if role == "cli" else session_raw) for ws, role in items),
+            return_exceptions=True,
+        )
+        for (ws, _role), res in zip(items, results):
             if res is not None:
-                self._clients.discard(ws)
+                self._clients.pop(ws, None)
+
+    async def _send_raw_to_all(self, raw: str) -> None:
+        await self._send_role_split(session_raw=raw, cli_raw=raw)

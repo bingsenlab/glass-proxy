@@ -1,8 +1,9 @@
-"""aiohttp local control plane server with Origin allowlist and Bearer Token middleware."""
+"""aiohttp local control plane server with 3-tier token auth and default-deny CLI policy."""
 
 from __future__ import annotations
 
 import hmac
+import re
 from typing import Any
 
 from aiohttp import web
@@ -10,8 +11,78 @@ from aiohttp import web
 from ..config import EngineConfig
 from ..storage.reader import StorageReader
 from ..storage.writer import StorageWriter
-from .routes import EngineController, register_routes
+from .routes import (
+    AGENT_ACCESS_MODE_KEY,
+    ALLOW_CLI_UNREDACTED_KEY,
+    AUTH_PRINCIPAL_KEY,
+    EngineController,
+    register_routes,
+)
 from .ws_hub import WsHub
+
+# Default-deny route policy for external `cli_token` callers.
+_CLI_READ_EXACT: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("GET", "/api/v1/health"),
+        ("GET", "/api/v1/sessions"),
+        ("GET", "/api/v1/flows"),
+        ("GET", "/api/v1/flows/facets"),
+        ("GET", "/api/v1/ssl-rules"),
+        ("GET", "/api/v1/rewrite-rules"),
+        ("GET", "/api/v1/rewrite-rules/ephemeral"),
+        ("GET", "/api/v1/host-mapping"),
+        ("GET", "/api/v1/network-profile"),
+        ("GET", "/api/v1/breakpoints"),
+    }
+)
+
+_CLI_READ_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("GET", re.compile(r"^/api/v1/flows/[^/]+$")),
+    ("GET", re.compile(r"^/api/v1/flows/[^/]+/body/(request|response)$")),
+    ("GET", re.compile(r"^/api/v1/flows/[^/]+/attachments/(request|response)$")),
+    ("GET", re.compile(r"^/api/v1/flows/[^/]+/attachments/(request|response)/[^/]+$")),
+    ("GET", re.compile(r"^/api/v1/flows/[^/]+/events$")),
+    ("GET", re.compile(r"^/api/v1/events/[^/]+/payload$")),
+    ("GET", re.compile(r"^/api/v1/flows/[^/]+/decode/protobuf/(request|response)$")),
+    ("GET", re.compile(r"^/api/v1/flows/[^/]+/export/curl$")),
+    ("GET", re.compile(r"^/api/v1/flows/[^/]+/export/code$")),
+    ("GET", re.compile(r"^/api/v1/sessions/[^/]+/export/har$")),
+)
+
+_CLI_DEBUG_EXACT: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("POST", "/api/v1/sessions"),
+        ("POST", "/api/v1/ssl-rules/toggle-domain"),
+        ("DELETE", "/api/v1/ssl-rules/ephemeral"),
+        ("POST", "/api/v1/rewrite-rules/ephemeral"),
+        ("DELETE", "/api/v1/rewrite-rules/ephemeral"),
+        ("POST", "/api/v1/compose"),
+    }
+)
+
+_CLI_DEBUG_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("DELETE", re.compile(r"^/api/v1/rewrite-rules/ephemeral/[^/]+$")),
+    ("POST", re.compile(r"^/api/v1/flows/[^/]+/repeat$")),
+)
+
+
+def is_cli_route_allowed(method: str, path: str, access_mode: str) -> bool:
+    if access_mode == "off":
+        return False
+    m = method.upper()
+    if (m, path) in _CLI_READ_EXACT:
+        return True
+    for pat_method, pat in _CLI_READ_PATTERNS:
+        if m == pat_method and pat.match(path):
+            return True
+    if access_mode != "debug":
+        return False
+    if (m, path) in _CLI_DEBUG_EXACT:
+        return True
+    for pat_method, pat in _CLI_DEBUG_PATTERNS:
+        if m == pat_method and pat.match(path):
+            return True
+    return False
 
 
 class ControlServer:
@@ -24,6 +95,7 @@ class ControlServer:
             "/api/v1/wireguard/keys/identity",
             "/api/v1/wireguard/keys/export",
             "/api/v1/wireguard/keys/import",
+            "/api/v1/host/agent-access",
         }
     )
 
@@ -40,7 +112,16 @@ class ControlServer:
         self._allowed_origins = set(config.allowed_origins)
         self._session_token = config.session_token
         self._host_token = config.host_token
+        self._cli_token = config.cli_token
+        self._agent_access_mode = (
+            config.agent_access_mode if config.agent_access_mode in ("off", "read", "debug") else "debug"
+        )
+        self._allow_cli_unredacted = bool(config.allow_cli_unredacted)
         self._ws_hub = ws_hub
+        self._ws_hub.update_cli_auth(
+            cli_token=self._cli_token,
+            agent_access_mode=self._agent_access_mode,
+        )
 
         self.app = web.Application(middlewares=[self._security_middleware])
         register_routes(
@@ -49,10 +130,56 @@ class ControlServer:
             writer=writer,
             reader=reader,
             ws_hub=ws_hub,
+            control_server=self,
         )
         self._runner: web.AppRunner | None = None
         self._site: web.TCPSite | None = None
         self.bound_port: int = 0
+
+    @property
+    def agent_access_mode(self) -> str:
+        return self._agent_access_mode
+
+    @property
+    def allow_cli_unredacted(self) -> bool:
+        return self._allow_cli_unredacted
+
+    async def update_agent_access(
+        self,
+        *,
+        access_mode: str | None = None,
+        allow_cli_unredacted: bool | None = None,
+        cli_token: str | None = None,
+    ) -> dict[str, Any]:
+        disconnect_cli = False
+        if access_mode is not None:
+            norm = access_mode.strip().lower()
+            if norm not in ("off", "read", "debug"):
+                raise ValueError("access_mode must be 'off', 'read', or 'debug'")
+            if norm == "off" and self._agent_access_mode != "off":
+                disconnect_cli = True
+            self._agent_access_mode = norm
+        if allow_cli_unredacted is not None:
+            self._allow_cli_unredacted = bool(allow_cli_unredacted)
+        if cli_token is not None:
+            new_tok = cli_token.strip()
+            if new_tok != self._cli_token:
+                self._cli_token = new_tok
+                disconnect_cli = True
+
+        self._ws_hub.update_cli_auth(
+            cli_token=self._cli_token,
+            agent_access_mode=self._agent_access_mode,
+        )
+        disconnected = 0
+        if disconnect_cli:
+            disconnected = await self._ws_hub.disconnect_cli_clients()
+        return {
+            "access_mode": self._agent_access_mode,
+            "allow_cli_unredacted": self._allow_cli_unredacted,
+            "has_cli_token": bool(self._cli_token),
+            "disconnected_cli_ws": disconnected,
+        }
 
     @web.middleware
     async def _security_middleware(self, request: web.Request, handler: Any) -> web.StreamResponse:
@@ -79,26 +206,64 @@ class ControlServer:
                 self._apply_cors(resp, origin)
                 return resp
             provided = auth[len(prefix) :]
-            if not hmac.compare_digest(provided, self._session_token):
+
+            is_session = bool(self._session_token) and hmac.compare_digest(provided, self._session_token)
+            is_cli = (
+                not is_session
+                and bool(self._cli_token)
+                and hmac.compare_digest(provided, self._cli_token)
+            )
+            if not is_session and not is_cli:
                 resp = web.json_response({"error": "invalid bearer token"}, status=401)
                 self._apply_cors(resp, origin)
                 return resp
 
-            # Sensitive Root CA private key operations (export & replacement import) are restricted
-            # strictly to the native desktop host (non-browser caller presenting the stdin-only
-            # host_token, never exposed to WebView JS or ordinary REST clients).
-            if request.path in self._HOST_ONLY_PATHS:
-                if origin is not None or not self._host_token:
+            if is_cli:
+                if origin is not None:
                     return web.json_response(
-                        {"error": "host-only authorization required", "code": "forbidden"},
+                        {
+                            "error": "browser Origin header is not permitted for CLI token",
+                            "code": "CLI_ORIGIN_FORBIDDEN",
+                        },
                         status=403,
                     )
-                provided_host = request.headers.get("X-Glass-Host-Token", "")
-                if not hmac.compare_digest(provided_host, self._host_token):
+                if self._agent_access_mode == "off":
                     return web.json_response(
-                        {"error": "host-only authorization required", "code": "forbidden"},
+                        {
+                            "error": "CLI/Agent access is currently disabled in GlassProxy settings.",
+                            "code": "AGENT_ACCESS_DISABLED",
+                        },
                         status=403,
                     )
+                if not is_cli_route_allowed(request.method, request.path, self._agent_access_mode):
+                    return web.json_response(
+                        {
+                            "error": f"Endpoint '{request.method} {request.path}' is not permitted in '{self._agent_access_mode}' CLI access mode.",
+                            "code": "CLI_FORBIDDEN",
+                        },
+                        status=403,
+                    )
+                request[AUTH_PRINCIPAL_KEY] = "cli"
+                request[AGENT_ACCESS_MODE_KEY] = self._agent_access_mode
+                request[ALLOW_CLI_UNREDACTED_KEY] = self._allow_cli_unredacted
+            else:
+                request[AUTH_PRINCIPAL_KEY] = "session"
+                request[AGENT_ACCESS_MODE_KEY] = self._agent_access_mode
+                request[ALLOW_CLI_UNREDACTED_KEY] = True
+
+                # Sensitive host-only endpoints require non-browser caller + stdin-negotiated host_token
+                if request.path in self._HOST_ONLY_PATHS:
+                    if origin is not None or not self._host_token:
+                        return web.json_response(
+                            {"error": "host-only authorization required", "code": "forbidden"},
+                            status=403,
+                        )
+                    provided_host = request.headers.get("X-Glass-Host-Token", "")
+                    if not hmac.compare_digest(provided_host, self._host_token):
+                        return web.json_response(
+                            {"error": "host-only authorization required", "code": "forbidden"},
+                            status=403,
+                        )
 
         try:
             response = await handler(request)
