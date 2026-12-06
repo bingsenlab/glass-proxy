@@ -100,3 +100,43 @@ pub fn install_skill(
         "installed": installed,
     }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skill_install_is_idempotent_protects_modified_and_supports_force() {
+        let dir = std::env::temp_dir().join(format!(
+            "glassproxy-skill-unit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        let first = install_skill("agents", Some(&dir), false).expect("initial install");
+        assert_eq!(first["installed"][0]["status"], "installed");
+
+        let second = install_skill("agents", Some(&dir), false).expect("idempotent install");
+        assert_eq!(second["installed"][0]["status"], "up_to_date");
+
+        fs::write(dir.join("SKILL.md"), "custom modified content").unwrap();
+        let conflict = install_skill("agents", Some(&dir), false).expect_err("protect modified file");
+        assert_eq!(conflict.code(), "ALREADY_EXISTS");
+
+        let forced = install_skill("agents", Some(&dir), true).expect("force overwrite");
+        assert_eq!(forced["installed"][0]["status"], "updated");
+        assert_eq!(
+            fs::read_to_string(dir.join("SKILL.md")).unwrap(),
+            EMBEDDED_SKILL_MD
+        );
+
+        let bad = install_skill("unknown-agent", None, false).expect_err("invalid target");
+        assert_eq!(bad.code(), "INVALID_ARGUMENTS");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
