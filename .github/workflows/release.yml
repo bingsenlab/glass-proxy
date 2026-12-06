@@ -95,7 +95,7 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: src-tauri
+          workspaces: .
 
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
@@ -197,7 +197,7 @@ jobs:
                 hdiutil detach "${vol}" -force || true
               fi
             done
-            rm -f src-tauri/target/release/bundle/dmg/*.dmg || true
+            rm -f target/release/bundle/dmg/*.dmg src-tauri/target/release/bundle/dmg/*.dmg || true
             sleep $((attempt * 10))
           done
 
@@ -237,7 +237,8 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path release-artifacts | Out-Null
-          Get-ChildItem -Path src-tauri/target/release/bundle -Recurse -Include *.msi,*.exe | ForEach-Object {
+          $bundleRoot = if (Test-Path "target/release/bundle") { "target/release/bundle" } else { "src-tauri/target/release/bundle" }
+          Get-ChildItem -Path $bundleRoot -Recurse -Include *.msi,*.exe | ForEach-Object {
             Copy-Item $_.FullName -Destination release-artifacts/
           }
           $checksumLines = Get-ChildItem -Path release-artifacts -File | ForEach-Object {

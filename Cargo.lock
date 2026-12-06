@@ -1165,9 +1165,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "glass-cli"
+version = "0.2.0"
+dependencies = [
+ "glass-core",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "glass-core"
+version = "0.2.0"
+dependencies = [
+ "hex",
+ "libc",
+ "rand 0.9.5",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "url",
+ "windows-sys 0.59.0",
+ "winreg 0.55.0",
+]
+
+[[package]]
 name = "glass-proxy"
 version = "0.2.0"
 dependencies = [
+ "glass-core",
  "hex",
  "libc",
  "rand 0.9.5",

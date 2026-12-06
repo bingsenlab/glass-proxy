@@ -138,14 +138,14 @@ impl EngineManager {
         guard.as_ref().map(|r| r.connection.clone())
     }
 
-    pub(crate) fn current_host_credentials(&self) -> Option<(u64, EngineConnectionInfo, String)> {
+    pub fn current_host_credentials(&self) -> Option<(u64, EngineConnectionInfo, String)> {
         let guard = self.state.lock().ok()?;
         guard
             .as_ref()
             .map(|r| (r.generation, r.connection.clone(), r.host_token.clone()))
     }
 
-    pub(crate) fn host_credentials_for_generation(
+    pub fn host_credentials_for_generation(
         &self,
         expected_generation: u64,
     ) -> Option<(EngineConnectionInfo, String)> {

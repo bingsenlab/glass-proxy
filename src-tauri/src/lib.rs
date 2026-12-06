@@ -1,61 +1,32 @@
 pub mod commands;
-pub mod config;
-pub mod error;
-pub mod mobile;
-pub mod platform;
-pub mod proxy_guard;
-pub mod sidecar;
 pub mod tray;
 
-use std::fs::{File, OpenOptions, TryLockError};
-use std::path::{Path, PathBuf};
+pub use glass_core::{config, error, instance_lock, mobile, platform, proxy_guard, sidecar};
+
+use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::{Emitter, Manager, RunEvent, WindowEvent};
 use tracing::{error, warn};
 use tracing_subscriber::EnvFilter;
 
 use config::AppPaths;
+use instance_lock::acquire_single_instance_lock;
 use mobile::adb::AdbProxyGuard;
 use platform::{default_cert_provider, default_network_provider, default_proxy_provider};
 use proxy_guard::ProxyGuard;
 use sidecar::process_guard::cleanup_stale_mitmproxy_artifacts;
 use sidecar::{EngineCrashInfo, EngineManager};
 
-/// OS kernel-managed single-instance lock (`<root_dir>/.glassproxy.instance.lock`).
-/// Prevents two GlassProxy desktop instances from sharing the same data directory,
-/// Android ADB proxy guard, and WireGuard keys simultaneously; automatically released
-/// by the OS kernel on normal exit or crash.
-struct AppInstanceLock(File);
-
-impl Drop for AppInstanceLock {
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
-    }
-}
-
-fn acquire_single_instance_lock(root_dir: &Path) -> Result<AppInstanceLock, std::io::Error> {
-    std::fs::create_dir_all(root_dir)?;
-    let lock_path = root_dir.join(".glassproxy.instance.lock");
-    let file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(&lock_path)?;
-    match file.try_lock() {
-        Ok(()) => Ok(AppInstanceLock(file)),
-        Err(TryLockError::WouldBlock) => Err(std::io::Error::new(
-            std::io::ErrorKind::AddrInUse,
-            "Another GlassProxy instance is already running for this data directory.",
-        )),
-        Err(TryLockError::Error(err)) => Err(err),
-    }
-}
-
 fn resolve_app_root(app: &tauri::App) -> PathBuf {
+    if let Ok(override_dir) = std::env::var("GLASSPROXY_DATA_DIR") {
+        let trimmed = override_dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
     app.path()
         .app_data_dir()
-        .unwrap_or_else(|_| std::env::temp_dir().join("glass-proxy"))
+        .unwrap_or_else(|_| config::default_app_root())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -288,25 +259,4 @@ pub fn run() {
         }
         _ => {}
     });
-}
-
-#[cfg(test)]
-mod instance_lock_tests {
-    use super::*;
-
-    #[test]
-    fn single_instance_lock_blocks_second_holder_and_releases_on_drop() {
-        let dir = std::env::temp_dir().join(format!("glass-instance-lock-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let first = acquire_single_instance_lock(&dir).expect("first instance acquires lock");
-        assert!(
-            acquire_single_instance_lock(&dir).is_err(),
-            "second instance must be rejected while first lock is active"
-        );
-        drop(first);
-        let second =
-            acquire_single_instance_lock(&dir).expect("lock must release immediately on drop");
-        drop(second);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }

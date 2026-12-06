@@ -1,0 +1,22 @@
+[package]
+name = "glass-cli"
+description = "Command-line interface and headless daemon for GlassProxy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[[bin]]
+name = "glassproxy"
+path = "src/main.rs"
+
+[dependencies]
+glass-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
