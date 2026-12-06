@@ -15,6 +15,7 @@ import { fileURLToPath } from "node:url";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
 const engineDir = path.join(rootDir, "src-tauri", "resources", "engine");
+const binariesDir = path.join(rootDir, "src-tauri", "binaries");
 const mainExecutable = path.join(engineDir, "glass-engine");
 const engineEntitlements = path.join(rootDir, "src-tauri", "entitlements.engine.plist");
 
@@ -146,8 +147,20 @@ function main() {
   codesign(mainExecutable, identity, engineEntitlements);
   verifyCodesign(mainExecutable);
 
+  let signedCliCount = 0;
+  if (fs.existsSync(binariesDir)) {
+    const cliBins = collectFiles(binariesDir).filter(isMachO);
+    for (const cliBin of cliBins) {
+      const rel = path.relative(rootDir, cliBin);
+      console.log(`  signing bundled CLI ${rel}`);
+      codesign(cliBin, identity);
+      verifyCodesign(cliBin);
+      signedCliCount += 1;
+    }
+  }
+
   console.log(
-    `[sign-engine] Successfully signed and verified ${nestedBinaries.length + 1} Mach-O binaries and ${frameworks.length} frameworks.`,
+    `[sign-engine] Successfully signed and verified ${nestedBinaries.length + 1} engine Mach-O binaries, ${frameworks.length} frameworks, and ${signedCliCount} bundled CLI binary(ies).`,
   );
 }
 

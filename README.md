@@ -80,6 +80,10 @@ Verify download integrity against `SHA256SUMS.txt` attached to each release.
   - **Protobuf / gRPC Decoder** (zero-dependency blind wire decode + `.proto` schema loader) & sandboxed **Python Decrypt Hooks**
   - **HAR 1.2 Import & Sanitized Export**, multi-session SQLite WAL + FTS5 archive with disk quotas & auto-pruning
   - **7-Language Code Export** (`cURL`, `fetch`, `axios`, `Python requests`, `Dart Dio`, `Go net/http`, `HTTPie`) & shareable **Rule Bundles**
+- **Agent-Native CLI, Headless Daemon & Official SKILL (`glassproxy`)**:
+  - **Attach-First Human + Coding Agent Workflow**: `glassproxy` automatically attaches to your running desktop GUI over a `0600` / user-ACL `runtime.json` with a default-deny 3-tier token model (`off` / `read` / `debug`), redaction-by-default, in-memory ephemeral mocks & SSL overrides, and `--allow-mutating` guardrails.
+  - **Headless Daemon & Offline SQLite**: Run `glassproxy daemon start` (with optional `--system-proxy` backed by the 5-layer `ProxyGuard`) or inspect saved SQLite + FTS5 sessions via `--offline`.
+  - **Bundled Agent SKILL**: Run `glassproxy skill install` to install the official `glass-proxy` skill offline for Claude Code, Cursor, Codex, and `~/.agents/skills`.
 - **Native Desktop UX**: Frosted Grid warm-graphite aesthetic, macOS overlay titlebar, bilingual UI (English / 简体中文), tri-state theme (`System` / `Light` / `Dark`) with zero FOUC, virtualized flow table, and native macOS monochrome menu bar tray.
 
 ---
@@ -126,9 +130,9 @@ pnpm build
 # Python sidecar pytest suite
 pnpm engine:test
 
-# Rust unit tests, sidecar lifecycle tests, and strict clippy
-cargo test --manifest-path src-tauri/Cargo.toml
-cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+# Rust workspace unit tests, sidecar/CLI E2E tests, and strict clippy
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 ### Packaging Standalone Installers

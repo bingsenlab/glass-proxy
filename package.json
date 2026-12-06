@@ -26,9 +26,10 @@
     "engine:sync": "uv sync --project engine",
     "engine:test": "uv run --project engine pytest -v",
     "engine:build": "node scripts/build-engine.mjs",
+    "cli:build": "node scripts/build-cli.mjs",
     "sign:engine": "node scripts/sign-engine-macos.mjs",
     "notarize:dmg": "node scripts/notarize-dmg-macos.mjs",
-    "tauri:build": "pnpm engine:build && pnpm tauri build"
+    "tauri:build": "pnpm engine:build && pnpm cli:build && pnpm tauri build --config src-tauri/tauri.bundle.cli.json"
   },
   "dependencies": {
     "@codemirror/lang-css": "^6.3.1",

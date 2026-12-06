@@ -80,6 +80,10 @@ brew install --cask bingsenlab/tap/glass-proxy
   - **零依赖 Protobuf / gRPC 解码器**（无 Schema 盲解 + `.proto` 加载）与子进程隔离的 **Python 自定义加解密 Hook**
   - **HAR 1.2 导入与脱敏导出**、SQLite WAL + FTS5 多会话归档与磁盘配额自动清理
   - **7 语言代码导出**（`cURL`、`fetch`、`axios`、`Python requests`、`Dart Dio`、`Go net/http`、`HTTPie`）与可分享 **规则包（Rule Bundles）**
+- **Agent-Native CLI、无头守护进程与官方 SKILL（`glassproxy`）**：
+  - **Attach-First 人机协同联调**：`glassproxy` CLI 通过 `0600` / 当前用户 ACL 权限的 `runtime.json` 自动附着到运行中的桌面端；内置三级令牌（`off` / `read` / `debug`）、默认严格脱敏、纯内存临时 Mock 与单域名 SSL 覆盖，以及非幂等重放 `--allow-mutating` 护栏。
+  - **无头模式与离线历史查询**：支持 `glassproxy daemon start`（可选 `--system-proxy` 接入五重防断网守护）以及 `--offline` 只读直查本地 SQLite + FTS5 历史会话。
+  - **内置官方 SKILL**：支持 `glassproxy skill install` 一键离线安装至 `~/.agents/skills`、Claude Code、Cursor、Codex 等 Coding Agent。
 - **原生桌面体验**：Frosted Grid 暖石墨磨砂美学、macOS 沉浸式标题栏、中英双语即时切换、浅/深/跟随系统三态零闪烁主题、高密度虚拟滚动列表以及 macOS 原生单色菜单栏托盘。
 
 ---
@@ -126,9 +130,9 @@ pnpm build
 # Python 引擎 pytest 测试套件
 pnpm engine:test
 
-# Rust 单元测试、Sidecar 集成测试与 Clippy 零警告检查
-cargo test --manifest-path src-tauri/Cargo.toml
-cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+# Rust Workspace 单元测试、Sidecar/CLI 端到端测试与 Clippy 零警告检查
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 ### 打包独立安装程序

@@ -116,6 +116,9 @@ jobs:
       - name: Build and smoke-test frozen Python sidecar
         run: pnpm engine:build
 
+      - name: Build and smoke-test native glassproxy CLI binary
+        run: pnpm cli:build
+
       - name: Import Apple Developer ID certificate and API Key (macOS)
         if: runner.os == 'macOS'
         shell: bash
@@ -184,7 +187,7 @@ jobs:
           MAX_ATTEMPTS=3
           for attempt in $(seq 1 "${MAX_ATTEMPTS}"); do
             echo "[release] Building macOS Tauri bundle (attempt ${attempt}/${MAX_ATTEMPTS})..."
-            if pnpm tauri build; then
+            if pnpm tauri build --config src-tauri/tauri.bundle.cli.json; then
               exit 0
             fi
             if [[ "${attempt}" -eq "${MAX_ATTEMPTS}" ]]; then
@@ -230,7 +233,7 @@ jobs:
 
       - name: Build Tauri installer bundle (Windows)
         if: runner.os == 'Windows'
-        run: pnpm tauri build
+        run: pnpm tauri build --config src-tauri/tauri.bundle.cli.json
 
       - name: Collect installers and SHA-256 checksums (Windows)
         if: runner.os == 'Windows'

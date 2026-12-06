@@ -9,6 +9,8 @@ src-tauri/target/
 src-tauri/gen/
 src-tauri/resources/engine/*
 !src-tauri/resources/engine/.gitkeep
+src-tauri/binaries/*
+!src-tauri/binaries/.gitkeep
 
 # Python / uv
 engine/.venv/
