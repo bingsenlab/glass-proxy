@@ -204,10 +204,19 @@ export interface SslRule {
   enabled: boolean;
 }
 
+export interface EphemeralSslRule {
+  pattern: string;
+  enabled: boolean;
+  ephemeral: boolean;
+  source?: string;
+  created_at_ms?: number | null;
+}
+
 export interface SslRulesConfig {
   mode: "allowlist" | "all";
   include_rules: SslRule[];
   exclude_rules: SslRule[];
+  ephemeral_rules?: EphemeralSslRule[];
 }
 
 // --- Phase 3: Map Local / Map Remote ---
@@ -225,6 +234,10 @@ export interface MapLocalRule {
   source_type: "inline" | "file";
   body_text: string;
   file_path: string;
+  ephemeral?: boolean;
+  source?: string;
+  created_at_ms?: number | null;
+  expires_at_ms?: number | null;
 }
 
 export interface MapRemoteRule {
@@ -237,6 +250,10 @@ export interface MapRemoteRule {
   methods: string[];
   preserve_path: boolean;
   preserve_host_header: boolean;
+  ephemeral?: boolean;
+  source?: string;
+  created_at_ms?: number | null;
+  expires_at_ms?: number | null;
 }
 
 export interface RewriteRulesConfig {
@@ -244,6 +261,7 @@ export interface RewriteRulesConfig {
   map_remote_enabled: boolean;
   map_local_rules: MapLocalRule[];
   map_remote_rules: MapRemoteRule[];
+  ephemeral_count?: number;
 }
 
 // --- Phase 3: Breakpoints ---
@@ -465,6 +483,8 @@ export interface StoragePruneResult {
   storage: StorageStats;
 }
 
+export type AgentAccessMode = "off" | "read" | "debug";
+
 export interface AppSettings {
   proxyPort: number;
   listenLan: boolean;
@@ -476,7 +496,31 @@ export interface AppSettings {
   wireguardEnabled: boolean;
   wireguardPort: number;
   adbAutoReverse: boolean;
+  agentAccessMode?: AgentAccessMode;
+  allowCliUnredacted?: boolean;
   dataDir: string;
+}
+
+export interface UpdateAgentAccessArgs {
+  agentAccessMode?: AgentAccessMode;
+  allowCliUnredacted?: boolean;
+}
+
+export interface UpdateAgentAccessResponse {
+  settings: AppSettings;
+  result: {
+    agentAccessMode: AgentAccessMode;
+    allowCliUnredacted: boolean;
+    tokenRotated: boolean;
+    disconnectedCliWs: number;
+  };
+}
+
+export interface InstallCliResult {
+  installed: boolean;
+  cliPath: string;
+  targetPath: string;
+  message: string;
 }
 
 export interface UpdateAppSettingsArgs {

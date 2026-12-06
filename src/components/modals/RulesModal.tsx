@@ -90,6 +90,8 @@ export function RulesModal() {
 
   const rewriteRules = useAppStore((s) => s.rewriteRules);
   const updateRewriteRules = useAppStore((s) => s.updateRewriteRules);
+  const deleteEphemeralRewriteRule = useAppStore((s) => s.deleteEphemeralRewriteRule);
+  const clearEphemeralRewriteRules = useAppStore((s) => s.clearEphemeralRewriteRules);
 
   const [tab, setTab] = useState<"local" | "remote">("local");
   const [localEnabled, setLocalEnabled] = useState(true);
@@ -145,7 +147,7 @@ export function RulesModal() {
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, prefill]);
+  }, [open, prefill, rewriteRules?.ephemeral_count]);
 
   const selectedLocal = tab === "local" ? localRules.find((r) => r.id === selectedId) ?? null : null;
   const selectedRemote = tab === "remote" ? remoteRules.find((r) => r.id === selectedId) ?? null : null;
@@ -191,7 +193,15 @@ export function RulesModal() {
     }
   };
 
+  const ephemeralCount =
+    localRules.filter((r) => r.ephemeral).length + remoteRules.filter((r) => r.ephemeral).length;
+
   const handleDeleteRule = (id: string) => {
+    const isEphLocal = localRules.some((r) => r.id === id && r.ephemeral);
+    const isEphRemote = remoteRules.some((r) => r.id === id && r.ephemeral);
+    if (isEphLocal || isEphRemote) {
+      void deleteEphemeralRewriteRule(id);
+    }
     if (tab === "local") {
       const next = localRules.filter((r) => r.id !== id);
       setLocalRules(next);
@@ -287,6 +297,18 @@ export function RulesModal() {
       }
     >
       <div className="flex flex-1 min-h-0 flex-col overflow-hidden">
+        {ephemeralCount > 0 && (
+          <div className="flex items-center justify-between gap-3 border-b border-warning/25 bg-warning-soft/60 px-4 py-2 text-[11px] text-warning">
+            <span>{t("rules.ephemeralBanner", { count: ephemeralCount })}</span>
+            <Button
+              variant="secondary"
+              size="xs"
+              onClick={() => void clearEphemeralRewriteRules()}
+            >
+              {t("rules.clearEphemeral")}
+            </Button>
+          </div>
+        )}
 
         {/* Body split: list + editor */}
         <TabPanel
@@ -341,7 +363,12 @@ export function RulesModal() {
                           <div className="truncate font-mono-code text-[10px] text-fg-muted">
                             {rule.url_pattern}
                           </div>
-                          <div className="mt-1 flex items-center gap-1 text-[10px] font-mono-code">
+                          <div className="mt-1 flex flex-wrap items-center gap-1 text-[10px] font-mono-code">
+                            {rule.ephemeral && (
+                              <span className="rounded-[4px] bg-warning-soft px-1.5 py-0.5 text-warning">
+                                {t("rules.ephemeralBadge")}
+                              </span>
+                            )}
                             <span className="rounded-[4px] bg-success-soft px-1.5 py-0.5 text-success">
                               {rule.status_code}
                             </span>
@@ -397,6 +424,13 @@ export function RulesModal() {
                         <div className="truncate font-mono-code text-[10px] text-cyan">
                           → {rule.target_url}
                         </div>
+                        {rule.ephemeral && (
+                          <div className="mt-1 flex items-center gap-1 text-[10px] font-mono-code">
+                            <span className="rounded-[4px] bg-warning-soft px-1.5 py-0.5 text-warning">
+                              {t("rules.ephemeralBadge")}
+                            </span>
+                          </div>
+                        )}
                       </div>
                     </div>
                     <button
