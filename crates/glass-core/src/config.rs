@@ -105,16 +105,15 @@ pub struct AppPaths {
 }
 
 impl AppPaths {
-    pub fn from_root(root_dir: PathBuf) -> Result<Self, AppError> {
+    /// Construct standard `AppPaths` without creating directories on disk (for read-only CLI commands).
+    pub fn from_root_readonly(root_dir: PathBuf) -> Self {
         let data_dir = root_dir.join("data");
         let certs_dir = root_dir.join("certs");
         let proxy_guard_state_path = root_dir.join("proxy_guard_state.json");
         let adb_guard_state_path = root_dir.join("adb_guard_state.json");
         let settings_path = root_dir.join("settings.json");
         let runtime_path = root_dir.join("runtime.json");
-        fs::create_dir_all(&data_dir)?;
-        fs::create_dir_all(&certs_dir)?;
-        Ok(Self {
+        Self {
             root_dir,
             data_dir,
             certs_dir,
@@ -122,7 +121,19 @@ impl AppPaths {
             adb_guard_state_path,
             settings_path,
             runtime_path,
-        })
+        }
+    }
+
+    pub fn ensure_dirs(&self) -> Result<(), AppError> {
+        fs::create_dir_all(&self.data_dir)?;
+        fs::create_dir_all(&self.certs_dir)?;
+        Ok(())
+    }
+
+    pub fn from_root(root_dir: PathBuf) -> Result<Self, AppError> {
+        let paths = Self::from_root_readonly(root_dir);
+        paths.ensure_dirs()?;
+        Ok(paths)
     }
 
     pub fn ca_cert_pem_path(&self) -> PathBuf {
@@ -151,7 +162,7 @@ fn default_allow_cli_unredacted() -> bool {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct EngineLaunchOptions {
     pub proxy_port: u16,
     pub listen_lan: bool,

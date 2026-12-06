@@ -341,13 +341,43 @@ pub fn install_cli_to_path() -> Result<InstallCliResult, AppError> {
 
     #[cfg(windows)]
     {
-        use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE};
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::LPARAM;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
+        };
+        use winreg::enums::{RegType, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE};
+        use winreg::types::{FromRegValue, ToRegValue};
         use winreg::RegKey;
+
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
         let env_key = hkcu
             .open_subkey_with_flags("Environment", KEY_READ | KEY_WRITE)
             .map_err(|e| AppError::Platform(format!("Failed to open HKCU\\Environment: {e}")))?;
-        let current_path: String = env_key.get_value("Path").unwrap_or_default();
+
+        let (current_path, target_type) = match env_key.get_raw_value("Path") {
+            Ok(raw) => {
+                let decoded = String::from_reg_value(&raw).map_err(|e| {
+                    AppError::Platform(format!("Failed to decode HKCU\\Environment\\Path: {e}"))
+                })?;
+                let vtype = if raw.vtype == RegType::REG_EXPAND_SZ || decoded.contains('%') {
+                    RegType::REG_EXPAND_SZ
+                } else {
+                    RegType::REG_SZ
+                };
+                (decoded, vtype)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                (String::new(), RegType::REG_EXPAND_SZ)
+            }
+            Err(err) => {
+                return Err(AppError::Platform(format!(
+                    "Failed to read HKCU\\Environment\\Path: {err}"
+                )));
+            }
+        };
+
         let dir_str = exe_dir.to_string_lossy().to_string();
         let already = current_path
             .split(';')
@@ -360,9 +390,27 @@ pub fn install_cli_to_path() -> Result<InstallCliResult, AppError> {
             } else {
                 format!("{current_path};{dir_str}")
             };
+            let mut reg_val = next_path.to_reg_value();
+            reg_val.vtype = target_type;
             env_key
-                .set_value("Path", &next_path)
+                .set_raw_value("Path", &reg_val)
                 .map_err(|e| AppError::Platform(format!("Failed to update user Path: {e}")))?;
+
+            let wide_env: Vec<u16> = OsStr::new("Environment")
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            unsafe {
+                SendMessageTimeoutW(
+                    HWND_BROADCAST,
+                    WM_SETTINGCHANGE,
+                    0,
+                    wide_env.as_ptr() as LPARAM,
+                    SMTO_ABORTIFHUNG,
+                    2000,
+                    std::ptr::null_mut(),
+                );
+            }
         }
         Ok(InstallCliResult {
             installed: true,

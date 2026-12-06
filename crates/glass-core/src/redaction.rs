@@ -154,6 +154,30 @@ fn redact_query_pairs(raw_query: &str) -> Option<String> {
     }
 }
 
+pub fn extract_query_params(raw_url: &str, redact: bool) -> Vec<[String; 2]> {
+    let query = match url::Url::parse(raw_url) {
+        Ok(parsed) => parsed.query().unwrap_or("").to_string(),
+        Err(_) => raw_url
+            .split_once('?')
+            .map(|(_, q)| q.split('#').next().unwrap_or(q).to_string())
+            .unwrap_or_default(),
+    };
+    if query.is_empty() {
+        return Vec::new();
+    }
+    url::form_urlencoded::parse(query.as_bytes())
+        .map(|(k, v)| {
+            let ks = k.into_owned();
+            let vs = v.into_owned();
+            if redact && !vs.is_empty() && is_sensitive_query_key(&ks) {
+                [ks, placeholder(&vs)]
+            } else {
+                [ks, vs]
+            }
+        })
+        .collect()
+}
+
 pub fn redact_url(raw: &str) -> String {
     if !raw.contains('?') {
         return raw.to_string();
@@ -190,10 +214,17 @@ pub fn redact_json_value(val: &Value, depth: usize) -> Value {
         Value::Object(map) => {
             let mut out = Map::with_capacity(map.len());
             for (k, v) in map {
-                if let Value::String(s) = v {
-                    if !s.is_empty() && is_sensitive_json_key(k) {
-                        out.insert(k.clone(), Value::String(placeholder(s)));
-                        continue;
+                if is_sensitive_json_key(k) {
+                    match v {
+                        Value::String(s) if !s.is_empty() => {
+                            out.insert(k.clone(), Value::String(placeholder(s)));
+                            continue;
+                        }
+                        Value::Number(n) => {
+                            out.insert(k.clone(), Value::String(placeholder(&n.to_string())));
+                            continue;
+                        }
+                        _ => {}
                     }
                 }
                 out.insert(k.clone(), redact_json_value(v, depth + 1));
@@ -205,6 +236,110 @@ pub fn redact_json_value(val: &Value, depth: usize) -> Value {
         }
         _ => val.clone(),
     }
+}
+
+/// Linear-time scanner fallback for truncated or malformed JSON text (e.g. >2 MiB bodies)
+/// so sensitive string and numeric values never fail open when `serde_json::from_str` fails.
+fn redact_json_text_fallback(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+
+    while i < len {
+        if bytes[i] != b'"' {
+            let ch = text[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        // Scan a quoted JSON string token starting at `i`
+        let key_start = i;
+        let mut j = i + 1;
+        let mut escaped = false;
+        while j < len {
+            let b = bytes[j];
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                break;
+            }
+            j += 1;
+        }
+        if j >= len {
+            out.push_str(&text[key_start..]);
+            break;
+        }
+        let key_inner = &text[key_start + 1..j];
+        let mut k = j + 1;
+        while k < len && matches!(bytes[k], b' ' | b'\t' | b'\r' | b'\n') {
+            k += 1;
+        }
+        if k >= len || bytes[k] != b':' || !is_sensitive_json_key(key_inner) {
+            out.push_str(&text[key_start..=j]);
+            i = j + 1;
+            continue;
+        }
+        // Found `"sensitive_key" : <value>`
+        let mut v_start = k + 1;
+        while v_start < len && matches!(bytes[v_start], b' ' | b'\t' | b'\r' | b'\n') {
+            v_start += 1;
+        }
+        if v_start >= len {
+            out.push_str(&text[key_start..]);
+            break;
+        }
+        if bytes[v_start] == b'"' {
+            let mut v_end = v_start + 1;
+            let mut v_esc = false;
+            while v_end < len {
+                let b = bytes[v_end];
+                if v_esc {
+                    v_esc = false;
+                } else if b == b'\\' {
+                    v_esc = true;
+                } else if b == b'"' {
+                    break;
+                }
+                v_end += 1;
+            }
+            if v_end < len {
+                let val_inner = &text[v_start + 1..v_end];
+                out.push_str(&text[key_start..v_start]);
+                if val_inner.is_empty() {
+                    out.push_str("\"\"");
+                } else {
+                    out.push('"');
+                    out.push_str(&placeholder(val_inner));
+                    out.push('"');
+                }
+                i = v_end + 1;
+                continue;
+            }
+        } else if bytes[v_start] == b'-' || bytes[v_start].is_ascii_digit() {
+            let mut v_end = v_start;
+            while v_end < len
+                && matches!(
+                    bytes[v_end],
+                    b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E'
+                )
+            {
+                v_end += 1;
+            }
+            let num_str = &text[v_start..v_end];
+            out.push_str(&text[key_start..v_start]);
+            out.push('"');
+            out.push_str(&placeholder(num_str));
+            out.push('"');
+            i = v_end;
+            continue;
+        }
+        out.push_str(&text[key_start..=j]);
+        i = j + 1;
+    }
+    out
 }
 
 pub fn redact_body_text(text: &str, content_type: Option<&str>) -> String {
@@ -220,6 +355,7 @@ pub fn redact_body_text(text: &str, content_type: Option<&str>) -> String {
                 return pretty;
             }
         }
+        return redact_json_text_fallback(text);
     }
     if ct.contains("application/x-www-form-urlencoded") {
         if let Some(redacted_q) = redact_query_pairs(text) {
@@ -262,6 +398,21 @@ pub fn build_json_outline(raw: &[u8], content_type: Option<&str>, redact: bool) 
                         }
                         Value::Number(_) | Value::Bool(_) | Value::Null => {
                             diagnostics.insert(actual_k.clone(), actual_v.clone());
+                        }
+                        Value::Object(sub) => {
+                            let mut nested = Map::new();
+                            for (sk, sv) in sub.iter().take(8) {
+                                if matches!(
+                                    sv,
+                                    Value::String(_)
+                                        | Value::Number(_)
+                                        | Value::Bool(_)
+                                        | Value::Null
+                                ) {
+                                    nested.insert(sk.clone(), sv.clone());
+                                }
+                            }
+                            diagnostics.insert(actual_k.clone(), Value::Object(nested));
                         }
                         _ => {}
                     }

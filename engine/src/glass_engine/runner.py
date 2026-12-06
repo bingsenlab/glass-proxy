@@ -305,7 +305,15 @@ class EngineRunner:
         self._session_lock = asyncio.Lock()
         self._cert_lock = asyncio.Lock()
         self.ssl_rules = SslRuleStore(config.ssl_rules_path)
-        self.rewrite_rules = RewriteRuleStore(config.rewrite_rules_path)
+        root_dir = config.data_dir.parent
+        self.rewrite_rules = RewriteRuleStore(
+            config.rewrite_rules_path,
+            protected_paths=[
+                config.certs_dir,
+                root_dir / "runtime.json",
+                root_dir / "settings.json",
+            ],
+        )
         self.breakpoints = BreakpointManager(config.breakpoints_path)
         self.proto_schemas = ProtoSchemaStore(config.proto_schemas_dir)
         self.decrypt_hooks = DecryptHookStore(config.hooks_path)
@@ -912,6 +920,7 @@ class EngineRunner:
         protocol: str | None = None,
         status_group: str | None = None,
         sanitize: bool = False,
+        reveal_headers: set[str] | None = None,
     ) -> tuple[dict[str, Any], int]:
         if self._writer is None or self._reader is None:
             raise RuntimeError("Engine storage is not initialized yet")
@@ -930,6 +939,7 @@ class EngineRunner:
             protocol=protocol,
             status_group=status_group,
             sanitize=sanitize,
+            reveal_headers=reveal_headers,
         )
 
     async def prune_storage(self) -> dict[str, Any]:

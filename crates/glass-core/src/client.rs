@@ -7,9 +7,8 @@ use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, Web
 
 use crate::config::{AgentAccessMode, AppPaths};
 use crate::error::AppError;
-use crate::runtime::{read_runtime, RuntimeInfo};
+use crate::runtime::{is_runtime_live, read_runtime, remove_runtime_if_owner, RuntimeInfo};
 use crate::sidecar::handshake::EngineHealthResponse;
-use crate::sidecar::process_guard::is_pid_alive;
 
 pub type WsClientStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -84,11 +83,12 @@ impl EngineClient {
             )
         })?;
 
-        if !is_pid_alive(info.host_pid) || !is_pid_alive(info.engine_pid) {
+        if !is_runtime_live(&paths.root_dir, &info) {
+            remove_runtime_if_owner(&paths.runtime_path, info.host_pid);
             return Err(AppError::coded(
                 "NOT_RUNNING",
                 format!(
-                    "Found stale runtime.json (host PID {} / engine PID {} is not running).",
+                    "Found stale runtime.json (host PID {} / engine PID {} is not active).",
                     info.host_pid, info.engine_pid
                 ),
                 Some("Start GlassProxy.app or run `glassproxy daemon start`.".into()),
@@ -142,12 +142,33 @@ impl EngineClient {
         let Some(info) = read_runtime(&paths.runtime_path)? else {
             return Ok(None);
         };
-        let alive = is_pid_alive(info.host_pid) && is_pid_alive(info.engine_pid);
+        let alive = is_runtime_live(&paths.root_dir, &info);
         Ok(Some((info, alive)))
     }
 
     pub fn runtime(&self) -> &RuntimeInfo {
         &self.runtime
+    }
+
+    fn encode_path_segment(raw: &str, field: &str) -> Result<String, AppError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+            return Err(AppError::coded(
+                "INVALID_ARGUMENTS",
+                format!("Invalid {field} path segment '{raw}'."),
+                None,
+            ));
+        }
+        let mut encoded = String::with_capacity(trimmed.len());
+        for b in trimmed.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+                encoded.push(b as char);
+            } else {
+                use std::fmt::Write as _;
+                let _ = write!(&mut encoded, "%{b:02X}");
+            }
+        }
+        Ok(encoded)
     }
 
     fn url(&self, path: &str) -> String {
@@ -302,11 +323,12 @@ impl EngineClient {
         flow_id: &str,
         redaction: &RedactionQuery,
     ) -> Result<Value, AppError> {
+        let fid = Self::encode_path_segment(flow_id, "flow_id")?;
         let mut params: Vec<(String, String)> = Vec::new();
         redaction.append_params(&mut params, "redact");
         let resp = self
             .http
-            .get(self.url(&format!("flows/{flow_id}")))
+            .get(self.url(&format!("flows/{fid}")))
             .bearer_auth(&self.cli_token)
             .query(&params)
             .send()
@@ -323,6 +345,8 @@ impl EngineClient {
         max_bytes: usize,
         redaction: &RedactionQuery,
     ) -> Result<Value, AppError> {
+        let fid = Self::encode_path_segment(flow_id, "flow_id")?;
+        let side_enc = Self::encode_path_segment(side, "side")?;
         let mut params: Vec<(String, String)> = vec![
             ("view".into(), view.into()),
             ("offset".into(), offset.to_string()),
@@ -331,7 +355,7 @@ impl EngineClient {
         redaction.append_params(&mut params, "redact");
         let resp = self
             .http
-            .get(self.url(&format!("flows/{flow_id}/body/{side}")))
+            .get(self.url(&format!("flows/{fid}/body/{side_enc}")))
             .bearer_auth(&self.cli_token)
             .query(&params)
             .send()
@@ -344,34 +368,50 @@ impl EngineClient {
         flow_id: &str,
         after_seq: usize,
         limit: usize,
+        redaction: &RedactionQuery,
     ) -> Result<Value, AppError> {
+        let fid = Self::encode_path_segment(flow_id, "flow_id")?;
+        let mut params: Vec<(String, String)> = vec![
+            ("after_seq".into(), after_seq.to_string()),
+            ("limit".into(), limit.to_string()),
+        ];
+        redaction.append_params(&mut params, "redact");
         let resp = self
             .http
-            .get(self.url(&format!("flows/{flow_id}/events")))
+            .get(self.url(&format!("flows/{fid}/events")))
             .bearer_auth(&self.cli_token)
-            .query(&[
-                ("after_seq", after_seq.to_string()),
-                ("limit", limit.to_string()),
-            ])
+            .query(&params)
             .send()
             .await?;
         Self::parse_json_response(resp).await
     }
 
-    pub async fn get_flow_attachments(&self, flow_id: &str, side: &str) -> Result<Value, AppError> {
+    pub async fn get_flow_attachments(
+        &self,
+        flow_id: &str,
+        side: &str,
+        redaction: &RedactionQuery,
+    ) -> Result<Value, AppError> {
+        let fid = Self::encode_path_segment(flow_id, "flow_id")?;
+        let side_enc = Self::encode_path_segment(side, "side")?;
+        let mut params: Vec<(String, String)> = Vec::new();
+        redaction.append_params(&mut params, "redact");
         let resp = self
             .http
-            .get(self.url(&format!("flows/{flow_id}/attachments/{side}")))
+            .get(self.url(&format!("flows/{fid}/attachments/{side_enc}")))
             .bearer_auth(&self.cli_token)
+            .query(&params)
             .send()
             .await?;
         Self::parse_json_response(resp).await
     }
 
     pub async fn decode_protobuf(&self, flow_id: &str, side: &str) -> Result<Value, AppError> {
+        let fid = Self::encode_path_segment(flow_id, "flow_id")?;
+        let side_enc = Self::encode_path_segment(side, "side")?;
         let resp = self
             .http
-            .get(self.url(&format!("flows/{flow_id}/decode/protobuf/{side}")))
+            .get(self.url(&format!("flows/{fid}/decode/protobuf/{side_enc}")))
             .bearer_auth(&self.cli_token)
             .send()
             .await?;
@@ -384,11 +424,12 @@ impl EngineClient {
         lang: &str,
         redaction: &RedactionQuery,
     ) -> Result<Value, AppError> {
+        let fid = Self::encode_path_segment(flow_id, "flow_id")?;
         let mut params: Vec<(String, String)> = vec![("lang".into(), lang.into())];
         redaction.append_params(&mut params, "redact");
         let resp = self
             .http
-            .get(self.url(&format!("flows/{flow_id}/export/code")))
+            .get(self.url(&format!("flows/{fid}/export/code")))
             .bearer_auth(&self.cli_token)
             .query(&params)
             .send()
@@ -400,18 +441,17 @@ impl EngineClient {
         &self,
         session_id: &str,
         flow_ids: &[String],
-        sanitize: Option<bool>,
+        redaction: &RedactionQuery,
     ) -> Result<String, AppError> {
+        let sid = Self::encode_path_segment(session_id, "session_id")?;
         let mut params: Vec<(String, String)> = Vec::new();
         if !flow_ids.is_empty() {
             params.push(("flow_ids".into(), flow_ids.join(",")));
         }
-        if let Some(s) = sanitize {
-            params.push(("sanitize".into(), if s { "true" } else { "false" }.into()));
-        }
+        redaction.append_params(&mut params, "sanitize");
         let resp = self
             .http
-            .get(self.url(&format!("sessions/{session_id}/export/har")))
+            .get(self.url(&format!("sessions/{sid}/export/har")))
             .bearer_auth(&self.cli_token)
             .query(&params)
             .send()
@@ -499,9 +539,10 @@ impl EngineClient {
     }
 
     pub async fn remove_ephemeral_mock(&self, rule_id: &str) -> Result<Value, AppError> {
+        let rid = Self::encode_path_segment(rule_id, "rule_id")?;
         let resp = self
             .http
-            .delete(self.url(&format!("rewrite-rules/ephemeral/{rule_id}")))
+            .delete(self.url(&format!("rewrite-rules/ephemeral/{rid}")))
             .bearer_auth(&self.cli_token)
             .send()
             .await?;
@@ -525,11 +566,12 @@ impl EngineClient {
         max_bytes: usize,
         redaction: &RedactionQuery,
     ) -> Result<Value, AppError> {
+        let fid = Self::encode_path_segment(flow_id, "flow_id")?;
         let mut params: Vec<(String, String)> = Vec::new();
         redaction.append_params(&mut params, "redact");
         let resp = self
             .http
-            .post(self.url(&format!("flows/{flow_id}/repeat")))
+            .post(self.url(&format!("flows/{fid}/repeat")))
             .bearer_auth(&self.cli_token)
             .query(&params)
             .json(&json!({

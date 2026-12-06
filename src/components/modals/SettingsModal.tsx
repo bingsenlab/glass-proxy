@@ -123,15 +123,32 @@ export function SettingsModal() {
     }
   }, [open, refreshAppSettings, refreshSessions]);
 
+  const backendProxyPort = appSettings?.proxyPort;
+  const backendListenLan = appSettings?.listenLan;
+  const backendCloseToTray = appSettings?.closeToTray;
+  const backendStreamLargeBodies = appSettings?.streamLargeBodies;
+  const backendMaxSessions = appSettings?.maxSessions;
+  const backendMaxStorageMb = appSettings?.maxStorageMb;
+
+  // Depend ONLY on backend capture/general primitives (not the full `appSettings` reference)
+  // so immediate-apply CLI/Agent access clicks never clobber unsaved edits in other tabs.
   useEffect(() => {
-    if (!appSettings) return;
-    setProxyPort(String(appSettings.proxyPort));
-    setListenLan(appSettings.listenLan);
-    setCloseToTray(appSettings.closeToTray);
-    setStreamLargeBodies(appSettings.streamLargeBodies);
-    setMaxSessions(String(appSettings.maxSessions));
-    setMaxStorageMb(String(appSettings.maxStorageMb));
-  }, [appSettings, open]);
+    if (backendProxyPort === undefined) return;
+    setProxyPort(String(backendProxyPort));
+    setListenLan(Boolean(backendListenLan));
+    setCloseToTray(Boolean(backendCloseToTray));
+    setStreamLargeBodies(backendStreamLargeBodies ?? "5m");
+    setMaxSessions(String(backendMaxSessions ?? 20));
+    setMaxStorageMb(String(backendMaxStorageMb ?? 1024));
+  }, [
+    open,
+    backendProxyPort,
+    backendListenLan,
+    backendCloseToTray,
+    backendStreamLargeBodies,
+    backendMaxSessions,
+    backendMaxStorageMb,
+  ]);
 
   const parsedPort = Number(proxyPort);
   const parsedMaxSessions = Number(maxSessions);

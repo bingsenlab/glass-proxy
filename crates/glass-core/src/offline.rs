@@ -9,8 +9,11 @@ use crate::client::FlowListQuery;
 use crate::config::AppPaths;
 use crate::error::AppError;
 use crate::redaction::{
-    build_json_outline, redact_body_text, redact_headers, redact_path, redact_url,
+    build_json_outline, extract_query_params, redact_body_text, redact_headers, redact_path,
+    redact_url,
 };
+
+const MAX_BODY_READ_BYTES: usize = 2 * 1024 * 1024;
 
 pub struct OfflineStore {
     db_path: PathBuf,
@@ -336,7 +339,8 @@ impl OfflineStore {
                     "host": row.get::<_, String>(7)?,
                     "port": row.get::<_, i64>(8)?,
                     "path": if redact { redact_path(&raw_path) } else { raw_path },
-                    "url": if redact { redact_url(&raw_url) } else { raw_url },
+                    "url": if redact { redact_url(&raw_url) } else { raw_url.clone() },
+                    "_raw_url": raw_url,
                     "status_code": row.get::<_, Option<i64>>(11)?,
                     "reason": row.get::<_, Option<String>>(12)?,
                     "state": row.get::<_, String>(13)?,
@@ -365,15 +369,65 @@ impl OfflineStore {
             },
         );
 
-        match row_res {
-            Ok(v) => Ok(v),
-            Err(rusqlite::Error::QueryReturnedNoRows) => Err(AppError::coded(
-                "NOT_FOUND",
-                format!("Flow '{flow_id}' not found in offline database."),
-                None,
-            )),
-            Err(e) => Err(AppError::coded("SQLITE_QUERY_FAILED", e.to_string(), None)),
+        let query_params_raw = extract_query_params(
+            match &row_res {
+                Ok(v) => v.get("_raw_url").and_then(|s| s.as_str()).unwrap_or(""),
+                Err(_) => "",
+            },
+            redact,
+        );
+
+        let mut detail = match row_res {
+            Ok(v) => v,
+            Err(rusqlite::Error::QueryReturnedNoRows) => {
+                return Err(AppError::coded(
+                    "NOT_FOUND",
+                    format!("Flow '{flow_id}' not found in offline database."),
+                    None,
+                ))
+            }
+            Err(e) => return Err(AppError::coded("SQLITE_QUERY_FAILED", e.to_string(), None)),
+        };
+
+        if let Some(obj) = detail.as_object_mut() {
+            obj.remove("_raw_url");
+            obj.insert("query_params".into(), json!(query_params_raw));
+            let mut req_meta = Value::Null;
+            let mut res_meta = Value::Null;
+            if let Ok(mut bstmt) = conn.prepare(
+                "SELECT side, encoding, content_type, size_bytes, decoded_size_bytes, is_binary, is_truncated, sha256,
+                        CASE WHEN blob_rel_path IS NOT NULL THEN 1 ELSE 0 END AS is_blob
+                 FROM flow_bodies
+                 WHERE flow_id = ?",
+            ) {
+                if let Ok(brows) = bstmt.query_map([flow_id], |br| {
+                    Ok((
+                        br.get::<_, String>(0)?,
+                        json!({
+                            "encoding": br.get::<_, Option<String>>(1)?,
+                            "content_type": br.get::<_, Option<String>>(2)?,
+                            "size_bytes": br.get::<_, i64>(3)?,
+                            "decoded_size_bytes": br.get::<_, i64>(4)?,
+                            "is_binary": br.get::<_, i64>(5)? != 0,
+                            "is_truncated": br.get::<_, i64>(6)? != 0,
+                            "sha256": br.get::<_, Option<String>>(7)?,
+                            "is_blob": br.get::<_, i64>(8)? != 0,
+                        }),
+                    ))
+                }) {
+                    for (side_name, meta_val) in brows.flatten() {
+                        if side_name == "request" {
+                            req_meta = meta_val;
+                        } else if side_name == "response" {
+                            res_meta = meta_val;
+                        }
+                    }
+                }
+            }
+            obj.insert("request_body_meta".into(), req_meta);
+            obj.insert("response_body_meta".into(), res_meta);
         }
+        Ok(detail)
     }
 
     pub fn get_flow_body(
@@ -411,12 +465,14 @@ impl OfflineStore {
                 Err(e) => return Err(AppError::coded("SQLITE_QUERY_FAILED", e.to_string(), None)),
             };
 
+        let clamped_max = max_bytes.clamp(1, MAX_BODY_READ_BYTES);
         let (raw_bytes, total_raw) = self.read_payload_bytes(
             inline_body.as_deref(),
             blob_rel_path.as_deref(),
             if redact && !is_binary { 0 } else { offset },
-            if redact && !is_binary { 2 * 1024 * 1024 } else { max_bytes },
+            if redact && !is_binary { MAX_BODY_READ_BYTES } else { clamped_max },
         )?;
+        let is_blob = blob_rel_path.as_deref().is_some_and(|s| !s.trim().is_empty());
 
         if is_binary {
             return Ok(Some(json!({
@@ -425,7 +481,10 @@ impl OfflineStore {
                 "view": "text",
                 "encoding": encoding,
                 "content_type": content_type,
+                "size_bytes": total_raw,
+                "decoded_size_bytes": total_raw,
                 "is_binary": true,
+                "is_blob": is_blob,
                 "is_truncated": is_truncated,
                 "sha256": sha256,
                 "offset": offset,
@@ -445,13 +504,17 @@ impl OfflineStore {
         };
 
         let bytes = processed.as_bytes();
+        let raw_truncated_by_cap = redact && total_raw > MAX_BODY_READ_BYTES;
         let (sliced, total_bytes, has_more) = if redact {
             let start = offset.min(bytes.len());
-            let end = (start + max_bytes).min(bytes.len());
-            (&bytes[start..end], bytes.len(), end < bytes.len())
+            let end = start.saturating_add(clamped_max).min(bytes.len());
+            let effective_total = if raw_truncated_by_cap { total_raw } else { bytes.len() };
+            let more = raw_truncated_by_cap || end < bytes.len();
+            (&bytes[start..end], effective_total, more)
         } else {
-            (bytes, total_raw, offset + bytes.len() < total_raw)
+            (bytes, total_raw, offset.saturating_add(bytes.len()) < total_raw)
         };
+        let effective_truncated = is_truncated || raw_truncated_by_cap;
 
         let mut payload = json!({
             "flow_id": flow_id,
@@ -459,8 +522,11 @@ impl OfflineStore {
             "view": "text",
             "encoding": encoding,
             "content_type": content_type,
+            "size_bytes": total_raw,
+            "decoded_size_bytes": total_raw,
             "is_binary": false,
-            "is_truncated": is_truncated,
+            "is_blob": is_blob,
+            "is_truncated": effective_truncated,
             "sha256": sha256,
             "offset": offset,
             "returned_bytes": sliced.len(),
@@ -470,7 +536,7 @@ impl OfflineStore {
             "redacted": redact,
         });
 
-        if has_more || is_truncated {
+        if has_more || effective_truncated {
             if let Some(outline) = build_json_outline(&raw_bytes, content_type.as_deref(), redact) {
                 payload["json_outline"] = outline;
             }
@@ -478,12 +544,22 @@ impl OfflineStore {
         Ok(Some(payload))
     }
 
-    pub fn get_flow_events(&self, flow_id: &str, limit: usize) -> Result<Value, AppError> {
+    pub fn get_flow_events(
+        &self,
+        flow_id: &str,
+        limit: usize,
+        redact: bool,
+    ) -> Result<Value, AppError> {
         let conn = self.connect()?;
         let lim = limit.clamp(1, 500) as i64;
         let mut stmt = conn
             .prepare(
-                "SELECT id, seq, kind, direction, timestamp_ms, sse_event, sse_id, ws_opcode, size_bytes, is_binary, preview_text
+                "SELECT id, flow_id, seq, kind, direction, timestamp_ms,
+                        sse_event, sse_id, sse_retry, ws_opcode,
+                        size_bytes, is_binary,
+                        LENGTH(inline_payload) AS inline_len,
+                        CASE WHEN blob_rel_path IS NULL AND is_binary = 0 AND LENGTH(inline_payload) <= 65536 THEN inline_payload ELSE NULL END AS inline_payload,
+                        blob_rel_path, preview_text
                  FROM flow_events
                  WHERE flow_id = ?
                  ORDER BY seq ASC
@@ -492,18 +568,43 @@ impl OfflineStore {
             .map_err(|e| AppError::coded("SQLITE_QUERY_FAILED", e.to_string(), None))?;
         let rows = stmt
             .query_map(rusqlite::params![flow_id, lim], |row| {
+                let size_bytes: i64 = row.get(10)?;
+                let is_binary = row.get::<_, i64>(11)? != 0;
+                let inline_len: i64 = row.get::<_, Option<i64>>(12)?.unwrap_or(0);
+                let inline_payload: Option<Vec<u8>> = row.get(13)?;
+                let blob_rel_path: Option<String> = row.get(14)?;
+                let preview_text: Option<String> = row.get(15)?;
+
+                let is_blob = blob_rel_path.is_some();
+                let is_truncated = (!is_blob) && (size_bytes > inline_len);
+                let is_preview = inline_payload.is_none() && (is_blob || inline_len > 65536);
+                let raw_text = match inline_payload {
+                    Some(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+                    None => preview_text.unwrap_or_default(),
+                };
+                let payload_text = if redact && !is_binary && !raw_text.is_empty() {
+                    redact_body_text(&raw_text, None)
+                } else {
+                    raw_text
+                };
+
                 Ok(json!({
                     "id": row.get::<_, i64>(0)?,
-                    "seq": row.get::<_, i64>(1)?,
-                    "kind": row.get::<_, String>(2)?,
-                    "direction": row.get::<_, String>(3)?,
-                    "timestamp_ms": row.get::<_, i64>(4)?,
-                    "sse_event": row.get::<_, Option<String>>(5)?,
-                    "sse_id": row.get::<_, Option<String>>(6)?,
-                    "ws_opcode": row.get::<_, Option<String>>(7)?,
-                    "size_bytes": row.get::<_, i64>(8)?,
-                    "is_binary": row.get::<_, i64>(9)? != 0,
-                    "preview_text": row.get::<_, Option<String>>(10)?,
+                    "flow_id": row.get::<_, String>(1)?,
+                    "seq": row.get::<_, i64>(2)?,
+                    "kind": row.get::<_, String>(3)?,
+                    "direction": row.get::<_, String>(4)?,
+                    "timestamp_ms": row.get::<_, i64>(5)?,
+                    "sse_event": row.get::<_, Option<String>>(6)?,
+                    "sse_id": row.get::<_, Option<String>>(7)?,
+                    "sse_retry": row.get::<_, Option<i64>>(8)?,
+                    "ws_opcode": row.get::<_, Option<String>>(9)?,
+                    "size_bytes": size_bytes,
+                    "is_binary": is_binary,
+                    "is_blob": is_blob,
+                    "is_preview": is_preview,
+                    "is_truncated": is_truncated,
+                    "payload_text": payload_text,
                 }))
             })
             .map_err(|e| AppError::coded("SQLITE_QUERY_FAILED", e.to_string(), None))?;
@@ -515,6 +616,7 @@ impl OfflineStore {
         Ok(json!({
             "flow_id": flow_id,
             "events": events,
+            "redacted": redact,
         }))
     }
 
@@ -528,7 +630,7 @@ impl OfflineStore {
         if let Some(data) = inline {
             let total = data.len();
             let start = offset.min(total);
-            let end = (start + limit).min(total);
+            let end = start.saturating_add(limit).min(total);
             return Ok((data[start..end].to_vec(), total));
         }
         let Some(rel) = blob_rel.filter(|s| !s.trim().is_empty()) else {
@@ -719,6 +821,13 @@ mod tests {
             .as_str()
             .unwrap()
             .starts_with("Bearer [REDACTED"));
+        assert_eq!(detail["query_params"][0][0], "token");
+        assert!(detail["query_params"][0][1]
+            .as_str()
+            .unwrap()
+            .starts_with("[REDACTED"));
+        assert_eq!(detail["response_body_meta"]["content_type"], "application/json");
+        assert!(detail["request_body_meta"].is_null());
 
         let body = store
             .get_flow_body("f1", "response", 0, 16384, true)
@@ -726,6 +835,34 @@ mod tests {
             .expect("some");
         assert!(!body["content"].as_str().unwrap().contains("secret-blob-tok"));
         assert!(body["content"].as_str().unwrap().contains("token expired"));
+
+        // Verify events schema parity (`payload_text` redacted, `is_blob`, `is_preview`, `is_truncated`)
+        let evt_payload = br#"{"password":"evt-secret","msg":"ok"}"#;
+        let conn2 = Connection::open(&db_path).expect("reopen");
+        conn2
+            .execute(
+                "INSERT INTO flow_events (flow_id, seq, kind, direction, timestamp_ms, size_bytes, is_binary, inline_payload, preview_text)
+                 VALUES ('f1', 1, 'sse', 'in', 2005, ?1, 0, ?2, 'preview')",
+                rusqlite::params![evt_payload.len() as i64, evt_payload.as_slice()],
+            )
+            .unwrap();
+        drop(conn2);
+
+        let evts = store.get_flow_events("f1", 20, true).expect("events");
+        let first_ev = &evts["events"][0];
+        assert!(first_ev["payload_text"].as_str().unwrap().contains("[REDACTED"));
+        assert!(!first_ev["payload_text"].as_str().unwrap().contains("evt-secret"));
+        assert_eq!(first_ev["is_blob"], false);
+        assert_eq!(first_ev["is_preview"], false);
+        assert_eq!(first_ev["is_truncated"], false);
+
+        // Verify Rust redaction truncated-JSON fallback & numeric secret redaction
+        let trunc = crate::redaction::redact_body_text(
+            r#"{"password":"trunc-pw","cvv":321,"nested":"#,
+            Some("application/json"),
+        );
+        assert!(!trunc.contains("trunc-pw"));
+        assert!(!trunc.contains("321"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

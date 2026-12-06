@@ -525,3 +525,420 @@ async def test_three_tier_auth_redaction_and_mutating_guard(tmp_path: Path) -> N
         await echo_runner.cleanup()
         await server.stop()
         await writer.close()
+
+
+@pytest.mark.asyncio
+async def test_v03_review_round1_security_and_parity_regressions(tmp_path: Path) -> None:
+    """Covers Round 1 audit fixes: body view/attachment/event/HAR/WS redaction, blanket SSL '*',
+    Map Local protected paths, composer IPv6/subdomain loopback SSRF, truncated JSON fallback,
+    numeric JSON secrets, TTL expiry, and profile bundle ephemeral exclusion."""
+    from glass_engine.breakpoints import BreakpointManager
+    from glass_engine.composer import _assert_not_control_plane
+    from glass_engine.har import export_session_to_har
+    from glass_engine.profile_bundle import export_rule_bundle
+    from glass_engine.redaction import redact_body_text, redact_json_value
+
+    # 1. Truncated JSON redaction fallback & numeric JSON secrets
+    assert redact_json_value({"cvv": 987, "ok": True}) == {"cvv": "[REDACTED len=3]", "ok": True}
+    truncated_json = '{"user":"alice","password":"super-secret-pw","cvv":432,"trailing":'
+    redacted_trunc = redact_body_text(truncated_json, "application/json")
+    assert "super-secret-pw" not in redacted_trunc
+    assert "432" not in redacted_trunc
+    assert "[REDACTED len=15]" in redacted_trunc
+    assert "[REDACTED len=3]" in redacted_trunc
+
+    # 2. Composer control-plane SSRF checks IPv4-mapped IPv6, *.localhost, shorthand 127.1
+    for bad_host in ("::ffff:127.0.0.1", "sub.localhost", "localhost.localdomain", "127.1"):
+        with pytest.raises(ValueError, match="control plane"):
+            await _assert_not_control_plane(bad_host, 54321, 54321)
+
+    # 3. Map Local protected file paths (Root CA / WireGuard / runtime.json / settings.json)
+    certs_dir = tmp_path / "certs"
+    certs_dir.mkdir(parents=True)
+    ca_pem = certs_dir / "mitmproxy-ca.pem"
+    ca_pem.write_text("-----BEGIN PRIVATE KEY-----\nSECRET\n-----END PRIVATE KEY-----\n", encoding="utf-8")
+    runtime_json = tmp_path / "runtime.json"
+    runtime_json.write_text('{"cli_token":"secret-tok"}', encoding="utf-8")
+
+    rw_store = RewriteRuleStore(
+        tmp_path / "data" / "rewrite_rules.json",
+        protected_paths=[certs_dir, runtime_json, tmp_path / "settings.json"],
+    )
+    with pytest.raises(ValueError, match="certificate keys or runtime secret"):
+        rw_store.add_ephemeral_rule(
+            kind="map_local",
+            payload={"url_pattern": "example.com/*", "source_type": "file", "file_path": str(ca_pem)},
+        )
+    with pytest.raises(ValueError, match="certificate keys or runtime secret"):
+        rw_store.add_ephemeral_rule(
+            kind="map_local",
+            payload={"url_pattern": "example.com/*", "source_type": "file", "file_path": str(runtime_json)},
+        )
+    # Round 2 R2-01: case-variant paths on macOS/Windows AND serve-time 403 enforcement
+    import sys
+
+    if sys.platform in ("darwin", "win32"):
+        upper_ca = tmp_path / "CERTS" / "MITMPROXY-CA.PEM"
+        upper_rt = tmp_path / "RUNTIME.JSON"
+        for variant in (upper_ca, upper_rt):
+            with pytest.raises(ValueError, match="certificate keys or runtime secret"):
+                rw_store.add_ephemeral_rule(
+                    kind="map_local",
+                    payload={"url_pattern": "example.com/*", "source_type": "file", "file_path": str(variant)},
+                )
+        from glass_engine.rewrite_rules import MapLocalRule
+
+        crafted_rule = MapLocalRule(
+            id="crafted-ca",
+            name="Crafted",
+            url_pattern="example.com/*",
+            source_type="file",
+            file_path=str(upper_ca),
+        )
+        st_code, st_body, _ = rw_store.build_map_local_response(crafted_rule)
+        assert st_code == 403
+        assert b"BEGIN PRIVATE KEY" not in st_body
+
+    # 4. Ephemeral rewrite rule TTL expiration
+    rule_ttl, _ = rw_store.add_ephemeral_rule(
+        kind="map_local",
+        payload={"url_pattern": "ttl.example.com/*", "body_text": "temp"},
+        ttl_seconds=1,
+    )
+    assert rw_store.match_map_local(method="GET", url="https://ttl.example.com/a", host="ttl.example.com", path="/a") is not None
+    # Force expiry into the past and verify pruning removes it
+    rw_store._ephemeral_local_rules[0].expires_at_ms = 1
+    assert rw_store.prune_expired() is True
+    assert rw_store.match_map_local(method="GET", url="https://ttl.example.com/a", host="ttl.example.com", path="/a") is None
+    assert rule_ttl["ephemeral"] is True
+
+    # 5. Profile bundle export must NOT leak ephemeral rewrite or SSL rules
+    from types import SimpleNamespace
+
+    ssl_store = SslRuleStore(tmp_path / "data" / "ssl_rules.json")
+    ssl_store.toggle_domain(host="temp.example.com", enable=True, ephemeral=True)
+    rw_store.add_ephemeral_rule(kind="map_local", payload={"url_pattern": "temp.example.com/*", "body_text": "hi"})
+    ctrl_stub = SimpleNamespace(
+        ssl_rules=ssl_store,
+        rewrite_rules=rw_store,
+        breakpoints=BreakpointManager(tmp_path / "data" / "bp_stub.json"),
+        host_mapping=SimpleNamespace(snapshot=lambda: {"enabled": False, "entries": []}),
+        network_profile=SimpleNamespace(snapshot=lambda: {"enabled": False, "presets": [], "active": False}),
+    )
+    bundle = export_rule_bundle(ctrl_stub)
+    assert "ephemeral_rules" not in bundle["sections"]["ssl_rules"]
+    assert all(not r.get("ephemeral") for r in bundle["sections"]["rewrite_rules"]["map_local_rules"])
+
+    # 6. Full HTTP + WS security matrix
+    db_path = tmp_path / "r1.db"
+    blobs = BlobStore(tmp_path / "r1_blobs")
+    writer = StorageWriter(db_path, blobs)
+    reader = StorageReader(db_path, blobs)
+    await writer.create_session("s-r1", "R1")
+
+    boundary = "GlassBound123"
+    multipart_body = (
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="password"\r\n\r\n'
+        f"multipart-secret-pw\r\n"
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="note"\r\n\r\n'
+        f"public-note\r\n"
+        f"--{boundary}--\r\n"
+    ).encode("utf-8")
+
+    seq1 = writer.alloc_seq_id()
+    writer.enqueue_upsert_flow(
+        {
+            "seq_id": seq1,
+            "id": "flow-r1-json",
+            "session_id": "s-r1",
+            "protocol": "https",
+            "http_version": "HTTP/1.1",
+            "method": "POST",
+            "scheme": "https",
+            "host": "api.example.com",
+            "port": 443,
+            "path": "/v1/auth?api_key=qs-secret-999",
+            "url": "https://api.example.com/v1/auth?api_key=qs-secret-999",
+            "status_code": 302,
+            "reason": "Found",
+            "state": "completed",
+            "req_content_type": "application/json",
+            "res_content_type": "application/json",
+            "req_size_bytes": 42,
+            "res_size_bytes": 44,
+            "started_at_ms": 1_700_000_000_000,
+            "req_headers": [["Authorization", "Bearer header-secret"]],
+            "res_headers": [["Location", "https://app.example.com/cb?token=redir-secret"]],
+        }
+    )
+    writer.enqueue_upsert_body(
+        session_id="s-r1",
+        seq_id=seq1,
+        flow_id="flow-r1-json",
+        side="request",
+        encoding=None,
+        content_type="application/json",
+        decoded_bytes=b'{"password":"req-body-secret","user":"bob"}',
+        raw_size_bytes=43,
+    )
+    writer.enqueue_upsert_body(
+        session_id="s-r1",
+        seq_id=seq1,
+        flow_id="flow-r1-json",
+        side="response",
+        encoding=None,
+        content_type="application/json",
+        decoded_bytes=b'{"access_token":"res-body-secret","ok":true}',
+        raw_size_bytes=44,
+    )
+    writer.enqueue_insert_event(
+        session_id="s-r1",
+        flow_id="flow-r1-json",
+        seq=1,
+        kind="sse",
+        direction="in",
+        timestamp_ms=1_700_000_000_100,
+        payload_bytes=b'{"access_token":"sse-secret-tok","msg":"ok"}',
+    )
+
+    seq2 = writer.alloc_seq_id()
+    writer.enqueue_upsert_flow(
+        {
+            "seq_id": seq2,
+            "id": "flow-r1-mp",
+            "session_id": "s-r1",
+            "protocol": "https",
+            "http_version": "HTTP/1.1",
+            "method": "POST",
+            "scheme": "https",
+            "host": "api.example.com",
+            "port": 443,
+            "path": "/v1/upload",
+            "url": "https://api.example.com/v1/upload",
+            "status_code": 200,
+            "reason": "OK",
+            "state": "completed",
+            "req_content_type": f"multipart/form-data; boundary={boundary}",
+            "req_size_bytes": len(multipart_body),
+            "started_at_ms": 1_700_000_000_200,
+            "req_headers": [["Content-Type", f"multipart/form-data; boundary={boundary}"]],
+            "res_headers": [],
+        }
+    )
+    writer.enqueue_upsert_body(
+        session_id="s-r1",
+        seq_id=seq2,
+        flow_id="flow-r1-mp",
+        side="request",
+        encoding=None,
+        content_type=f"multipart/form-data; boundary={boundary}",
+        decoded_bytes=multipart_body,
+        raw_size_bytes=len(multipart_body),
+    )
+    # Binary body containing embedded ASCII secret (R2-02)
+    seq3 = writer.alloc_seq_id()
+    bin_secret_body = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRpassword=bin-embedded-secret\x00\xff"
+    writer.enqueue_upsert_flow(
+        {
+            "seq_id": seq3,
+            "id": "flow-r1-bin",
+            "session_id": "s-r1",
+            "protocol": "https",
+            "http_version": "HTTP/1.1",
+            "method": "POST",
+            "scheme": "https",
+            "host": "api.example.com",
+            "port": 443,
+            "path": "/v1/bin",
+            "url": "https://api.example.com/v1/bin",
+            "status_code": 200,
+            "reason": "OK",
+            "state": "completed",
+            "req_content_type": "application/octet-stream",
+            "req_size_bytes": len(bin_secret_body),
+            "started_at_ms": 1_700_000_000_300,
+            "req_headers": [],
+            "res_headers": [],
+        }
+    )
+    writer.enqueue_upsert_body(
+        session_id="s-r1",
+        seq_id=seq3,
+        flow_id="flow-r1-bin",
+        side="request",
+        encoding=None,
+        content_type="application/octet-stream",
+        decoded_bytes=bin_secret_body,
+        raw_size_bytes=len(bin_secret_body),
+    )
+    await writer.flush()
+
+    # HAR export with sanitize=True must redact URL, queryString, req/res JSON body, and redirectURL
+    har_doc, count = export_session_to_har(reader, "s-r1", flow_ids=["flow-r1-json"], sanitize=True)
+    assert count == 1
+    har_entry = har_doc["log"]["entries"][0]
+    assert "qs-secret-999" not in har_entry["request"]["url"]
+    assert all("qs-secret-999" not in q["value"] for q in har_entry["request"]["queryString"])
+    assert "req-body-secret" not in har_entry["request"]["postData"]["text"]
+    assert "res-body-secret" not in har_entry["response"]["content"]["text"]
+    assert "redir-secret" not in har_entry["response"]["redirectURL"]
+
+    session_tok = "sess-r1-0123456789"
+    host_tok = "host-r1-0123456789"
+    cli_tok = "cli-r1-0123456789"
+    cfg = EngineConfig(
+        session_token=session_tok,
+        host_token=host_tok,
+        cli_token=cli_tok,
+        agent_access_mode="debug",
+        allow_cli_unredacted=False,
+        data_dir=tmp_path / "data",
+        certs_dir=certs_dir,
+    )
+    ws_hub = WsHub(
+        session_token=session_tok,
+        cli_token=cli_tok,
+        agent_access_mode="debug",
+        get_state=lambda: {"session_id": "s-r1", "recording": True},
+    )
+    controller = _FullTestController(tmp_path, writer, reader, ws_hub)
+    controller.breakpoints = BreakpointManager(tmp_path / "bp_r1.json")
+    controller.breakpoints.replace(
+        enabled=True,
+        rules=[{"id": "bp1", "url_pattern": "api.example.com/*", "break_request": True}],
+    )
+    rule_bp = controller.breakpoints.match_rule(
+        phase="request", method="GET", url="https://api.example.com/s?token=bp-secret", host="api.example.com", path="/s?token=bp-secret"
+    )
+    assert rule_bp is not None
+    controller.breakpoints.register_paused(
+        flow_id="f-bp",
+        seq_id=99,
+        phase="request",
+        rule=rule_bp,
+        method="GET",
+        url="https://api.example.com/s?token=bp-secret",
+        host="api.example.com",
+        path="/s?token=bp-secret",
+        status_code=None,
+        reason=None,
+        headers=[],
+        body_text="",
+        body_is_binary=False,
+        body_base64=None,
+        content_type=None,
+    )
+
+    server = ControlServer(config=cfg, controller=controller, writer=writer, reader=reader, ws_hub=ws_hub)
+    port = await server.start()
+    base = f"http://127.0.0.1:{port}"
+    cli_h = {"Authorization": f"Bearer {cli_tok}"}
+    sess_h = {"Authorization": f"Bearer {session_tok}", "Origin": "http://localhost:1420"}
+
+    try:
+        async with aiohttp.ClientSession() as client:
+            # view=raw must be redacted; view=hex and view=base64 must return 403 REDACTION_ENFORCED
+            async with client.get(f"{base}/api/v1/flows/flow-r1-json/body/request?view=raw", headers=cli_h) as r:
+                assert r.status == 200
+                body_raw = await r.json()
+                assert "req-body-secret" not in body_raw["content"]
+                assert body_raw["redacted"] is True
+            for bad_view in ("hex", "base64"):
+                async with client.get(f"{base}/api/v1/flows/flow-r1-json/body/request?view={bad_view}", headers=cli_h) as r:
+                    assert r.status == 403
+                    assert (await r.json())["code"] == "REDACTION_ENFORCED"
+
+            # R2-02: Binary body must return metadata placeholder on view=text and 403 on view=raw
+            async with client.get(f"{base}/api/v1/flows/flow-r1-bin/body/request?view=text", headers=cli_h) as r:
+                assert r.status == 200
+                bin_txt = await r.json()
+                assert bin_txt["is_binary"] is True
+                assert bin_txt["returned_bytes"] == 0
+                assert bin_txt["has_more"] is False
+                assert "bin-embedded-secret" not in bin_txt["content"]
+                assert "bytes binary" in bin_txt["content"]
+            async with client.get(f"{base}/api/v1/flows/flow-r1-bin/body/request?view=raw", headers=cli_h) as r:
+                assert r.status == 403
+                assert (await r.json())["code"] == "REDACTION_ENFORCED"
+
+            # Attachment metadata must redact sensitive fields; raw attachment download must be 403 CLI_FORBIDDEN
+            async with client.get(f"{base}/api/v1/flows/flow-r1-mp/attachments/request", headers=cli_h) as r:
+                assert r.status == 200
+                att = await r.json()
+                pw_field = next(f for f in att["fields"] if f["name"] == "password")
+                assert "multipart-secret-pw" not in pw_field["value"]
+            async with client.get(f"{base}/api/v1/flows/flow-r1-json/attachments/request/body", headers=cli_h) as r:
+                assert r.status == 403
+                assert (await r.json())["code"] == "CLI_FORBIDDEN"
+
+            # Events & event payload must be redacted for CLI
+            async with client.get(f"{base}/api/v1/flows/flow-r1-json/events", headers=cli_h) as r:
+                assert r.status == 200
+                ev_data = await r.json()
+                assert "sse-secret-tok" not in ev_data["events"][0]["payload_text"]
+                ev_id = ev_data["events"][0]["id"]
+            async with client.get(f"{base}/api/v1/events/{ev_id}/payload", headers=cli_h) as r:
+                assert r.status == 200
+                ev_pay = await r.json()
+                assert "sse-secret-tok" not in ev_pay["content"]
+            # R2-02: offset=1 must NOT skip redaction by dropping leading '{'
+            async with client.get(f"{base}/api/v1/events/{ev_id}/payload?offset=1", headers=cli_h) as r:
+                assert r.status == 200
+                ev_pay_off = await r.json()
+                assert "sse-secret-tok" not in ev_pay_off["content"]
+                assert ev_pay_off["offset"] == 1
+                assert ev_pay_off["redacted"] is True
+
+            # Breakpoints must hide paused items from CLI
+            async with client.get(f"{base}/api/v1/breakpoints", headers=cli_h) as r:
+                assert r.status == 200
+                assert (await r.json())["paused"] == []
+
+            # SSL toggle-domain must block blanket wildcards AND fnmatch `?`/`[...]` wildcards for CLI (R2-03)
+            for bad_host in ("*", "*.*", "**:443", "?*", "[! ]*", "?*.*"):
+                async with client.post(
+                    f"{base}/api/v1/ssl-rules/toggle-domain",
+                    headers=cli_h,
+                    json={"host": bad_host, "enable": True},
+                ) as r:
+                    assert r.status == 403
+                    assert (await r.json())["code"] == "CLI_FORBIDDEN"
+
+            # WS role isolation: CLI must NOT receive hooks.changed or breakpoint.paused,
+            # and MUST receive redacted flow.events while session receives raw
+            ws_cli = await client.ws_connect(f"ws://127.0.0.1:{port}/api/v1/ws")
+            await ws_cli.send_json({"type": "auth", "token": cli_tok})
+            assert (await ws_cli.receive_json())["role"] == "cli"
+
+            ws_sess = await client.ws_connect(f"ws://127.0.0.1:{port}/api/v1/ws", headers={"Origin": "http://localhost:1420"})
+            await ws_sess.send_json({"type": "auth", "token": session_tok})
+            assert (await ws_sess.receive_json())["role"] == "session"
+
+            await ws_hub.broadcast_immediate({"type": "hooks.changed", "decrypt_hooks": {"hooks": [{"code": "SECRET_PY"}]}})
+            await ws_hub.broadcast_immediate({"type": "breakpoint.paused", "item": {"url": "https://x?token=bp-leak"}})
+            await ws_hub.broadcast_immediate({"type": "recording.changed", "recording": False})
+
+            # Session sees all 3; CLI sees only recording.changed (no hooks/breakpoint leak!)
+            sess_types = [(await asyncio.wait_for(ws_sess.receive_json(), timeout=2.0))["type"] for _ in range(3)]
+            assert sess_types == ["hooks.changed", "breakpoint.paused", "recording.changed"]
+            cli_msg = await asyncio.wait_for(ws_cli.receive_json(), timeout=2.0)
+            assert cli_msg["type"] == "recording.changed"
+
+            # WS flow.events must be redacted for CLI
+            ws_hub.publish_flow_event("flow-r1-json", {"seq": 2, "is_binary": False, "payload_text": '{"password":"ws-evt-secret"}'})
+            cli_ev = await asyncio.wait_for(ws_cli.receive_json(), timeout=2.0)
+            sess_ev = await asyncio.wait_for(ws_sess.receive_json(), timeout=2.0)
+            assert cli_ev["type"] == "flow.events"
+            assert "ws-evt-secret" not in cli_ev["events"][0]["payload_text"]
+            assert "ws-evt-secret" in sess_ev["events"][0]["payload_text"]
+
+            await ws_cli.close()
+            await ws_sess.close()
+            # Keep sess_h used so linter stays clean
+            async with client.get(f"{base}/api/v1/breakpoints", headers=sess_h) as r:
+                assert len((await r.json())["paused"]) == 1
+    finally:
+        await server.stop()
+        await writer.close()

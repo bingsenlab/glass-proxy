@@ -10,11 +10,24 @@ from typing import Any, Callable
 
 from aiohttp import WSMsgType, web
 
-from ..redaction import redact_flow_summary
+from ..redaction import redact_event_record, redact_flow_summary
 
 AUTH_TIMEOUT_S = 3.0
 BATCH_INTERVAL_S = 0.03
 HEARTBEAT_INTERVAL_S = 25.0
+
+# Strict allowlist of immediate WS event types safe to deliver to external `cli` clients.
+# All other events (e.g. `hooks.changed`, `breakpoint.paused`, `wireguard.*`) stay session-only.
+_CLI_ALLOWED_IMMEDIATE_TYPES: frozenset[str] = frozenset(
+    {
+        "heartbeat",
+        "session.changed",
+        "session.cleared",
+        "recording.changed",
+        "ssl_rules.changed",
+        "rewrite_rules.changed",
+    }
+)
 
 
 def _safe_json_dumps(payload: Any) -> str:
@@ -122,7 +135,11 @@ class WsHub:
         if not self._clients:
             return
         raw = _safe_json_dumps(payload)
-        await self._send_raw_to_all(raw)
+        msg_type = payload.get("type")
+        if isinstance(msg_type, str) and msg_type in _CLI_ALLOWED_IMMEDIATE_TYPES:
+            await self._send_raw_to_all(raw)
+        else:
+            await self._send_role_split(session_raw=raw, cli_raw="")
 
     async def handle_ws(self, request: web.Request) -> web.WebSocketResponse:
         ws = web.WebSocketResponse(heartbeat=30.0, max_msg_size=1024 * 1024)
@@ -130,6 +147,7 @@ class WsHub:
 
         # Require first-frame auth message within AUTH_TIMEOUT_S
         role: str | None = None
+        provided_token: str | None = None
         origin = request.headers.get("Origin")
         try:
             first_msg = await asyncio.wait_for(ws.receive(), timeout=AUTH_TIMEOUT_S)
@@ -139,6 +157,7 @@ class WsHub:
                     provided = data["token"]
                     if hmac.compare_digest(provided, self._session_token):
                         role = "session"
+                        provided_token = provided
                     elif (
                         origin is None
                         and self._agent_access_mode != "off"
@@ -146,6 +165,7 @@ class WsHub:
                         and hmac.compare_digest(provided, self._cli_token)
                     ):
                         role = "cli"
+                        provided_token = provided
         except (asyncio.TimeoutError, json.JSONDecodeError, ValueError):
             role = None
 
@@ -172,6 +192,18 @@ class WsHub:
             "decrypt_hooks": state.get("decrypt_hooks") if role == "session" else None,
         }
         await ws.send_json(auth_ok_payload)
+        # Re-verify CLI auth state after the await above so concurrent `access_mode="off"`
+        # or `cli_token` rotation cannot miss this client before registration.
+        if role == "cli" and (
+            ws.closed
+            or self._agent_access_mode == "off"
+            or not self._cli_token
+            or not provided_token
+            or not hmac.compare_digest(provided_token, self._cli_token)
+        ):
+            if not ws.closed:
+                await ws.close(code=4003, message=b"cli access revoked")
+            return ws
         self._clients[ws] = role
 
         try:
@@ -214,9 +246,26 @@ class WsHub:
             if self._pending_events:
                 events_map = self._pending_events
                 self._pending_events = {}
+                has_cli = any(role == "cli" for role in self._clients.values())
+                has_session = any(role == "session" for role in self._clients.values())
                 for flow_id, events in events_map.items():
-                    raw = _safe_json_dumps({"type": "flow.events", "flow_id": flow_id, "events": events})
-                    await self._send_raw_to_all(raw)
+                    session_raw = (
+                        _safe_json_dumps({"type": "flow.events", "flow_id": flow_id, "events": events})
+                        if has_session
+                        else ""
+                    )
+                    cli_raw = (
+                        _safe_json_dumps(
+                            {
+                                "type": "flow.events",
+                                "flow_id": flow_id,
+                                "events": [redact_event_record(e) for e in events],
+                            }
+                        )
+                        if has_cli
+                        else ""
+                    )
+                    await self._send_role_split(session_raw=session_raw, cli_raw=cli_raw)
 
     async def _heartbeat_loop(self) -> None:
         while self._running:

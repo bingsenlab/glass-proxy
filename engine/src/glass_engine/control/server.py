@@ -40,7 +40,6 @@ _CLI_READ_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("GET", re.compile(r"^/api/v1/flows/[^/]+$")),
     ("GET", re.compile(r"^/api/v1/flows/[^/]+/body/(request|response)$")),
     ("GET", re.compile(r"^/api/v1/flows/[^/]+/attachments/(request|response)$")),
-    ("GET", re.compile(r"^/api/v1/flows/[^/]+/attachments/(request|response)/[^/]+$")),
     ("GET", re.compile(r"^/api/v1/flows/[^/]+/events$")),
     ("GET", re.compile(r"^/api/v1/events/[^/]+/payload$")),
     ("GET", re.compile(r"^/api/v1/flows/[^/]+/decode/protobuf/(request|response)$")),

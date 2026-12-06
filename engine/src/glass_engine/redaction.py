@@ -77,6 +77,11 @@ _SENSITIVE_JSON_KEYS_COMPACT = frozenset(k.replace("_", "") for k in SENSITIVE_J
 _AUTH_SCHEMES = frozenset({"bearer", "basic", "token", "digest", "aws4-hmac-sha256", "apikey"})
 _DIAGNOSTIC_KEYS = ("code", "error", "error_code", "message", "msg", "detail", "status", "ok", "success")
 _KEY_NORMALIZE_RE = re.compile(r"[^a-z0-9]+")
+# Linear-time fallback matcher for truncated or malformed JSON bodies so oversized
+# payloads (>2 MiB / >256 KiB) still redact sensitive fields instead of failing open.
+_JSON_FALLBACK_KV_RE = re.compile(
+    r'"([^"\\\r\n]{1,128})"\s*:\s*("(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)'
+)
 
 
 def normalize_secret_key(name: str) -> str:
@@ -182,6 +187,42 @@ def redact_path(path: str, *, include_length: bool = True) -> str:
     return f"{base}?{new_query}"
 
 
+def redact_query_params(
+    pairs: list[Any],
+    *,
+    include_length: bool = True,
+) -> list[list[str]]:
+    out: list[list[str]] = []
+    for pair in pairs:
+        if not isinstance(pair, (list, tuple)) or len(pair) < 2:
+            continue
+        k = str(pair[0])
+        v = str(pair[1])
+        if v and is_sensitive_query_key(k):
+            out.append([k, _placeholder(v, include_length=include_length)])
+        else:
+            out.append([k, v])
+    return out
+
+
+def _redact_json_text_fallback(text: str, *, include_length: bool = True) -> str:
+    def _replace(match: re.Match[str]) -> str:
+        key = match.group(1)
+        raw_val = match.group(2)
+        if not is_sensitive_json_key(key):
+            return match.group(0)
+        if raw_val.startswith('"') and raw_val.endswith('"'):
+            inner = raw_val[1:-1]
+            if not inner:
+                return match.group(0)
+            masked = _placeholder(inner, include_length=include_length)
+        else:
+            masked = _placeholder(raw_val, include_length=include_length)
+        return f'"{key}": "{masked}"'
+
+    return _JSON_FALLBACK_KV_RE.sub(_replace, text)
+
+
 def redact_json_value(obj: Any, *, include_length: bool = True, _depth: int = 0) -> Any:
     if _depth > 32:
         return obj
@@ -189,8 +230,11 @@ def redact_json_value(obj: Any, *, include_length: bool = True, _depth: int = 0)
         out: dict[str, Any] = {}
         for k, v in obj.items():
             key_str = str(k)
-            if isinstance(v, str) and v and is_sensitive_json_key(key_str):
-                out[key_str] = _placeholder(v, include_length=include_length)
+            if is_sensitive_json_key(key_str) and (
+                (isinstance(v, str) and bool(v))
+                or (isinstance(v, (int, float)) and not isinstance(v, bool))
+            ):
+                out[key_str] = _placeholder(str(v), include_length=include_length)
             else:
                 out[key_str] = redact_json_value(v, include_length=include_length, _depth=_depth + 1)
         return out
@@ -210,10 +254,59 @@ def redact_body_text(text: str, content_type: str | None, *, include_length: boo
             redacted = redact_json_value(parsed, include_length=include_length)
             return json.dumps(redacted, ensure_ascii=False, indent=2)
         except Exception:  # noqa: BLE001
-            pass
+            return _redact_json_text_fallback(text, include_length=include_length)
     if "application/x-www-form-urlencoded" in ct:
         return _redact_query_string(text, include_length=include_length)
     return text
+
+
+def redact_event_record(event: dict[str, Any], *, include_length: bool = True) -> dict[str, Any]:
+    out = dict(event)
+    if out.get("is_binary"):
+        return out
+    for field in ("payload_text", "preview_text"):
+        val = out.get(field)
+        if isinstance(val, str) and val:
+            out[field] = redact_body_text(val, None, include_length=include_length)
+    return out
+
+
+def redact_attachments_analysis(analysis: dict[str, Any], *, include_length: bool = True) -> dict[str, Any]:
+    out = dict(analysis)
+    raw_fields = out.get("fields")
+    if isinstance(raw_fields, list):
+        redacted_fields: list[Any] = []
+        for field in raw_fields:
+            if not isinstance(field, dict):
+                redacted_fields.append(field)
+                continue
+            item = dict(field)
+            name = str(item.get("name") or "")
+            val = item.get("value")
+            if isinstance(val, str) and val:
+                if is_sensitive_json_key(name) or is_sensitive_query_key(name):
+                    item["value"] = _placeholder(val, include_length=include_length)
+                else:
+                    item["value"] = redact_body_text(val, item.get("content_type"), include_length=include_length)
+            redacted_fields.append(item)
+        out["fields"] = redacted_fields
+
+    raw_atts = out.get("attachments")
+    if isinstance(raw_atts, list):
+        redacted_atts: list[Any] = []
+        for att in raw_atts:
+            if not isinstance(att, dict):
+                redacted_atts.append(att)
+                continue
+            item = dict(att)
+            preview = item.get("text_preview")
+            if isinstance(preview, str) and preview:
+                item["text_preview"] = redact_body_text(preview, item.get("content_type"), include_length=include_length)
+            redacted_atts.append(item)
+        out["attachments"] = redacted_atts
+
+    out["redacted"] = True
+    return out
 
 
 def redact_flow_summary(summary: dict[str, Any]) -> dict[str, Any]:
@@ -240,11 +333,7 @@ def redact_flow_detail(
     if isinstance(out.get("res_headers"), list):
         out["res_headers"] = redact_headers(out["res_headers"], reveal_headers=reveal_headers)
     if isinstance(out.get("query_params"), list):
-        out["query_params"] = [
-            [str(pair[0]), _placeholder(str(pair[1])) if str(pair[1]) and is_sensitive_query_key(str(pair[0])) else str(pair[1])]
-            for pair in out["query_params"]
-            if isinstance(pair, (list, tuple)) and len(pair) >= 2
-        ]
+        out["query_params"] = redact_query_params(out["query_params"])
     return out
 
 

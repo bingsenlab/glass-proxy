@@ -15,6 +15,27 @@ impl Drop for AppInstanceLock {
     }
 }
 
+/// Authoritative OS-kernel liveness probe for a GlassProxy data directory.
+/// Returns `true` only when another process actively holds `.glassproxy.instance.lock`.
+/// Never creates directories or lock files on disk.
+pub fn is_instance_lock_held(root_dir: &Path) -> bool {
+    let lock_path = root_dir.join(".glassproxy.instance.lock");
+    if !lock_path.exists() {
+        return false;
+    }
+    let Ok(file) = OpenOptions::new().read(true).write(true).open(&lock_path) else {
+        return false;
+    };
+    match file.try_lock() {
+        Ok(()) => {
+            let _ = file.unlock();
+            false
+        }
+        Err(TryLockError::WouldBlock) => true,
+        Err(TryLockError::Error(_)) => false,
+    }
+}
+
 pub fn acquire_single_instance_lock(root_dir: &Path) -> Result<AppInstanceLock, std::io::Error> {
     std::fs::create_dir_all(root_dir)?;
     let lock_path = root_dir.join(".glassproxy.instance.lock");

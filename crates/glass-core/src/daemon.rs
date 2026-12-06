@@ -11,14 +11,17 @@ use crate::config::{
     normalize_upstream_proxy, AgentAccessMode, AppPaths, EngineLaunchOptions,
 };
 use crate::error::AppError;
-use crate::instance_lock::acquire_single_instance_lock;
+use crate::instance_lock::{acquire_single_instance_lock, is_instance_lock_held};
 use crate::platform::default_proxy_provider;
 use crate::proxy_guard::ProxyGuard;
 use crate::runtime::{
-    describe_runtime_conflict, read_runtime, remove_runtime_if_owner, RuntimeInfo, RuntimeMode,
+    describe_runtime_conflict, is_runtime_live, read_runtime, remove_runtime_if_owner,
+    write_secret_file_atomic, RuntimeInfo, RuntimeMode,
 };
 use crate::sidecar::process_guard::{cleanup_stale_mitmproxy_artifacts, is_pid_alive};
 use crate::sidecar::EngineManager;
+
+pub const DAEMON_UPSTREAM_AUTH_ENV: &str = "GLASSPROXY_DAEMON_UPSTREAM_AUTH";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DaemonStartOptions {
@@ -43,11 +46,36 @@ fn daemon_stop_signal_path(root_dir: &Path, pid: u32) -> PathBuf {
 }
 
 fn write_ready_file(path: &Path, payload: &ReadyHandshakeFile) {
-    let tmp = path.with_extension("tmp");
-    if let Ok(raw) = serde_json::to_string(payload) {
-        if fs::write(&tmp, raw).is_ok() {
-            let _ = fs::rename(&tmp, path);
+    let sanitized = match payload {
+        ReadyHandshakeFile::Ready { runtime } => {
+            let mut rt = runtime.clone();
+            // Never persist live `cli_token` into transient `.daemon.ready.*` handshake files;
+            // parent callers only inspect metadata and attach via `runtime.json`.
+            rt.cli_token = None;
+            ReadyHandshakeFile::Ready { runtime: rt }
         }
+        other => other.clone(),
+    };
+    if let Ok(raw) = serde_json::to_vec(&sanitized) {
+        let _ = write_secret_file_atomic(path, &raw);
+    }
+}
+
+/// RAII failsafe ensuring headless daemon always restores OS System Proxy, shuts down the
+/// sidecar, and cleans up `runtime.json` on ANY early error or cancellation path.
+struct DaemonCleanupGuard {
+    proxy_guard: Arc<ProxyGuard>,
+    engine: Arc<EngineManager>,
+    runtime_path: PathBuf,
+    stop_marker: PathBuf,
+}
+
+impl Drop for DaemonCleanupGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.stop_marker);
+        self.proxy_guard.restore_on_exit_best_effort();
+        self.engine.shutdown_blocking();
+        remove_runtime_if_owner(&self.runtime_path, std::process::id());
     }
 }
 
@@ -75,6 +103,7 @@ async fn run_headless_daemon_inner(
     opts: DaemonStartOptions,
     ready_file: Option<&Path>,
 ) -> Result<RuntimeInfo, AppError> {
+    paths.ensure_dirs()?;
     let _instance_lock = acquire_single_instance_lock(&paths.root_dir).map_err(|err| {
         if err.kind() == std::io::ErrorKind::AddrInUse {
             AppError::coded("INSTANCE_LOCKED", err.to_string(), None)
@@ -82,6 +111,13 @@ async fn run_headless_daemon_inner(
             AppError::Io(err)
         }
     })?;
+
+    // Clear any stale stop marker for our PID and arm OS termination signals BEFORE
+    // starting the engine or mutating OS System Proxy so early Ctrl+C / `daemon stop`
+    // always runs full ProxyGuard teardown.
+    let stop_marker = daemon_stop_signal_path(&paths.root_dir, std::process::id());
+    let _ = fs::remove_file(&stop_marker);
+    let term_signals = TerminationSignals::install();
 
     cleanup_stale_mitmproxy_artifacts();
 
@@ -122,15 +158,26 @@ async fn run_headless_daemon_inner(
     }
     if let Some(mode) = opts.access_mode {
         launch.agent_access_mode = mode;
+    } else if launch.agent_access_mode == AgentAccessMode::Off {
+        // Headless daemon defaults to `debug` when GUI settings had CLI access disabled.
+        launch.agent_access_mode = AgentAccessMode::Debug;
     }
     if let Some(allow) = opts.allow_cli_unredacted {
         launch.allow_cli_unredacted = allow;
     }
 
-    let engine = EngineManager::new(paths.clone(), None)?
-        .with_runtime_mode(RuntimeMode::Headless)
-        .with_persist_settings(false)
-        .with_proxy_guard(proxy_guard.clone());
+    let engine = Arc::new(
+        EngineManager::new(paths.clone(), None)?
+            .with_runtime_mode(RuntimeMode::Headless)
+            .with_persist_settings(false)
+            .with_proxy_guard(proxy_guard.clone()),
+    );
+    let _cleanup_guard = DaemonCleanupGuard {
+        proxy_guard: proxy_guard.clone(),
+        engine: engine.clone(),
+        runtime_path: paths.runtime_path.clone(),
+        stop_marker: stop_marker.clone(),
+    };
 
     let (crash_tx, mut crash_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let crash_guard = proxy_guard.clone();
@@ -143,11 +190,7 @@ async fn run_headless_daemon_inner(
     let _conn = engine.start_or_get(Some(launch)).await?;
 
     if opts.system_proxy {
-        if let Err(err) = engine.toggle_system_proxy(true).await {
-            proxy_guard.restore_on_exit_best_effort();
-            engine.shutdown_blocking();
-            return Err(err);
-        }
+        engine.toggle_system_proxy(true).await?;
     }
 
     let runtime = read_runtime(&paths.runtime_path)?.ok_or_else(|| {
@@ -171,13 +214,10 @@ async fn run_headless_daemon_inner(
         "GlassProxy headless daemon ready"
     );
 
-    let stop_marker = daemon_stop_signal_path(&paths.root_dir, std::process::id());
-    let _ = fs::remove_file(&stop_marker);
-
     // Wait for graceful termination signal, cross-platform stop marker, or unexpected sidecar crash.
     let stop_marker_watch = stop_marker.clone();
     tokio::select! {
-        _ = wait_for_termination_signal() => {}
+        _ = term_signals.wait() => {}
         _ = wait_for_stop_marker(&stop_marker_watch) => {}
         crash_msg = crash_rx.recv() => {
             if let Some(msg) = crash_msg {
@@ -186,10 +226,7 @@ async fn run_headless_daemon_inner(
         }
     }
 
-    let _ = fs::remove_file(&stop_marker);
-    proxy_guard.restore_on_exit_best_effort();
-    engine.shutdown_blocking();
-    remove_runtime_if_owner(&paths.runtime_path, std::process::id());
+    drop(_cleanup_guard);
     Ok(runtime)
 }
 
@@ -203,33 +240,63 @@ async fn wait_for_stop_marker(path: &Path) {
     }
 }
 
-async fn wait_for_termination_signal() {
+struct TerminationSignals {
     #[cfg(unix)]
-    {
-        use tokio::signal::unix::{signal, SignalKind};
-        let mut sigterm = signal(SignalKind::terminate()).ok();
-        let mut sighup = signal(SignalKind::hangup()).ok();
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = async {
-                if let Some(ref mut s) = sigterm {
-                    s.recv().await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => {}
-            _ = async {
-                if let Some(ref mut s) = sighup {
-                    s.recv().await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => {}
+    sigint: Option<tokio::signal::unix::Signal>,
+    #[cfg(unix)]
+    sigterm: Option<tokio::signal::unix::Signal>,
+    #[cfg(unix)]
+    sighup: Option<tokio::signal::unix::Signal>,
+}
+
+impl TerminationSignals {
+    fn install() -> Self {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            Self {
+                sigint: signal(SignalKind::interrupt()).ok(),
+                sigterm: signal(SignalKind::terminate()).ok(),
+                sighup: signal(SignalKind::hangup()).ok(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {}
         }
     }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
+
+    async fn wait(mut self) {
+        #[cfg(unix)]
+        {
+            tokio::select! {
+                _ = async {
+                    if let Some(ref mut s) = self.sigint {
+                        s.recv().await;
+                    } else {
+                        let _ = tokio::signal::ctrl_c().await;
+                    }
+                } => {}
+                _ = async {
+                    if let Some(ref mut s) = self.sigterm {
+                        s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {}
+                _ = async {
+                    if let Some(ref mut s) = self.sighup {
+                        s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
     }
 }
 
@@ -240,9 +307,17 @@ pub fn spawn_background_daemon(
     opts: &DaemonStartOptions,
     wait_timeout: Duration,
 ) -> Result<RuntimeInfo, AppError> {
-    if let Some(conflict) = describe_runtime_conflict(&paths.runtime_path) {
+    if is_instance_lock_held(&paths.root_dir) {
+        let conflict = describe_runtime_conflict(&paths.runtime_path).unwrap_or_else(|| {
+            "Another GlassProxy instance is already running for this data directory.".into()
+        });
         return Err(AppError::coded("INSTANCE_LOCKED", conflict, None));
     }
+    // If lock is NOT held, any leftover runtime.json is guaranteed stale (even if OS reused the PID).
+    if let Ok(Some(stale)) = read_runtime(&paths.runtime_path) {
+        remove_runtime_if_owner(&paths.runtime_path, stale.host_pid);
+    }
+    paths.ensure_dirs()?;
 
     let ready_file = paths.root_dir.join(format!(
         ".daemon.ready.{}.{}.json",
@@ -269,7 +344,8 @@ pub fn spawn_background_daemon(
         cmd.arg("--upstream").arg(up);
     }
     if let Some(ref auth) = opts.upstream_auth {
-        cmd.arg("--upstream-auth").arg(auth);
+        // Pass credentials via dedicated env var (consumed & cleared at child boot) instead of argv.
+        cmd.env(DAEMON_UPSTREAM_AUTH_ENV, auth);
     }
     if opts.system_proxy {
         cmd.arg("--system-proxy");
@@ -336,8 +412,28 @@ pub fn spawn_background_daemon(
         }
 
         if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
+            // Request graceful teardown first so ProxyGuard & runtime.json clean up cleanly before SIGKILL.
+            let child_pid = child.id();
+            let marker = daemon_stop_signal_path(&paths.root_dir, child_pid);
+            let _ = fs::write(&marker, b"stop\n");
+            #[cfg(unix)]
+            unsafe {
+                libc::kill(child_pid as i32, libc::SIGTERM);
+            }
+            let grace = Instant::now() + Duration::from_secs(2);
+            let mut exited = false;
+            while Instant::now() < grace {
+                if let Ok(Some(_)) = child.try_wait() {
+                    exited = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if !exited {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            let _ = fs::remove_file(&marker);
             let _ = fs::remove_file(&ready_file);
             return Err(AppError::engine(
                 "DAEMON_START_TIMEOUT",
@@ -354,11 +450,14 @@ pub fn stop_background_daemon(paths: &AppPaths, timeout: Duration) -> Result<Run
         AppError::coded("NOT_RUNNING", "No GlassProxy daemon is currently running.", None)
     })?;
 
-    if !is_pid_alive(info.host_pid) {
+    if !is_runtime_live(&paths.root_dir, &info) {
         remove_runtime_if_owner(&paths.runtime_path, info.host_pid);
         return Err(AppError::coded(
             "NOT_RUNNING",
-            format!("Cleaned up stale runtime.json (PID {} was not running).", info.host_pid),
+            format!(
+                "Cleaned up stale runtime.json (PID {} did not hold the active instance lock).",
+                info.host_pid
+            ),
             None,
         ));
     }

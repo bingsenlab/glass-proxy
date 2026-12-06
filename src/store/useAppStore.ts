@@ -1911,10 +1911,12 @@ export const useAppStore = create<AppStoreState>((set, get) => {
 
     updateAgentAccess: async (args) => {
       if (!isTauriRuntime()) return false;
+      const seq = ++appSettingsSeq;
       try {
         const res = await ipcUpdateAgentAccess(args);
-        ++appSettingsSeq;
-        set({ appSettings: res.settings });
+        if (seq === appSettingsSeq) {
+          set({ appSettings: res.settings });
+        }
         get().showToast(
           "success",
           tr("toast.agentAccessUpdated", { mode: res.result.agentAccessMode }),
@@ -1928,10 +1930,12 @@ export const useAppStore = create<AppStoreState>((set, get) => {
 
     rotateCliToken: async () => {
       if (!isTauriRuntime()) return false;
+      const seq = ++appSettingsSeq;
       try {
         const res = await ipcRotateCliToken();
-        ++appSettingsSeq;
-        set({ appSettings: res.settings });
+        if (seq === appSettingsSeq) {
+          set({ appSettings: res.settings });
+        }
         get().showToast("success", tr("toast.cliTokenRotated"));
         return true;
       } catch (err) {

@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::AgentAccessMode;
 use crate::error::AppError;
+use crate::instance_lock::is_instance_lock_held;
 use crate::sidecar::process_guard::is_pid_alive;
 
 pub const RUNTIME_SCHEMA_VERSION: u32 = 1;
@@ -117,7 +118,9 @@ fn restrict_file_to_current_user(path: &Path) {
     }
 }
 
-pub fn write_runtime_atomic(path: &Path, info: &RuntimeInfo) -> Result<(), AppError> {
+/// Atomically write sensitive bytes with owner-only permissions (`0600` on Unix,
+/// current-user + SYSTEM protected DACL on Windows).
+pub fn write_secret_file_atomic(path: &Path, body: &[u8]) -> Result<(), AppError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -130,12 +133,6 @@ pub fn write_runtime_atomic(path: &Path, info: &RuntimeInfo) -> Result<(), AppEr
         ".{file_name}.{}.{suffix:016x}.tmp",
         std::process::id()
     ));
-
-    let mut sanitized = info.clone();
-    if sanitized.access_mode == AgentAccessMode::Off {
-        sanitized.cli_token = None;
-    }
-    let body = serde_json::to_string_pretty(&sanitized)?;
 
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
@@ -152,7 +149,7 @@ pub fn write_runtime_atomic(path: &Path, info: &RuntimeInfo) -> Result<(), AppEr
             use std::os::unix::fs::PermissionsExt;
             file.set_permissions(fs::Permissions::from_mode(0o600))?;
         }
-        file.write_all(body.as_bytes())?;
+        file.write_all(body)?;
         file.sync_all()?;
         Ok(())
     })();
@@ -168,6 +165,15 @@ pub fn write_runtime_atomic(path: &Path, info: &RuntimeInfo) -> Result<(), AppEr
         return Err(err.into());
     }
     Ok(())
+}
+
+pub fn write_runtime_atomic(path: &Path, info: &RuntimeInfo) -> Result<(), AppError> {
+    let mut sanitized = info.clone();
+    if sanitized.access_mode == AgentAccessMode::Off {
+        sanitized.cli_token = None;
+    }
+    let body = serde_json::to_string_pretty(&sanitized)?;
+    write_secret_file_atomic(path, body.as_bytes())
 }
 
 pub fn read_runtime(path: &Path) -> Result<Option<RuntimeInfo>, AppError> {
@@ -192,8 +198,22 @@ pub fn remove_runtime_if_owner(path: &Path, expected_host_pid: u32) {
     }
 }
 
+/// Verify whether a parsed `RuntimeInfo` belongs to an actively running GlassProxy host.
+/// Uses the OS-kernel `.glassproxy.instance.lock` as the authoritative liveness source so
+/// OS PID reuse after a crash or reboot never fools CLI commands into signaling unrelated processes.
+pub fn is_runtime_live(root_dir: &Path, info: &RuntimeInfo) -> bool {
+    is_instance_lock_held(root_dir)
+        && is_pid_alive(info.host_pid)
+        && is_pid_alive(info.engine_pid)
+}
+
 pub fn describe_runtime_conflict(runtime_path: &Path) -> Option<String> {
     let info = read_runtime(runtime_path).ok().flatten()?;
+    if let Some(root_dir) = runtime_path.parent() {
+        if !is_instance_lock_held(root_dir) {
+            return None;
+        }
+    }
     if !is_pid_alive(info.host_pid) {
         return None;
     }

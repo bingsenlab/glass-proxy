@@ -112,6 +112,8 @@ pub struct EngineManager {
     generation_seq: AtomicU64,
     /// Serializes concurrent startup/restart/proxy-toggle calls so proxy state & engine lifecycle never race.
     lifecycle_lock: AsyncMutex<()>,
+    /// Serializes `runtime.json` write/remove operations across sync, shutdown, and crash watcher.
+    runtime_file_lock: Arc<Mutex<()>>,
     http_client: reqwest::Client,
 }
 
@@ -134,6 +136,7 @@ impl EngineManager {
             crash_handler: Arc::new(Mutex::new(None)),
             generation_seq: AtomicU64::new(1),
             lifecycle_lock: AsyncMutex::new(()),
+            runtime_file_lock: Arc::new(Mutex::new(())),
             http_client,
         })
     }
@@ -154,6 +157,9 @@ impl EngineManager {
     }
 
     pub fn sync_runtime_file(&self) {
+        let Ok(_rt_guard) = self.runtime_file_lock.lock() else {
+            return;
+        };
         let info_opt = {
             let Ok(slot) = self.state.lock() else {
                 return;
@@ -200,14 +206,19 @@ impl EngineManager {
         rotate_token: bool,
     ) -> Result<AgentAccessUpdateResult, AppError> {
         let _lifecycle = self.lifecycle_lock.lock().await;
-        let mut next_opts = self.current_options();
+        let prev_opts = self.current_options();
+        let mut next_opts = prev_opts.clone();
         if let Some(mode) = access_mode {
             next_opts.agent_access_mode = mode;
         }
         if let Some(allow) = allow_cli_unredacted {
             next_opts.allow_cli_unredacted = allow;
         }
-        let new_cli_token = if rotate_token {
+        // Always rotate `cli_token` when transitioning to Off so re-enabling later never revives old tokens.
+        let effective_rotate = rotate_token
+            || (next_opts.agent_access_mode == AgentAccessMode::Off
+                && prev_opts.agent_access_mode != AgentAccessMode::Off);
+        let new_cli_token = if effective_rotate {
             Some(generate_session_token())
         } else {
             None
@@ -259,7 +270,7 @@ impl EngineManager {
         Ok(AgentAccessUpdateResult {
             agent_access_mode: next_opts.agent_access_mode,
             allow_cli_unredacted: next_opts.allow_cli_unredacted,
-            token_rotated: rotate_token,
+            token_rotated: effective_rotate,
             disconnected_cli_ws,
         })
     }
@@ -336,7 +347,7 @@ impl EngineManager {
         &self,
         options: EngineLaunchOptions,
     ) -> Result<(), AppError> {
-        if options.proxy_port > 0 {
+        if self.persist_settings && options.proxy_port > 0 {
             options.save_atomic(&self.paths.settings_path)?;
         }
         if let Ok(mut po) = self.persisted_options.lock() {
@@ -597,6 +608,7 @@ impl EngineManager {
                     )),
                 };
             }
+            self.sync_runtime_file();
         }
 
         Ok(info)
@@ -614,6 +626,7 @@ impl EngineManager {
         let opts_clone = options.clone();
         let state_ref = self.state.clone();
         let crash_handler_ref = self.crash_handler.clone();
+        let runtime_file_lock_ref = self.runtime_file_lock.clone();
 
         // Spawn and perform blocking stdout Ready handshake on blocking pool
         let spawned = tokio::task::spawn_blocking(move || {
@@ -624,6 +637,7 @@ impl EngineManager {
                 opts_clone,
                 state_ref,
                 crash_handler_ref,
+                runtime_file_lock_ref,
             )
         })
         .await
@@ -711,13 +725,15 @@ impl EngineManager {
 
     pub fn shutdown_blocking(&self) {
         let running = {
-            if let Ok(mut slot) = self.state.lock() {
+            let _rt_guard = self.runtime_file_lock.lock().ok();
+            let taken = if let Ok(mut slot) = self.state.lock() {
                 slot.take()
             } else {
                 None
-            }
+            };
+            remove_runtime_if_owner(&self.paths.runtime_path, std::process::id());
+            taken
         };
-        remove_runtime_if_owner(&self.paths.runtime_path, std::process::id());
         if let Some(r) = running {
             let terminated_pid = r.child.id();
             Self::terminate_running(r);
@@ -789,33 +805,85 @@ impl EngineManager {
         let _ = running.child.wait();
     }
 
+    fn candidate_packaged_engine_paths(
+        resource_dir: Option<&std::path::Path>,
+        current_exe: Option<&std::path::Path>,
+    ) -> Vec<PathBuf> {
+        let mut candidate_resource_dirs: Vec<PathBuf> = Vec::new();
+        if let Some(res_dir) = resource_dir {
+            candidate_resource_dirs.push(res_dir.to_path_buf());
+        }
+        if let Some(exe) = current_exe {
+            let resolved = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+            if let Some(exe_dir) = resolved.parent() {
+                // Windows Tauri v2 installs resources directly beside the binary (`<install>\engine\glass-engine.exe`).
+                #[cfg(windows)]
+                candidate_resource_dirs.push(exe_dir.to_path_buf());
+                // Legacy / alternate `<install>/resources/engine/...`
+                candidate_resource_dirs.push(exe_dir.join("resources"));
+                // macOS `.app` bundle: `Contents/MacOS/glassproxy` -> `Contents/Resources/engine/glass-engine`
+                if let Some(contents_dir) = exe_dir.parent() {
+                    candidate_resource_dirs.push(contents_dir.join("Resources"));
+                }
+            }
+        }
+        candidate_resource_dirs
+            .into_iter()
+            .map(|res_dir| {
+                #[cfg(windows)]
+                {
+                    res_dir.join("engine").join("glass-engine.exe")
+                }
+                #[cfg(not(windows))]
+                {
+                    res_dir.join("engine").join("glass-engine")
+                }
+            })
+            .collect()
+    }
+
+    fn build_dev_venv_command() -> Option<Command> {
+        let engine_dir = resolve_dev_engine_dir()?;
+        #[cfg(windows)]
+        let venv_python = engine_dir.join(".venv").join("Scripts").join("python.exe");
+        #[cfg(not(windows))]
+        let venv_python = engine_dir.join(".venv").join("bin").join("python");
+
+        if !venv_python.exists() {
+            return None;
+        }
+        let mut cmd = Command::new(venv_python);
+        cmd.arg("-m").arg("glass_engine");
+        cmd.current_dir(&engine_dir);
+        cmd.env("PYTHONUNBUFFERED", "1");
+        let src_dir = engine_dir.join("src");
+        if src_dir.exists() {
+            cmd.env("PYTHONPATH", src_dir);
+        }
+        Some(cmd)
+    }
+
     fn build_engine_command(resource_dir: Option<&std::path::Path>) -> Result<Command, AppError> {
         // 1. Explicit override for testing / custom deployments
         if let Ok(bin) = std::env::var("GLASS_ENGINE_BIN") {
             return Ok(Command::new(bin));
         }
 
-        // 2. Packaged onedir binary under explicit resource_dir or relative to current executable
-        //    (e.g. macOS `GlassProxy.app/Contents/MacOS/glassproxy` -> `../Resources/engine/glass-engine`,
-        //     Windows `<install>/glassproxy.exe` -> `./resources/engine/glass-engine.exe`)
-        let mut candidate_resource_dirs: Vec<PathBuf> = Vec::new();
-        if let Some(res_dir) = resource_dir {
-            candidate_resource_dirs.push(res_dir.to_path_buf());
-        }
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(exe_dir) = exe.parent() {
-                candidate_resource_dirs.push(exe_dir.join("resources"));
-                if let Some(contents_dir) = exe_dir.parent() {
-                    candidate_resource_dirs.push(contents_dir.join("Resources"));
-                }
+        // 2. In debug builds without an explicit resource_dir, prefer live workspace `.venv`
+        //    so stale `tauri-build` copies in `target/debug/engine/` never shadow live Python code.
+        #[cfg(debug_assertions)]
+        if resource_dir.is_none() {
+            if let Some(cmd) = Self::build_dev_venv_command() {
+                return Ok(cmd);
             }
         }
-        for res_dir in candidate_resource_dirs {
-            #[cfg(windows)]
-            let packaged = res_dir.join("engine").join("glass-engine.exe");
-            #[cfg(not(windows))]
-            let packaged = res_dir.join("engine").join("glass-engine");
 
+        // 3. Packaged onedir binary under explicit resource_dir or relative to canonicalized current executable
+        //    (e.g. macOS `/opt/homebrew/bin/glassproxy` -> `GlassProxy.app/Contents/Resources/engine/glass-engine`,
+        //     Windows `<install>\glassproxy.exe` -> `<install>\engine\glass-engine.exe`)
+        let current_exe = std::env::current_exe().ok();
+        for packaged in Self::candidate_packaged_engine_paths(resource_dir, current_exe.as_deref())
+        {
             if packaged.exists() {
                 let mut cmd = Command::new(&packaged);
                 if let Some(parent) = packaged.parent() {
@@ -826,24 +894,9 @@ impl EngineManager {
             }
         }
 
-        // 3. Dev mode: directly invoke engine/.venv Python (avoids uv wrapper leaving orphan children)
-        if let Some(engine_dir) = resolve_dev_engine_dir() {
-            #[cfg(windows)]
-            let venv_python = engine_dir.join(".venv").join("Scripts").join("python.exe");
-            #[cfg(not(windows))]
-            let venv_python = engine_dir.join(".venv").join("bin").join("python");
-
-            if venv_python.exists() {
-                let mut cmd = Command::new(venv_python);
-                cmd.arg("-m").arg("glass_engine");
-                cmd.current_dir(&engine_dir);
-                cmd.env("PYTHONUNBUFFERED", "1");
-                let src_dir = engine_dir.join("src");
-                if src_dir.exists() {
-                    cmd.env("PYTHONPATH", src_dir);
-                }
-                return Ok(cmd);
-            }
+        // 4. Dev mode fallback (for release builds run inside a source checkout without bundled engine)
+        if let Some(cmd) = Self::build_dev_venv_command() {
+            return Ok(cmd);
         }
 
         Err(AppError::engine(
@@ -872,6 +925,7 @@ impl EngineManager {
         options: EngineLaunchOptions,
         state_ref: Arc<Mutex<Option<RunningEngine>>>,
         crash_handler_ref: Arc<Mutex<Option<CrashCallback>>>,
+        runtime_file_lock_ref: Arc<Mutex<()>>,
     ) -> Result<RunningEngine, AppError> {
         let mut cmd = Self::build_engine_command(resource_dir)?;
         cmd.env("PYTHONUTF8", "1")
@@ -1014,17 +1068,23 @@ impl EngineManager {
                         generation,
                         "Python capture sidecar exited unexpectedly!"
                     );
-                    let dead_child = if let Ok(mut slot) = state_ref.lock() {
-                        if slot.as_ref().is_some_and(|r| r.generation == generation) {
-                            slot.take()
+                    let dead_child = {
+                        let _rt_guard = runtime_file_lock_ref.lock().ok();
+                        let taken = if let Ok(mut slot) = state_ref.lock() {
+                            if slot.as_ref().is_some_and(|r| r.generation == generation) {
+                                slot.take()
+                            } else {
+                                None
+                            }
                         } else {
                             None
+                        };
+                        if taken.is_some() {
+                            remove_runtime_if_owner(&runtime_path_for_watch, host_pid_for_watch);
                         }
-                    } else {
-                        None
+                        taken
                     };
                     if let Some(dead) = dead_child {
-                        remove_runtime_if_owner(&runtime_path_for_watch, host_pid_for_watch);
                         // Use bounded termination (drop stdin watchdog -> try_wait -> SIGTERM -> SIGKILL)
                         // so a child that closes stdout without exiting never blocks crash recovery.
                         Self::terminate_running_bounded(
@@ -1235,6 +1295,8 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&tmp);
         let paths = AppPaths::from_root(tmp.clone()).expect("temp paths");
+        let _instance_lock =
+            crate::instance_lock::acquire_single_instance_lock(&tmp).expect("instance lock");
         let mgr = EngineManager::new(paths.clone(), None)
             .expect("manager")
             .with_persist_settings(false);
@@ -1305,14 +1367,25 @@ mod tests {
             .expect_err("unredacted blocked");
         assert_eq!(unred_err.code(), "REDACTION_ENFORCED");
 
-        // 3. Disable agent access -> runtime.json drops cli_token & attach reports AGENT_ACCESS_DISABLED
-        mgr.update_agent_access(Some(AgentAccessMode::Off), None, false)
+        // 3. Disable agent access -> runtime.json drops cli_token & auto-rotates token so re-enabling never revives old token
+        let off_upd = mgr
+            .update_agent_access(Some(AgentAccessMode::Off), None, false)
             .await
             .expect("disable access");
+        assert!(off_upd.token_rotated);
         let off_err = EngineClient::attach(&paths, Duration::from_secs(5))
             .await
             .expect_err("attach disabled");
         assert_eq!(off_err.code(), "AGENT_ACCESS_DISABLED");
+
+        mgr.update_agent_access(Some(AgentAccessMode::Debug), None, false)
+            .await
+            .expect("re-enable access");
+        let old_tok_err = client2
+            .health()
+            .await
+            .expect_err("old token must stay revoked after off -> debug cycle");
+        assert_eq!(old_tok_err.code(), "UNAUTHORIZED");
 
         // 4. Shutdown removes runtime.json -> attach reports NOT_RUNNING
         mgr.shutdown_blocking();
@@ -1321,6 +1394,57 @@ mod tests {
             .await
             .expect_err("stopped");
         assert_eq!(stopped_err.code(), "NOT_RUNNING");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn packaged_engine_paths_resolve_symlinked_macos_bundle_and_sibling_dir() {
+        let tmp = std::env::temp_dir().join(format!(
+            "glass-pkg-path-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let macos_dir = tmp.join("GlassProxy.app").join("Contents").join("MacOS");
+        let resources_engine_dir = tmp
+            .join("GlassProxy.app")
+            .join("Contents")
+            .join("Resources")
+            .join("engine");
+        std::fs::create_dir_all(&macos_dir).unwrap();
+        std::fs::create_dir_all(&resources_engine_dir).unwrap();
+        let real_cli = macos_dir.join("glassproxy");
+        std::fs::write(&real_cli, b"bin").unwrap();
+
+        #[cfg(unix)]
+        {
+            let link_dir = tmp.join("homebrew-bin");
+            std::fs::create_dir_all(&link_dir).unwrap();
+            let symlink_cli = link_dir.join("glassproxy");
+            std::os::unix::fs::symlink(&real_cli, &symlink_cli).unwrap();
+            let candidates = EngineManager::candidate_packaged_engine_paths(None, Some(&symlink_cli));
+            let expected_macos = std::fs::canonicalize(&resources_engine_dir)
+                .unwrap()
+                .join("glass-engine");
+            assert!(
+                candidates.contains(&expected_macos),
+                "expected canonicalized macOS bundle engine path {expected_macos:?} in {candidates:?}"
+            );
+        }
+
+        #[cfg(windows)]
+        {
+            let candidates = EngineManager::candidate_packaged_engine_paths(None, Some(&real_cli));
+            let expected_sibling = std::fs::canonicalize(&macos_dir)
+                .unwrap()
+                .join("engine")
+                .join("glass-engine.exe");
+            assert!(
+                candidates.contains(&expected_sibling),
+                "expected sibling exe_dir/engine path {expected_sibling:?} in {candidates:?}"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

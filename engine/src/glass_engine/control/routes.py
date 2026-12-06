@@ -32,7 +32,9 @@ from ..profile_bundle import export_rule_bundle, import_rule_bundle
 from ..protobuf_codec import ProtoSchemaStore
 from ..redaction import (
     build_json_outline,
+    redact_attachments_analysis,
     redact_body_text,
+    redact_event_record,
     redact_flow_detail,
     redact_flow_summary,
     redact_headers,
@@ -133,6 +135,7 @@ class EngineController(Protocol):
         protocol: str | None = None,
         status_group: str | None = None,
         sanitize: bool = False,
+        reveal_headers: set[str] | None = None,
     ) -> tuple[dict[str, Any], int]: ...
     async def prune_storage(self) -> dict[str, Any]: ...
     async def update_storage_quotas(
@@ -861,7 +864,10 @@ def register_routes(
                 port=port,
                 ephemeral=ephemeral,
                 source="agent" if principal == "cli" else "user",
+                allow_blanket_wildcard=(principal != "cli"),
             )
+        except PermissionError as exc:
+            return web.json_response({"error": str(exc), "code": "CLI_FORBIDDEN"}, status=403)
         except ValueError as exc:
             return web.json_response({"error": str(exc)}, status=400)
         await ws_hub.broadcast_immediate({"type": "ssl_rules.changed", "ssl_rules": snap})
@@ -991,7 +997,7 @@ def register_routes(
         return web.json_response({"deleted": True, "session_id": session_id})
 
     async def export_har(request: web.Request) -> web.Response:
-        sanitize, _reveal, err_resp = _resolve_redaction(request, default_for_session=False, query_key="sanitize")
+        sanitize, reveal_headers, err_resp = _resolve_redaction(request, default_for_session=False, query_key="sanitize")
         if err_resp is not None:
             return err_resp
         session_id = request.match_info["session_id"]
@@ -1008,6 +1014,7 @@ def register_routes(
                 protocol=qs.get("protocol"),
                 status_group=qs.get("status_group"),
                 sanitize=sanitize,
+                reveal_headers=reveal_headers,
             )
         except KeyError as exc:
             return web.json_response({"error": str(exc)}, status=404)
@@ -1089,6 +1096,36 @@ def register_routes(
             detail["redacted"] = True
         return web.json_response(detail)
 
+    def _apply_paged_text_redaction(
+        base_payload: dict[str, Any],
+        *,
+        raw_bytes: bytes,
+        total_raw: int,
+        raw_truncated: bool,
+        content_type: str | None,
+        offset: int,
+        limit: int,
+    ) -> dict[str, Any]:
+        """Redact a bounded text payload from offset 0 before slicing so caller offsets never bypass redaction."""
+        full_text = raw_bytes.decode("utf-8", errors="replace")
+        redacted_full = redact_body_text(full_text, content_type)
+        redacted_bytes = redacted_full.encode("utf-8")
+        sliced = redacted_bytes[offset : offset + limit]
+        effective_total = int(total_raw) if raw_truncated else len(redacted_bytes)
+        effective_has_more = raw_truncated or ((offset + len(sliced)) < len(redacted_bytes))
+        out = {
+            **base_payload,
+            "offset": offset,
+            "content": sliced.decode("utf-8", errors="replace"),
+            "returned_bytes": len(sliced),
+            "total_bytes": effective_total,
+            "has_more": effective_has_more,
+            "redacted": True,
+        }
+        if "is_truncated" in base_payload or raw_truncated:
+            out["is_truncated"] = bool(base_payload.get("is_truncated")) or raw_truncated
+        return out
+
     async def get_flow_body(request: web.Request) -> web.Response:
         redact, _reveal, err_resp = _resolve_redaction(request)
         if err_resp is not None:
@@ -1105,6 +1142,15 @@ def register_routes(
         limit_raw = qs.get("max_bytes") or qs.get("limit")
         limit = max(1, _parse_int(limit_raw, BLOB_THRESHOLD_DEFAULT))
 
+        if redact and view in ("hex", "base64"):
+            return web.json_response(
+                {
+                    "error": f"Body view '{view}' cannot be redacted; pass redact=false (requires allow_cli_unredacted=true).",
+                    "code": "REDACTION_ENFORCED",
+                },
+                status=403,
+            )
+
         await writer.flush()
         payload = await asyncio.to_thread(
             reader.get_flow_body,
@@ -1117,21 +1163,41 @@ def register_routes(
         if payload is None:
             return web.json_response({"error": "body not found"}, status=404)
 
-        if redact and view == "text" and not payload.get("is_binary"):
-            raw_full = await asyncio.to_thread(reader.get_flow_body_raw, flow_id=flow_id, side=side, max_bytes=2 * 1024 * 1024)
-            if raw_full is not None and not raw_full.get("is_binary") and raw_full.get("data"):
-                full_text = raw_full["data"].decode("utf-8", errors="replace")
-                redacted_full = redact_body_text(full_text, payload.get("content_type"))
-                redacted_bytes = redacted_full.encode("utf-8")
-                sliced = redacted_bytes[offset : offset + limit]
-                payload = {
+        if "total_bytes" not in payload:
+            payload = {**payload, "total_bytes": int(payload.get("decoded_size_bytes") or 0)}
+
+        if redact and payload.get("is_binary"):
+            if view != "text":
+                return web.json_response(
+                    {
+                        "error": f"Binary body view '{view}' cannot be redacted; pass redact=false (requires allow_cli_unredacted=true).",
+                        "code": "REDACTION_ENFORCED",
+                    },
+                    status=403,
+                )
+            total_bin = int(payload.get("total_bytes") or 0)
+            return web.json_response(
+                {
                     **payload,
-                    "content": sliced.decode("utf-8", errors="replace"),
-                    "returned_bytes": len(sliced),
-                    "total_bytes": len(redacted_bytes),
-                    "has_more": (offset + len(sliced)) < len(redacted_bytes),
+                    "content": f"<{total_bin} bytes binary>",
+                    "returned_bytes": 0,
+                    "has_more": False,
                     "redacted": True,
                 }
+            )
+
+        if redact and view in ("text", "raw"):
+            raw_full = await asyncio.to_thread(reader.get_flow_body_raw, flow_id=flow_id, side=side, max_bytes=2 * 1024 * 1024)
+            if raw_full is not None and raw_full.get("data"):
+                payload = _apply_paged_text_redaction(
+                    payload,
+                    raw_bytes=raw_full["data"],
+                    total_raw=int(raw_full["total_bytes"]),
+                    raw_truncated=bool(raw_full.get("is_truncated")),
+                    content_type=payload.get("content_type"),
+                    offset=offset,
+                    limit=limit,
+                )
                 if payload["has_more"] or payload.get("is_truncated"):
                     outline = build_json_outline(raw_full["data"], payload.get("content_type"), redact=True)
                     if outline is not None:
@@ -1142,7 +1208,7 @@ def register_routes(
                     "content": redact_body_text(str(payload.get("content") or ""), payload.get("content_type")),
                     "redacted": True,
                 }
-        elif payload.get("has_more") and view == "text" and not payload.get("is_binary"):
+        elif payload.get("has_more") and view in ("text", "raw") and not payload.get("is_binary"):
             raw_full = await asyncio.to_thread(reader.get_flow_body_raw, flow_id=flow_id, side=side, max_bytes=2 * 1024 * 1024)
             if raw_full is not None and raw_full.get("data"):
                 outline = build_json_outline(raw_full["data"], payload.get("content_type"), redact=redact)
@@ -1152,6 +1218,9 @@ def register_routes(
         return web.json_response(payload)
 
     async def get_flow_attachments(request: web.Request) -> web.Response:
+        redact, _reveal, err_resp = _resolve_redaction(request)
+        if err_resp is not None:
+            return err_resp
         flow_id = request.match_info["flow_id"]
         side = request.match_info["side"]
         if side not in ("request", "response"):
@@ -1206,6 +1275,8 @@ def register_routes(
         if spans is not None and not raw_body["is_truncated"]:
             cache_key = (flow_id, side, raw_body.get("sha256"), raw_body["total_bytes"])
             multipart_index_cache.put(cache_key, spans)
+        if redact:
+            analysis = redact_attachments_analysis(analysis)
         return web.json_response(analysis)
 
     async def get_flow_attachment_content(request: web.Request) -> web.Response:
@@ -1330,6 +1401,9 @@ def register_routes(
         )
 
     async def get_flow_events(request: web.Request) -> web.Response:
+        redact, _reveal, err_resp = _resolve_redaction(request)
+        if err_resp is not None:
+            return err_resp
         flow_id = request.match_info["flow_id"]
         qs = request.rel_url.query
         after_seq = max(0, _parse_int(qs.get("after_seq"), 0))
@@ -1342,15 +1416,47 @@ def register_routes(
             after_seq=after_seq,
             limit=limit,
         )
+        if redact:
+            events = [redact_event_record(e) for e in events]
+            return web.json_response({"flow_id": flow_id, "events": events, "redacted": True})
         return web.json_response({"flow_id": flow_id, "events": events})
 
     async def get_event_payload(request: web.Request) -> web.Response:
+        redact, _reveal, err_resp = _resolve_redaction(request)
+        if err_resp is not None:
+            return err_resp
         event_id = _parse_int(request.match_info["event_id"], -1)
         if event_id <= 0:
             return web.json_response({"error": "invalid event_id"}, status=400)
         qs = request.rel_url.query
         offset = max(0, _parse_int(qs.get("offset"), 0))
         limit = max(1, _parse_int(qs.get("limit"), BLOB_THRESHOLD_DEFAULT))
+        if redact:
+            # Always load from offset 0 (bounded to 2 MiB) and redact BEFORE slicing so `?offset=1`
+            # cannot drop leading `{` and bypass JSON redaction.
+            full_payload = await asyncio.to_thread(reader.get_event_payload, event_id, 0, 2 * 1024 * 1024)
+            if full_payload is None:
+                return web.json_response({"error": "event not found"}, status=404)
+            if full_payload.get("is_binary"):
+                return web.json_response(
+                    {
+                        "error": "Binary event payloads cannot be redacted; pass redact=false (requires allow_cli_unredacted=true).",
+                        "code": "REDACTION_ENFORCED",
+                    },
+                    status=403,
+                )
+            raw_content = str(full_payload.get("content") or "").encode("utf-8")
+            payload = _apply_paged_text_redaction(
+                full_payload,
+                raw_bytes=raw_content,
+                total_raw=int(full_payload.get("total_bytes") or len(raw_content)),
+                raw_truncated=bool(full_payload.get("has_more")),
+                content_type=None,
+                offset=offset,
+                limit=limit,
+            )
+            return web.json_response(payload)
+
         payload = await asyncio.to_thread(reader.get_event_payload, event_id, offset, limit)
         if payload is None:
             return web.json_response({"error": "event not found"}, status=404)
@@ -1464,11 +1570,12 @@ def register_routes(
 
     # --- Phase 3: Breakpoints ---
 
-    async def get_breakpoints(_request: web.Request) -> web.Response:
+    async def get_breakpoints(request: web.Request) -> web.Response:
+        principal = request.get(AUTH_PRINCIPAL_KEY, "session")
         return web.json_response(
             {
                 **controller.breakpoints.snapshot(),
-                "paused": controller.breakpoints.list_paused(),
+                "paused": [] if principal == "cli" else controller.breakpoints.list_paused(),
             }
         )
 

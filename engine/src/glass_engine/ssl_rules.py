@@ -115,6 +115,22 @@ def host_matches_pattern(host: str, port: int, pattern: str) -> bool:
     return fnmatch.fnmatchcase(h, pat)
 
 
+def is_blanket_wildcard_pattern(pattern: str) -> bool:
+    """Return True for match-all or non-concrete wildcard patterns (`*`, `*.*`, `?*`, `[! ]*`, etc.)."""
+    clean = normalize_pattern(pattern)
+    if not clean:
+        return True
+    bare_host, _ = _split_pattern_host_port(clean)
+    if not bare_host:
+        return True
+    # Reject fnmatch metacharacters (`?`, `[`, `]`) that are invalid in DNS hostnames and can match every host
+    if any(ch in bare_host for ch in ("?", "[", "]")):
+        return True
+    # Require at least one concrete alphanumeric label character after removing wildcards and dots
+    stripped = bare_host.replace("*", "").replace(".", "").strip()
+    return not stripped or not any(ch.isalnum() for ch in stripped)
+
+
 def wildcard_for_host(host: str) -> str:
     h = _strip_host_port(host)
     if not h:
@@ -295,6 +311,7 @@ class SslRuleStore:
         port: int | None = None,
         ephemeral: bool = False,
         source: str = "user",
+        allow_blanket_wildcard: bool = True,
     ) -> dict[str, Any]:
         clean = normalize_pattern(host)
         if not clean:
@@ -306,6 +323,12 @@ class SslRuleStore:
         pattern = wildcard_for_host(bare_host) if wildcard else clean
         if port is not None and inline_port is None and not wildcard:
             pattern = f"[{bare_host}]:{effective_port}" if ":" in bare_host else f"{bare_host}:{effective_port}"
+        if not allow_blanket_wildcard and (
+            is_blanket_wildcard_pattern(clean) or is_blanket_wildcard_pattern(pattern)
+        ):
+            raise PermissionError(
+                "Blanket wildcard SSL decryption ('*') is forbidden for CLI callers; specify a concrete domain or subdomain wildcard like *.example.com."
+            )
 
         with self._lock:
             if ephemeral:

@@ -8,6 +8,7 @@ use glass_core::client::{EngineClient, FlowListQuery, RedactionQuery};
 use glass_core::config::{AgentAccessMode, AppPaths, EngineLaunchOptions};
 use glass_core::daemon::{
     run_headless_daemon, spawn_background_daemon, stop_background_daemon, DaemonStartOptions,
+    DAEMON_UPSTREAM_AUTH_ENV,
 };
 use glass_core::error::AppError;
 use glass_core::mobile::adb::{list_adb_devices_with_sync, AdbProxyGuard};
@@ -77,7 +78,6 @@ pub enum Commands {
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum CliAccessMode {
-    Off,
     Read,
     Debug,
 }
@@ -85,7 +85,6 @@ pub enum CliAccessMode {
 impl From<CliAccessMode> for AgentAccessMode {
     fn from(value: CliAccessMode) -> Self {
         match value {
-            CliAccessMode::Off => Self::Off,
             CliAccessMode::Read => Self::Read,
             CliAccessMode::Debug => Self::Debug,
         }
@@ -316,18 +315,18 @@ pub struct MockAddArgs {
     pub regex: bool,
     #[arg(long = "method")]
     pub methods: Vec<String>,
-    #[arg(long, default_value_t = 200)]
-    pub status: u16,
-    #[arg(long, default_value = "application/json; charset=utf-8")]
-    pub content_type: String,
+    #[arg(long, conflicts_with = "map_remote")]
+    pub status: Option<u16>,
+    #[arg(long, conflicts_with = "map_remote")]
+    pub content_type: Option<String>,
     /// Extra response header in "Name: Value" format (repeatable)
-    #[arg(long = "header")]
+    #[arg(long = "header", conflicts_with = "map_remote")]
     pub headers: Vec<String>,
     /// Inline Map Local response body text
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["body_file", "map_remote"])]
     pub body: Option<String>,
     /// Local file path for Map Local response body
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["body", "map_remote"])]
     pub body_file: Option<PathBuf>,
     /// Target URL for Map Remote instead of Map Local
     #[arg(long)]
@@ -784,11 +783,15 @@ async fn cmd_daemon(ctx: &GlobalContext, action: DaemonAction) -> Result<(), App
             Ok(())
         }
         DaemonAction::InternalRun { args, ready_file } => {
+            let env_auth = std::env::var(DAEMON_UPSTREAM_AUTH_ENV).ok();
+            if env_auth.is_some() {
+                std::env::remove_var(DAEMON_UPSTREAM_AUTH_ENV);
+            }
             let daemon_opts = DaemonStartOptions {
                 proxy_port: args.port,
                 listen_lan: if args.lan { Some(true) } else { None },
                 upstream_proxy: args.upstream,
-                upstream_auth: args.upstream_auth,
+                upstream_auth: args.upstream_auth.or(env_auth),
                 system_proxy: args.system_proxy,
                 access_mode: args.access_mode.map(Into::into),
                 allow_cli_unredacted: if args.forbid_unredacted {
@@ -828,6 +831,7 @@ async fn cmd_flows(ctx: &GlobalContext, action: FlowsAction) -> Result<(), AppEr
                 redact: Some(!args.no_redact),
             };
             let (mode, data) = if args.offline {
+                enforce_offline_redaction_policy(&ctx.paths, args.no_redact, &[])?;
                 let store = OfflineStore::open(&ctx.paths)?;
                 ("offline".to_string(), store.list_flows(&query)?)
             } else {
@@ -848,6 +852,7 @@ async fn cmd_flows(ctx: &GlobalContext, action: FlowsAction) -> Result<(), AppEr
             let want_res = matches!(args.body, BodySideArg::Res | BodySideArg::Both);
 
             let (mode, data) = if args.offline {
+                enforce_offline_redaction_policy(&ctx.paths, args.no_redact, &args.reveal_headers)?;
                 let store = OfflineStore::open(&ctx.paths)?;
                 let detail = store.get_flow_detail(&args.flow_id, !args.no_redact, &args.reveal_headers)?;
                 let req_body = if want_req {
@@ -861,7 +866,7 @@ async fn cmd_flows(ctx: &GlobalContext, action: FlowsAction) -> Result<(), AppEr
                     None
                 };
                 let events = if detail.get("event_count").and_then(|v| v.as_i64()).unwrap_or(0) > 0 {
-                    Some(store.get_flow_events(&args.flow_id, args.events_limit)?)
+                    Some(store.get_flow_events(&args.flow_id, args.events_limit, !args.no_redact)?)
                 } else {
                     None
                 };
@@ -896,7 +901,10 @@ async fn cmd_flows(ctx: &GlobalContext, action: FlowsAction) -> Result<(), AppEr
                     None
                 };
                 let events = if detail.get("event_count").and_then(|v| v.as_i64()).unwrap_or(0) > 0 {
-                    client.get_flow_events(&args.flow_id, 0, args.events_limit).await.ok()
+                    client
+                        .get_flow_events(&args.flow_id, 0, args.events_limit, &redaction)
+                        .await
+                        .ok()
                 } else {
                     None
                 };
@@ -913,7 +921,10 @@ async fn cmd_flows(ctx: &GlobalContext, action: FlowsAction) -> Result<(), AppEr
                     .to_ascii_lowercase();
 
                 let req_attachments = if req_ct.contains("multipart/form-data") {
-                    client.get_flow_attachments(&args.flow_id, "request").await.ok()
+                    client
+                        .get_flow_attachments(&args.flow_id, "request", &redaction)
+                        .await
+                        .ok()
                 } else {
                     None
                 };
@@ -978,6 +989,7 @@ async fn cmd_flows(ctx: &GlobalContext, action: FlowsAction) -> Result<(), AppEr
         FlowsAction::Diff(args) => {
             let redaction = build_redaction_query(args.no_redact, &[]);
             let (mode, diff_val) = if args.offline {
+                enforce_offline_redaction_policy(&ctx.paths, args.no_redact, &[])?;
                 let store = OfflineStore::open(&ctx.paths)?;
                 let da = store.get_flow_detail(&args.flow_id_a, !args.no_redact, &[])?;
                 let db = store.get_flow_detail(&args.flow_id_b, !args.no_redact, &[])?;
@@ -1038,7 +1050,7 @@ async fn cmd_flows(ctx: &GlobalContext, action: FlowsAction) -> Result<(), AppEr
                     .and_then(|v| v.as_str())
                     .unwrap_or_default();
                 let har_text = client
-                    .export_har(sid, std::slice::from_ref(&args.flow_id), Some(!args.no_redact))
+                    .export_har(sid, std::slice::from_ref(&args.flow_id), &redaction)
                     .await?;
                 let payload = json!({
                     "flow_id": args.flow_id,
@@ -1255,7 +1267,12 @@ async fn cmd_mock(ctx: &GlobalContext, action: MockAction) -> Result<(), AppErro
             } else {
                 let headers = parse_header_args(&args.headers)?;
                 let (source_type, body_text, file_path) = if let Some(ref fp) = args.body_file {
-                    ("file", String::new(), fp.to_string_lossy().to_string())
+                    let abs_path = if fp.is_absolute() {
+                        fp.clone()
+                    } else {
+                        std::env::current_dir()?.join(fp)
+                    };
+                    ("file", String::new(), abs_path.to_string_lossy().to_string())
                 } else {
                     ("inline", args.body.unwrap_or_default(), String::new())
                 };
@@ -1268,8 +1285,8 @@ async fn cmd_mock(ctx: &GlobalContext, action: MockAction) -> Result<(), AppErro
                         "url_pattern": args.url_pattern,
                         "is_regex": args.regex,
                         "methods": args.methods,
-                        "status_code": args.status,
-                        "content_type": args.content_type,
+                        "status_code": args.status.unwrap_or(200),
+                        "content_type": args.content_type.unwrap_or_else(|| "application/json; charset=utf-8".to_string()),
                         "headers": headers,
                         "source_type": source_type,
                         "body_text": body_text,
@@ -1320,6 +1337,25 @@ async fn cmd_compose(ctx: &GlobalContext, args: ComposeArgs) -> Result<(), AppEr
     let redaction = build_redaction_query(args.no_redact, &args.reveal_headers);
     let headers = parse_header_args(&args.headers)?;
     let body_text = if let Some(ref fp) = args.body_file {
+        const MAX_COMPOSE_BODY_FILE_BYTES: u64 = 20 * 1024 * 1024;
+        let meta = fs::metadata(fp)?;
+        if !meta.is_file() {
+            return Err(AppError::coded(
+                "INVALID_ARGUMENTS",
+                format!("Compose body file '{}' is not a regular file.", fp.display()),
+                None,
+            ));
+        }
+        if meta.len() > MAX_COMPOSE_BODY_FILE_BYTES {
+            return Err(AppError::coded(
+                "INVALID_ARGUMENTS",
+                format!(
+                    "Compose body file '{}' exceeds the 20 MiB safety limit.",
+                    fp.display()
+                ),
+                None,
+            ));
+        }
         Some(fs::read_to_string(fp)?)
     } else {
         args.body
@@ -1385,6 +1421,29 @@ async fn cmd_sessions(ctx: &GlobalContext, action: SessionsAction) -> Result<(),
             Ok(())
         }
     }
+}
+
+fn enforce_offline_redaction_policy(
+    paths: &AppPaths,
+    no_redact: bool,
+    reveal_headers: &[String],
+) -> Result<(), AppError> {
+    if !no_redact && reveal_headers.is_empty() {
+        return Ok(());
+    }
+    let persisted = EngineLaunchOptions::load_or_default(&paths.settings_path);
+    let live_forbids = EngineClient::inspect_runtime_file(paths)
+        .ok()
+        .flatten()
+        .is_some_and(|(info, alive)| alive && !info.allow_cli_unredacted);
+    if !persisted.allow_cli_unredacted || live_forbids {
+        return Err(AppError::coded(
+            "REDACTION_ENFORCED",
+            "Unredacted CLI responses (--no-redact / --reveal-header) are disabled in GlassProxy settings (allow_cli_unredacted=false).",
+            Some("Re-enable \"Allow --no-redact / --reveal-header\" in GlassProxy Settings to inspect raw credentials.".into()),
+        ));
+    }
+    Ok(())
 }
 
 fn cmd_skill(ctx: &GlobalContext, action: SkillAction) -> Result<(), AppError> {

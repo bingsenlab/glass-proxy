@@ -51,9 +51,26 @@ def export_rule_bundle(
 
     payload_sections: dict[str, Any] = {}
     if "ssl_rules" in wanted:
-        payload_sections["ssl_rules"] = controller.ssl_rules.snapshot()
+        ssl_snap = controller.ssl_rules.snapshot()
+        payload_sections["ssl_rules"] = {
+            "mode": ssl_snap["mode"],
+            "include_rules": ssl_snap["include_rules"],
+            "exclude_rules": ssl_snap["exclude_rules"],
+        }
     if "rewrite_rules" in wanted:
-        payload_sections["rewrite_rules"] = controller.rewrite_rules.snapshot()
+        rw_snap = controller.rewrite_rules.snapshot()
+        payload_sections["rewrite_rules"] = {
+            "map_local_enabled": rw_snap["map_local_enabled"],
+            "map_remote_enabled": rw_snap["map_remote_enabled"],
+            "map_local_rules": [
+                r for r in rw_snap.get("map_local_rules", [])
+                if not (isinstance(r, dict) and r.get("ephemeral") is True)
+            ],
+            "map_remote_rules": [
+                r for r in rw_snap.get("map_remote_rules", [])
+                if not (isinstance(r, dict) and r.get("ephemeral") is True)
+            ],
+        }
     if "breakpoints" in wanted:
         bp = controller.breakpoints.snapshot()
         payload_sections["breakpoints"] = {"enabled": bp["enabled"], "rules": bp["rules"]}

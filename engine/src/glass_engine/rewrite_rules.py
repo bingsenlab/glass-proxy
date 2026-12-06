@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import re
+import sys
 import threading
 import time
 import uuid
@@ -312,8 +313,11 @@ class RewriteRuleStore:
     optional TTL) that takes precedence over persisted rules.
     """
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, protected_paths: list[Path] | None = None) -> None:
         self._path = path
+        self._protected_paths: list[Path] = [
+            p.expanduser().resolve(strict=False) for p in (protected_paths or [])
+        ]
         self._lock = threading.RLock()
         self._map_local_enabled: bool = True
         self._map_remote_enabled: bool = True
@@ -322,6 +326,42 @@ class RewriteRuleStore:
         self._ephemeral_local_rules: list[MapLocalRule] = []
         self._ephemeral_remote_rules: list[MapRemoteRule] = []
         self._load()
+
+    def _is_protected_file_path(self, raw_path: str) -> bool:
+        if not raw_path or not self._protected_paths:
+            return False
+        try:
+            resolved = Path(raw_path).expanduser().resolve(strict=False)
+        except OSError:
+            return True
+
+        case_insensitive = sys.platform in ("darwin", "win32")
+        cand_str = str(resolved)
+        cand_fold = cand_str.casefold() if case_insensitive else cand_str
+        sep = os.sep
+
+        for protected in self._protected_paths:
+            if resolved == protected or resolved.is_relative_to(protected):
+                return True
+            if case_insensitive:
+                prot_fold = str(protected).casefold().rstrip(sep)
+                if cand_fold == prot_fold or cand_fold.startswith(prot_fold + sep):
+                    return True
+            # Handle hardlinks / case-insensitive mounts / alias paths via OS inode identity
+            if protected.exists():
+                for candidate in (resolved, *resolved.parents):
+                    try:
+                        if candidate.exists() and os.path.samefile(candidate, protected):
+                            return True
+                    except OSError:
+                        continue
+        return False
+
+    def _validate_map_local_file_path(self, rule: MapLocalRule) -> None:
+        if rule.source_type == "file" and rule.file_path and self._is_protected_file_path(rule.file_path):
+            raise ValueError(
+                "Map Local file path cannot reference GlassProxy certificate keys or runtime secret files."
+            )
 
     def _load(self) -> None:
         if not self._path.exists():
@@ -433,6 +473,7 @@ class RewriteRuleStore:
                     re.compile(rule.url_pattern)
                 except re.error as exc:
                     raise ValueError(f"Map Local rule '{rule.name}' has invalid regex: {exc}") from exc
+            self._validate_map_local_file_path(rule)
             rule.ephemeral = True
             rule.source = norm_source
             rule.created_at_ms = now_ms
@@ -502,6 +543,7 @@ class RewriteRuleStore:
                     re.compile(rule.url_pattern)
                 except re.error as exc:
                     raise ValueError(f"Map Local rule '{rule.name}' has invalid regex: {exc}") from exc
+            self._validate_map_local_file_path(rule)
             parsed_local.append(rule)
 
         parsed_remote: list[MapRemoteRule] = []
@@ -584,8 +626,8 @@ class RewriteRuleStore:
                     return rule
             return None
 
-    @staticmethod
     def build_map_local_response(
+        self,
         rule: MapLocalRule,
         *,
         request_method: str = "GET",
@@ -603,28 +645,37 @@ class RewriteRuleStore:
 
         status_code = rule.status_code
         if rule.source_type == "file" and rule.file_path:
-            file_p = Path(rule.file_path).expanduser()
-            try:
-                if not file_p.is_file():
-                    raise FileNotFoundError("not a regular file")
-                with file_p.open("rb") as fh:
-                    body = fh.read(MAX_MAP_LOCAL_FILE_BYTES + 1)
-                if len(body) > MAX_MAP_LOCAL_FILE_BYTES:
-                    logger.warning("Map Local file exceeds %d byte cap: %s", MAX_MAP_LOCAL_FILE_BYTES, file_p)
-                    status_code = 502
-                    body = b"GlassProxy Map Local error: local file exceeds 20 MiB size limit"
-                    headers = [
-                        ("Content-Type", "text/plain; charset=utf-8"),
-                        ("X-GlassProxy-Map-Local", rule.name),
-                    ]
-            except OSError as exc:
-                logger.warning("Map Local failed reading '%s': %s", file_p, exc)
-                status_code = 502
-                body = f"GlassProxy Map Local error: unable to read local file for rule '{rule.name}'".encode("utf-8")
+            if self._is_protected_file_path(rule.file_path):
+                logger.warning("Blocked Map Local read of protected GlassProxy path: %s", rule.file_path)
+                status_code = 403
+                body = b"GlassProxy Map Local error: access to GlassProxy private certificate or runtime files is forbidden"
                 headers = [
                     ("Content-Type", "text/plain; charset=utf-8"),
                     ("X-GlassProxy-Map-Local", rule.name),
                 ]
+            else:
+                file_p = Path(rule.file_path).expanduser()
+                try:
+                    if not file_p.is_file():
+                        raise FileNotFoundError("not a regular file")
+                    with file_p.open("rb") as fh:
+                        body = fh.read(MAX_MAP_LOCAL_FILE_BYTES + 1)
+                    if len(body) > MAX_MAP_LOCAL_FILE_BYTES:
+                        logger.warning("Map Local file exceeds %d byte cap: %s", MAX_MAP_LOCAL_FILE_BYTES, file_p)
+                        status_code = 502
+                        body = b"GlassProxy Map Local error: local file exceeds 20 MiB size limit"
+                        headers = [
+                            ("Content-Type", "text/plain; charset=utf-8"),
+                            ("X-GlassProxy-Map-Local", rule.name),
+                        ]
+                except OSError as exc:
+                    logger.warning("Map Local failed reading '%s': %s", file_p, exc)
+                    status_code = 502
+                    body = f"GlassProxy Map Local error: unable to read local file for rule '{rule.name}'".encode("utf-8")
+                    headers = [
+                        ("Content-Type", "text/plain; charset=utf-8"),
+                        ("X-GlassProxy-Map-Local", rule.name),
+                    ]
         else:
             body = rule.body_text.encode("utf-8")
 
