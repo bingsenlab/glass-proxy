@@ -6,11 +6,11 @@ use tauri::State;
 use tokio::net::TcpStream;
 use url::Url;
 
-use crate::config::{normalize_upstream_proxy, AppPaths, EngineLaunchOptions};
+use crate::config::{normalize_upstream_proxy, AgentAccessMode, AppPaths, EngineLaunchOptions};
 use crate::error::AppError;
 use crate::mobile::adb::{self, AdbProxyGuard};
 use crate::sidecar::handshake::EngineConnectionInfo;
-use crate::sidecar::EngineManager;
+use crate::sidecar::{AgentAccessUpdateResult, EngineManager};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -25,6 +25,8 @@ pub struct AppSettingsView {
     pub wireguard_enabled: bool,
     pub wireguard_port: u16,
     pub adb_auto_reverse: bool,
+    pub agent_access_mode: AgentAccessMode,
+    pub allow_cli_unredacted: bool,
     pub data_dir: String,
 }
 
@@ -41,9 +43,34 @@ impl AppSettingsView {
             wireguard_enabled: opts.wireguard_enabled,
             wireguard_port: opts.wireguard_port,
             adb_auto_reverse: opts.adb_auto_reverse,
+            agent_access_mode: opts.agent_access_mode,
+            allow_cli_unredacted: opts.allow_cli_unredacted,
             data_dir: paths.root_dir.to_string_lossy().to_string(),
         }
     }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateAgentAccessArgs {
+    pub agent_access_mode: Option<AgentAccessMode>,
+    pub allow_cli_unredacted: Option<bool>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateAgentAccessResponse {
+    pub settings: AppSettingsView,
+    pub result: AgentAccessUpdateResult,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallCliResult {
+    pub installed: bool,
+    pub cli_path: String,
+    pub target_path: String,
+    pub message: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -209,6 +236,144 @@ pub async fn update_app_settings(
         restarted,
         connection,
     })
+}
+
+#[tauri::command]
+pub async fn update_agent_access(
+    engine: State<'_, EngineManager>,
+    paths: State<'_, AppPaths>,
+    args: UpdateAgentAccessArgs,
+) -> Result<UpdateAgentAccessResponse, AppError> {
+    let result = engine
+        .update_agent_access(args.agent_access_mode, args.allow_cli_unredacted, false)
+        .await?;
+    Ok(UpdateAgentAccessResponse {
+        settings: AppSettingsView::from_opts(&engine.current_options(), &paths),
+        result,
+    })
+}
+
+#[tauri::command]
+pub async fn rotate_cli_token(
+    engine: State<'_, EngineManager>,
+    paths: State<'_, AppPaths>,
+) -> Result<UpdateAgentAccessResponse, AppError> {
+    let result = engine.update_agent_access(None, None, true).await?;
+    Ok(UpdateAgentAccessResponse {
+        settings: AppSettingsView::from_opts(&engine.current_options(), &paths),
+        result,
+    })
+}
+
+#[tauri::command]
+pub fn install_cli_to_path() -> Result<InstallCliResult, AppError> {
+    let exe = std::env::current_exe()?;
+    let exe_dir = exe
+        .parent()
+        .ok_or_else(|| AppError::Platform("Unable to determine application executable directory.".into()))?;
+
+    #[cfg(windows)]
+    let cli_name = "glassproxy.exe";
+    #[cfg(not(windows))]
+    let cli_name = "glassproxy";
+
+    let cli_binary = exe_dir.join(cli_name);
+    if !cli_binary.exists() {
+        return Ok(InstallCliResult {
+            installed: false,
+            cli_path: cli_binary.to_string_lossy().to_string(),
+            target_path: String::new(),
+            message: format!(
+                "Bundled CLI binary not found at {}. In development mode, run `cargo build -p glass-cli` or install via Homebrew Cask.",
+                cli_binary.display()
+            ),
+        });
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let preferred_dirs = [
+            std::path::PathBuf::from("/opt/homebrew/bin"),
+            std::path::PathBuf::from("/usr/local/bin"),
+            std::env::var("HOME")
+                .map(|h| std::path::PathBuf::from(h).join(".local").join("bin"))
+                .unwrap_or_else(|_| std::path::PathBuf::from("/usr/local/bin")),
+        ];
+        for dir in &preferred_dirs {
+            if !dir.exists() && dir.ends_with(".local/bin") {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            if !dir.exists() {
+                continue;
+            }
+            let target = dir.join("glassproxy");
+            if let Ok(existing) = std::fs::read_link(&target) {
+                if existing == cli_binary {
+                    return Ok(InstallCliResult {
+                        installed: true,
+                        cli_path: cli_binary.to_string_lossy().to_string(),
+                        target_path: target.to_string_lossy().to_string(),
+                        message: format!("CLI is already linked at {}.", target.display()),
+                    });
+                }
+                let _ = std::fs::remove_file(&target);
+            }
+            if !target.exists() && symlink(&cli_binary, &target).is_ok() {
+                return Ok(InstallCliResult {
+                    installed: true,
+                    cli_path: cli_binary.to_string_lossy().to_string(),
+                    target_path: target.to_string_lossy().to_string(),
+                    message: format!("Linked `glassproxy` to {}.", target.display()),
+                });
+            }
+        }
+        Ok(InstallCliResult {
+            installed: false,
+            cli_path: cli_binary.to_string_lossy().to_string(),
+            target_path: "/usr/local/bin/glassproxy".to_string(),
+            message: format!(
+                "Run `sudo ln -sf \"{}\" /usr/local/bin/glassproxy` in Terminal to add `glassproxy` to PATH.",
+                cli_binary.display()
+            ),
+        })
+    }
+
+    #[cfg(windows)]
+    {
+        use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE};
+        use winreg::RegKey;
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let env_key = hkcu
+            .open_subkey_with_flags("Environment", KEY_READ | KEY_WRITE)
+            .map_err(|e| AppError::Platform(format!("Failed to open HKCU\\Environment: {e}")))?;
+        let current_path: String = env_key.get_value("Path").unwrap_or_default();
+        let dir_str = exe_dir.to_string_lossy().to_string();
+        let already = current_path
+            .split(';')
+            .any(|seg| seg.trim().eq_ignore_ascii_case(dir_str.trim()));
+        if !already {
+            let next_path = if current_path.trim().is_empty() {
+                dir_str.clone()
+            } else if current_path.ends_with(';') {
+                format!("{current_path}{dir_str}")
+            } else {
+                format!("{current_path};{dir_str}")
+            };
+            env_key
+                .set_value("Path", &next_path)
+                .map_err(|e| AppError::Platform(format!("Failed to update user Path: {e}")))?;
+        }
+        Ok(InstallCliResult {
+            installed: true,
+            cli_path: cli_binary.to_string_lossy().to_string(),
+            target_path: dir_str.clone(),
+            message: format!(
+                "Added {} to your user PATH. Reopen your terminal to use `glassproxy`.",
+                dir_str
+            ),
+        })
+    }
 }
 
 #[tauri::command]

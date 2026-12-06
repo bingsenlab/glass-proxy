@@ -13,9 +13,13 @@ use serde::Serialize;
 use tokio::sync::Mutex as AsyncMutex;
 use tracing::{error, info, warn};
 
-use crate::config::{resolve_dev_engine_dir, AppPaths, EngineLaunchOptions};
+use crate::config::{resolve_dev_engine_dir, AgentAccessMode, AppPaths, EngineLaunchOptions};
 use crate::error::AppError;
 use crate::proxy_guard::{ProxyGuard, SystemProxyStatus};
+use crate::runtime::{
+    now_epoch_ms, remove_runtime_if_owner, write_runtime_atomic, RuntimeInfo, RuntimeMode,
+    RUNTIME_SCHEMA_VERSION,
+};
 use handshake::{
     generate_session_token, parse_stdout_event, EngineConnectionInfo, EngineHealthResponse,
     SidecarHandshakeConfig, SidecarStdoutEvent, PROTOCOL_VERSION,
@@ -49,7 +53,19 @@ struct RunningEngine {
     connection: EngineConnectionInfo,
     /// Host-only per-launch token passed strictly over stdin and NEVER exposed to the WebView.
     host_token: String,
+    /// Scoped per-launch (and hot-rotatable) token published to `runtime.json` when CLI access is enabled.
+    cli_token: String,
+    started_at_ms: u64,
     options: EngineLaunchOptions,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentAccessUpdateResult {
+    pub agent_access_mode: AgentAccessMode,
+    pub allow_cli_unredacted: bool,
+    pub token_rotated: bool,
+    pub disconnected_cli_ws: u64,
 }
 
 /// RAII cleanup guard ensuring any spawned child process is killed and reaped on early handshake errors.
@@ -87,6 +103,8 @@ impl Drop for SpawnCleanupGuard {
 pub struct EngineManager {
     paths: AppPaths,
     resource_dir: Option<PathBuf>,
+    runtime_mode: RuntimeMode,
+    persist_settings: bool,
     proxy_guard: Option<Arc<ProxyGuard>>,
     state: Arc<Mutex<Option<RunningEngine>>>,
     persisted_options: Mutex<EngineLaunchOptions>,
@@ -108,6 +126,8 @@ impl EngineManager {
         Ok(Self {
             paths,
             resource_dir,
+            runtime_mode: RuntimeMode::Gui,
+            persist_settings: true,
             proxy_guard: None,
             state: Arc::new(Mutex::new(None)),
             persisted_options: Mutex::new(loaded_opts),
@@ -118,9 +138,130 @@ impl EngineManager {
         })
     }
 
+    pub fn with_runtime_mode(mut self, mode: RuntimeMode) -> Self {
+        self.runtime_mode = mode;
+        self
+    }
+
+    pub fn with_persist_settings(mut self, persist: bool) -> Self {
+        self.persist_settings = persist;
+        self
+    }
+
     pub fn with_proxy_guard(mut self, proxy_guard: Arc<ProxyGuard>) -> Self {
         self.proxy_guard = Some(proxy_guard);
         self
+    }
+
+    pub fn sync_runtime_file(&self) {
+        let info_opt = {
+            let Ok(slot) = self.state.lock() else {
+                return;
+            };
+            slot.as_ref().map(|r| {
+                let sys_proxy_managed = self.proxy_guard.as_ref().is_some_and(|g| g.is_active());
+                RuntimeInfo {
+                    schema_version: RUNTIME_SCHEMA_VERSION,
+                    protocol_version: PROTOCOL_VERSION,
+                    mode: self.runtime_mode,
+                    host_pid: std::process::id(),
+                    engine_pid: r.connection.engine_pid,
+                    generation: r.generation,
+                    started_at_ms: r.started_at_ms,
+                    control_base_url: r.connection.control_base_url.clone(),
+                    ws_url: r.connection.ws_url.clone(),
+                    proxy_host: r.connection.proxy_host.clone(),
+                    proxy_port: r.connection.proxy_port,
+                    system_proxy_managed: sys_proxy_managed,
+                    access_mode: r.options.agent_access_mode,
+                    allow_cli_unredacted: r.options.allow_cli_unredacted,
+                    cli_token: if r.options.agent_access_mode == AgentAccessMode::Off {
+                        None
+                    } else {
+                        Some(r.cli_token.clone())
+                    },
+                }
+            })
+        };
+        if let Some(info) = info_opt {
+            if let Err(err) = write_runtime_atomic(&self.paths.runtime_path, &info) {
+                warn!(error = %err, "Failed to write runtime.json");
+            }
+        } else {
+            remove_runtime_if_owner(&self.paths.runtime_path, std::process::id());
+        }
+    }
+
+    /// Hot-update CLI/Agent access mode, unredacted allowance, or rotate `cli_token` without restarting the engine.
+    pub async fn update_agent_access(
+        &self,
+        access_mode: Option<AgentAccessMode>,
+        allow_cli_unredacted: Option<bool>,
+        rotate_token: bool,
+    ) -> Result<AgentAccessUpdateResult, AppError> {
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        let mut next_opts = self.current_options();
+        if let Some(mode) = access_mode {
+            next_opts.agent_access_mode = mode;
+        }
+        if let Some(allow) = allow_cli_unredacted {
+            next_opts.allow_cli_unredacted = allow;
+        }
+        let new_cli_token = if rotate_token {
+            Some(generate_session_token())
+        } else {
+            None
+        };
+
+        let mut disconnected_cli_ws = 0u64;
+        if let Some((_, conn, host_token)) = self.current_host_credentials() {
+            let url = format!("{}/host/agent-access", conn.control_base_url);
+            let mut body = serde_json::json!({
+                "access_mode": next_opts.agent_access_mode.as_str(),
+                "allow_cli_unredacted": next_opts.allow_cli_unredacted,
+            });
+            if let Some(ref tok) = new_cli_token {
+                body["cli_token"] = serde_json::Value::String(tok.clone());
+            }
+            let resp = self
+                .http_client
+                .post(&url)
+                .bearer_auth(&conn.session_token)
+                .header("X-Glass-Host-Token", &host_token)
+                .json(&body)
+                .send()
+                .await?;
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                return Err(AppError::Platform(format!(
+                    "Failed to update agent access policy (HTTP {status}): {text}"
+                )));
+            }
+            if let Ok(val) = resp.json::<serde_json::Value>().await {
+                disconnected_cli_ws = val
+                    .get("disconnected_cli_ws")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+            }
+        }
+
+        if let Some(ref tok) = new_cli_token {
+            if let Ok(mut slot) = self.state.lock() {
+                if let Some(ref mut running) = *slot {
+                    running.cli_token = tok.clone();
+                }
+            }
+        }
+        self.save_options_without_restart(next_opts.clone())?;
+        self.sync_runtime_file();
+
+        Ok(AgentAccessUpdateResult {
+            agent_access_mode: next_opts.agent_access_mode,
+            allow_cli_unredacted: next_opts.allow_cli_unredacted,
+            token_rotated: rotate_token,
+            disconnected_cli_ws,
+        })
     }
 
     /// Register a callback invoked immediately if the sidecar exits unexpectedly (e.g. crash/SIGKILL).
@@ -375,7 +516,9 @@ impl EngineManager {
                 .current_connection()
                 .map(|c| c.proxy_port)
                 .unwrap_or_else(|| self.current_options().proxy_port);
-            return guard.disable("127.0.0.1", fallback_port);
+            let res = guard.disable("127.0.0.1", fallback_port);
+            self.sync_runtime_file();
+            return res;
         }
 
         let (conn_gen, conn) = if let Some(pair) = self.current_generation_and_connection() {
@@ -410,6 +553,7 @@ impl EngineManager {
                 )),
             };
         }
+        self.sync_runtime_file();
         Ok(status)
     }
 
@@ -519,9 +663,10 @@ impl EngineManager {
                 if let Ok(mut po) = self.persisted_options.lock() {
                     *po = saved_opts.clone();
                 }
-                if saved_opts.proxy_port > 0 {
+                if self.persist_settings && saved_opts.proxy_port > 0 {
                     let _ = saved_opts.save_atomic(&self.paths.settings_path);
                 }
+                self.sync_runtime_file();
                 info!(
                     control_url = %info.control_base_url,
                     proxy = %format!("{}:{}", info.proxy_host, info.proxy_port),
@@ -572,6 +717,7 @@ impl EngineManager {
                 None
             }
         };
+        remove_runtime_if_owner(&self.paths.runtime_path, std::process::id());
         if let Some(r) = running {
             let terminated_pid = r.child.id();
             Self::terminate_running(r);
@@ -649,8 +795,22 @@ impl EngineManager {
             return Ok(Command::new(bin));
         }
 
-        // 2. Packaged onedir binary under resources/engine/
+        // 2. Packaged onedir binary under explicit resource_dir or relative to current executable
+        //    (e.g. macOS `GlassProxy.app/Contents/MacOS/glassproxy` -> `../Resources/engine/glass-engine`,
+        //     Windows `<install>/glassproxy.exe` -> `./resources/engine/glass-engine.exe`)
+        let mut candidate_resource_dirs: Vec<PathBuf> = Vec::new();
         if let Some(res_dir) = resource_dir {
+            candidate_resource_dirs.push(res_dir.to_path_buf());
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(exe_dir) = exe.parent() {
+                candidate_resource_dirs.push(exe_dir.join("resources"));
+                if let Some(contents_dir) = exe_dir.parent() {
+                    candidate_resource_dirs.push(contents_dir.join("Resources"));
+                }
+            }
+        }
+        for res_dir in candidate_resource_dirs {
             #[cfg(windows)]
             let packaged = res_dir.join("engine").join("glass-engine.exe");
             #[cfg(not(windows))]
@@ -758,11 +918,15 @@ impl EngineManager {
 
         let token = generate_session_token();
         let host_token = generate_session_token();
+        let cli_token = generate_session_token();
         let handshake = SidecarHandshakeConfig {
             protocol_version: PROTOCOL_VERSION,
             parent_pid: std::process::id(),
             session_token: token.clone(),
             host_token: host_token.clone(),
+            cli_token: cli_token.clone(),
+            agent_access_mode: options.agent_access_mode.as_str().to_string(),
+            allow_cli_unredacted: options.allow_cli_unredacted,
             data_dir: paths.data_dir.to_string_lossy().to_string(),
             certs_dir: paths.certs_dir.to_string_lossy().to_string(),
             proxy_guard_state_path: paths.proxy_guard_state_path.to_string_lossy().to_string(),
@@ -807,6 +971,8 @@ impl EngineManager {
         let expected_for_watch = expected_shutdown.clone();
         let exited_for_watch = exited.clone();
         let stderr_for_watch = stderr_tail.clone();
+        let runtime_path_for_watch = paths.runtime_path.clone();
+        let host_pid_for_watch = std::process::id();
         std::thread::Builder::new()
             .name("glass-engine-stdout".to_string())
             .spawn(move || {
@@ -858,6 +1024,7 @@ impl EngineManager {
                         None
                     };
                     if let Some(dead) = dead_child {
+                        remove_runtime_if_owner(&runtime_path_for_watch, host_pid_for_watch);
                         // Use bounded termination (drop stdin watchdog -> try_wait -> SIGTERM -> SIGKILL)
                         // so a child that closes stdout without exiting never blocks crash recovery.
                         Self::terminate_running_bounded(
@@ -953,6 +1120,8 @@ impl EngineManager {
                     exited,
                     connection,
                     host_token,
+                    cli_token,
+                    started_at_ms: now_epoch_ms(),
                     options,
                 })
             }
@@ -1051,6 +1220,107 @@ mod tests {
             .expect("expected crash handler to fire on SIGKILL");
         assert_eq!(crash.pid, pid);
         assert!(mgr.current_connection().is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn runtime_file_attach_hot_access_update_and_token_rotation() {
+        use crate::client::{EngineClient, RedactionQuery};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "glass-proxy-m3-attach-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let paths = AppPaths::from_root(tmp.clone()).expect("temp paths");
+        let mgr = EngineManager::new(paths.clone(), None)
+            .expect("manager")
+            .with_persist_settings(false);
+
+        let opts = EngineLaunchOptions {
+            proxy_port: 0,
+            agent_access_mode: AgentAccessMode::Debug,
+            allow_cli_unredacted: true,
+            ..Default::default()
+        };
+        let conn = mgr.start_or_get(Some(opts)).await.expect("sidecar start");
+        assert!(paths.runtime_path.exists(), "runtime.json must be published");
+
+        // 1. Attach succeeds and debug endpoints work
+        let client1 = EngineClient::attach(&paths, Duration::from_secs(5))
+            .await
+            .expect("attach to running engine");
+        let health = client1.health().await.expect("health");
+        assert_eq!(health.engine_pid, conn.engine_pid);
+        assert_eq!(health.agent_access_mode, "debug");
+
+        let mock_res = client1
+            .add_ephemeral_mock(serde_json::json!({
+                "url_pattern": "https://api.example.com/v1/test",
+                "status_code": 201,
+                "body_text": "{\"ok\":true}"
+            }))
+            .await
+            .expect("add ephemeral mock in debug mode");
+        assert!(mock_res["rule"]["ephemeral"].as_bool().unwrap_or(false));
+
+        // 2. Hot-update to `read`, lock unredacted, and rotate token (zero restart)
+        let upd = mgr
+            .update_agent_access(Some(AgentAccessMode::Read), Some(false), true)
+            .await
+            .expect("hot update agent access");
+        assert_eq!(upd.agent_access_mode, AgentAccessMode::Read);
+        assert!(!upd.allow_cli_unredacted);
+        assert!(upd.token_rotated);
+        assert_eq!(
+            mgr.current_connection().expect("still running").engine_pid,
+            conn.engine_pid,
+            "hot update must not restart sidecar"
+        );
+
+        // Old client token is rejected immediately
+        let stale_err = client1.health().await.expect_err("rotated token rejected");
+        assert_eq!(stale_err.code(), "UNAUTHORIZED");
+
+        // Re-attach picks up rotated token; write is forbidden in read mode; unredacted blocked
+        let client2 = EngineClient::attach(&paths, Duration::from_secs(5))
+            .await
+            .expect("re-attach with rotated token");
+        let write_err = client2
+            .clear_ephemeral_mocks()
+            .await
+            .expect_err("write must be rejected in read mode");
+        assert_eq!(write_err.code(), "CLI_FORBIDDEN");
+        let unred_err = client2
+            .get_flow_detail(
+                "missing",
+                &RedactionQuery {
+                    redact: Some(false),
+                    reveal_headers: vec![],
+                },
+            )
+            .await
+            .expect_err("unredacted blocked");
+        assert_eq!(unred_err.code(), "REDACTION_ENFORCED");
+
+        // 3. Disable agent access -> runtime.json drops cli_token & attach reports AGENT_ACCESS_DISABLED
+        mgr.update_agent_access(Some(AgentAccessMode::Off), None, false)
+            .await
+            .expect("disable access");
+        let off_err = EngineClient::attach(&paths, Duration::from_secs(5))
+            .await
+            .expect_err("attach disabled");
+        assert_eq!(off_err.code(), "AGENT_ACCESS_DISABLED");
+
+        // 4. Shutdown removes runtime.json -> attach reports NOT_RUNNING
+        mgr.shutdown_blocking();
+        assert!(!paths.runtime_path.exists());
+        let stopped_err = EngineClient::attach(&paths, Duration::from_secs(5))
+            .await
+            .expect_err("stopped");
+        assert_eq!(stopped_err.code(), "NOT_RUNNING");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

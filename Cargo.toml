@@ -28,6 +28,10 @@ thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
+futures-util = "0.3"
+tokio-tungstenite = "0.26"
+clap = { version = "4", features = ["derive"] }
+rusqlite = { version = "0.34", features = ["bundled"] }
 libc = "0.2"
 winreg = "0.55"
 windows-sys = { version = "0.59", features = [

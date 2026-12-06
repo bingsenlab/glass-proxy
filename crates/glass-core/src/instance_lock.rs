@@ -1,6 +1,8 @@
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::Path;
 
+use crate::runtime::describe_runtime_conflict;
+
 /// OS kernel-managed single-instance lock (`<root_dir>/.glassproxy.instance.lock`).
 /// Prevents concurrent GlassProxy GUI or headless daemon instances from fighting over
 /// the same data directory, SQLite WAL, Android ADB proxy guard, and WireGuard keys;
@@ -24,10 +26,12 @@ pub fn acquire_single_instance_lock(root_dir: &Path) -> Result<AppInstanceLock, 
         .open(&lock_path)?;
     match file.try_lock() {
         Ok(()) => Ok(AppInstanceLock(file)),
-        Err(TryLockError::WouldBlock) => Err(std::io::Error::new(
-            std::io::ErrorKind::AddrInUse,
-            "Another GlassProxy instance is already running for this data directory.",
-        )),
+        Err(TryLockError::WouldBlock) => {
+            let detail = describe_runtime_conflict(&root_dir.join("runtime.json")).unwrap_or_else(
+                || "Another GlassProxy instance is already running for this data directory.".into(),
+            );
+            Err(std::io::Error::new(std::io::ErrorKind::AddrInUse, detail))
+        }
         Err(TryLockError::Error(err)) => Err(err),
     }
 }
@@ -35,9 +39,11 @@ pub fn acquire_single_instance_lock(root_dir: &Path) -> Result<AppInstanceLock, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::AgentAccessMode;
+    use crate::runtime::{now_epoch_ms, write_runtime_atomic, RuntimeInfo, RuntimeMode, RUNTIME_SCHEMA_VERSION};
 
     #[test]
-    fn single_instance_lock_blocks_second_holder_and_releases_on_drop() {
+    fn single_instance_lock_blocks_second_holder_with_runtime_hint() {
         let dir = std::env::temp_dir().join(format!(
             "glass-instance-lock-{}-{}",
             std::process::id(),
@@ -45,10 +51,29 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         let first = acquire_single_instance_lock(&dir).expect("first instance acquires lock");
-        assert!(
-            acquire_single_instance_lock(&dir).is_err(),
-            "second instance must be rejected while first lock is active"
-        );
+        let rt = RuntimeInfo {
+            schema_version: RUNTIME_SCHEMA_VERSION,
+            protocol_version: 1,
+            mode: RuntimeMode::Headless,
+            host_pid: std::process::id(),
+            engine_pid: std::process::id(),
+            generation: 1,
+            started_at_ms: now_epoch_ms(),
+            control_base_url: "http://127.0.0.1:50001/api/v1".into(),
+            ws_url: "ws://127.0.0.1:50001/api/v1/ws".into(),
+            proxy_host: "127.0.0.1".into(),
+            proxy_port: 8888,
+            system_proxy_managed: false,
+            access_mode: AgentAccessMode::Debug,
+            allow_cli_unredacted: true,
+            cli_token: Some("abc".into()),
+        };
+        write_runtime_atomic(&dir.join("runtime.json"), &rt).expect("write runtime");
+
+        let err = acquire_single_instance_lock(&dir).err().expect("second instance rejected");
+        assert!(err.to_string().contains("Headless Daemon"));
+        assert!(err.to_string().contains("glassproxy daemon stop"));
+
         drop(first);
         let second =
             acquire_single_instance_lock(&dir).expect("lock must release immediately on drop");

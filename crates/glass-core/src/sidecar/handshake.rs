@@ -15,6 +15,9 @@ pub struct SidecarHandshakeConfig {
     pub parent_pid: u32,
     pub session_token: String,
     pub host_token: String,
+    pub cli_token: String,
+    pub agent_access_mode: String,
+    pub allow_cli_unredacted: bool,
     pub data_dir: String,
     pub certs_dir: String,
     pub proxy_guard_state_path: String,
@@ -51,26 +54,58 @@ pub enum SidecarStdoutEvent {
     },
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct EngineHealthResponse {
     pub status: String,
     pub protocol_version: u32,
     pub mitmproxy_version: String,
+    #[serde(default)]
+    pub engine_pid: u32,
     pub session_id: String,
     pub recording: bool,
     pub proxy_host: String,
     pub proxy_port: u16,
+    #[serde(default)]
+    pub upstream_proxy: Option<String>,
+    #[serde(default)]
+    pub local_capture: bool,
+    #[serde(default)]
+    pub local_capture_filter: String,
     #[serde(default)]
     pub wireguard_enabled: bool,
     #[serde(default = "default_health_wg_port")]
     pub wireguard_port: u16,
     #[serde(default)]
     pub wireguard_restore_state: String,
+    #[serde(default)]
+    pub cert_portal_port: u16,
     pub flow_count: u64,
+    #[serde(default = "default_ssl_mode")]
+    pub ssl_mode: String,
+    #[serde(default)]
+    pub ephemeral_ssl_count: u64,
+    #[serde(default)]
+    pub ephemeral_rewrite_count: u64,
+    #[serde(default = "default_agent_access_mode")]
+    pub agent_access_mode: String,
+    #[serde(default = "default_true")]
+    pub allow_cli_unredacted: bool,
 }
 
 fn default_health_wg_port() -> u16 {
     51820
+}
+
+fn default_ssl_mode() -> String {
+    "allowlist".to_string()
+}
+
+fn default_agent_access_mode() -> String {
+    "debug".to_string()
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize)]

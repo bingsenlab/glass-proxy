@@ -1,7 +1,10 @@
+pub mod client;
 pub mod config;
+pub mod daemon;
 pub mod error;
 pub mod instance_lock;
 pub mod mobile;
 pub mod platform;
 pub mod proxy_guard;
+pub mod runtime;
 pub mod sidecar;
