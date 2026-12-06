@@ -1,0 +1,1416 @@
+use std::fs;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use clap::{Args, Subcommand, ValueEnum};
+use futures_util::StreamExt;
+use glass_core::client::{EngineClient, FlowListQuery, RedactionQuery};
+use glass_core::config::{AgentAccessMode, AppPaths, EngineLaunchOptions};
+use glass_core::daemon::{
+    run_headless_daemon, spawn_background_daemon, stop_background_daemon, DaemonStartOptions,
+};
+use glass_core::error::AppError;
+use glass_core::mobile::adb::{list_adb_devices_with_sync, AdbProxyGuard};
+use glass_core::mobile::ios_sim::list_ios_simulators;
+use glass_core::offline::OfflineStore;
+use glass_core::platform::{
+    default_cert_provider, default_proxy_provider, pem_cert_sha256_fingerprint,
+};
+use glass_core::proxy_guard::ProxyGuard;
+use glass_core::runtime::now_epoch_ms;
+use serde_json::{json, Value};
+use tokio_tungstenite::tungstenite::Message;
+
+use crate::diff::compute_flow_diff;
+use crate::duration::parse_duration;
+use crate::output::{emit_json_ok, print_flows_table};
+use crate::skill::{install_skill, EMBEDDED_SKILL_MD};
+
+#[derive(Debug, Clone)]
+pub struct GlobalContext {
+    pub json: bool,
+    pub paths: AppPaths,
+    pub timeout: Duration,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Commands {
+    /// Inspect running GlassProxy instance status, active proxy, and agent access policy
+    Status,
+    /// Run read-only environment diagnostics (CA trust, VPN/TUN proxy conflicts, ADB, iOS Simulator, WireGuard)
+    Doctor,
+    /// Manage the headless GlassProxy daemon (no GUI)
+    Daemon {
+        #[command(subcommand)]
+        action: DaemonAction,
+    },
+    /// Inspect, search, tail, diff, and export captured network flows
+    Flows {
+        #[command(subcommand)]
+        action: FlowsAction,
+    },
+    /// Manage domain-targeted HTTPS decryption rules (ephemeral by default)
+    Ssl {
+        #[command(subcommand)]
+        action: SslAction,
+    },
+    /// Manage temporary in-memory Map Local / Map Remote mock rules
+    Mock {
+        #[command(subcommand)]
+        action: MockAction,
+    },
+    /// Replay a previously captured HTTP/HTTPS flow
+    Replay(ReplayArgs),
+    /// Send a custom HTTP/HTTPS request through GlassProxy
+    Compose(ComposeArgs),
+    /// List or create capture sessions
+    Sessions {
+        #[command(subcommand)]
+        action: SessionsAction,
+    },
+    /// Install or print the official GlassProxy Agent SKILL.md
+    Skill {
+        #[command(subcommand)]
+        action: SkillAction,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum CliAccessMode {
+    Off,
+    Read,
+    Debug,
+}
+
+impl From<CliAccessMode> for AgentAccessMode {
+    fn from(value: CliAccessMode) -> Self {
+        match value {
+            CliAccessMode::Off => Self::Off,
+            CliAccessMode::Read => Self::Read,
+            CliAccessMode::Debug => Self::Debug,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DaemonAction {
+    /// Start headless proxy daemon (detached background by default; pass --foreground for Ctrl+C mode)
+    Start(DaemonStartArgs),
+    /// Gracefully stop a running headless daemon (never terminates Desktop GUI)
+    Stop {
+        /// Maximum time to wait for graceful teardown (e.g. 10s)
+        #[arg(long, default_value = "10s")]
+        timeout: String,
+    },
+    /// Internal detached daemon entrypoint
+    #[command(name = "_run", hide = true)]
+    InternalRun {
+        #[command(flatten)]
+        args: DaemonStartArgs,
+        #[arg(long)]
+        ready_file: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct DaemonStartArgs {
+    /// HTTP/HTTPS proxy listen port (0 for ephemeral)
+    #[arg(long)]
+    pub port: Option<u16>,
+    /// Bind proxy on 0.0.0.0 for LAN devices
+    #[arg(long)]
+    pub lan: bool,
+    /// Optional upstream HTTP(S) proxy URL (e.g. http://127.0.0.1:6152)
+    #[arg(long)]
+    pub upstream: Option<String>,
+    /// Optional upstream proxy Basic auth (user:pass)
+    #[arg(long)]
+    pub upstream_auth: Option<String>,
+    /// Explicitly manage OS System Proxy via 5-layer crash-safe ProxyGuard (off by default)
+    #[arg(long)]
+    pub system_proxy: bool,
+    /// CLI/Agent access level for this daemon
+    #[arg(long, value_enum)]
+    pub access_mode: Option<CliAccessMode>,
+    /// Forbid `--no-redact` and `--reveal-header` on CLI requests
+    #[arg(long)]
+    pub forbid_unredacted: bool,
+    /// Run in foreground until Ctrl+C / SIGTERM instead of detaching
+    #[arg(long)]
+    pub foreground: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum FlowsAction {
+    /// List and search flows (lightweight summaries, redacted by default)
+    List(FlowsListArgs),
+    /// Inspect flow details, budgeted bodies, attachments, events, and optional Protobuf decoding
+    Get(FlowsGetArgs),
+    /// Stream live flow updates over WebSocket
+    Tail(FlowsTailArgs),
+    /// Compare status, timing, headers, and bodies between two flows
+    Diff(FlowsDiffArgs),
+    /// Export a captured flow as code snippet or HAR
+    Export(FlowsExportArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct FlowsListArgs {
+    /// Free-text FTS5 query or token filters (e.g. "host:api.example.com status:error timeout")
+    pub query: Option<String>,
+    #[arg(long)]
+    pub host: Option<String>,
+    #[arg(long)]
+    pub method: Option<String>,
+    #[arg(long)]
+    pub status: Option<String>,
+    #[arg(long)]
+    pub protocol: Option<String>,
+    #[arg(long)]
+    pub client: Option<String>,
+    /// Filter flows started within recent window (e.g. 5m, 1h, 30s)
+    #[arg(long)]
+    pub since: Option<String>,
+    #[arg(long)]
+    pub session: Option<String>,
+    #[arg(long, default_value_t = 30)]
+    pub limit: usize,
+    #[arg(long)]
+    pub cursor: Option<i64>,
+    /// Return unredacted URLs (requires allow_cli_unredacted=true when attached)
+    #[arg(long)]
+    pub no_redact: bool,
+    /// Read historical captures directly from local SQLite when GlassProxy is not running
+    #[arg(long)]
+    pub offline: bool,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum BodySideArg {
+    None,
+    Req,
+    Res,
+    Both,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum DecodeArg {
+    Auto,
+    Protobuf,
+    Raw,
+}
+
+#[derive(Debug, Args)]
+pub struct FlowsGetArgs {
+    pub flow_id: String,
+    #[arg(long, value_enum, default_value_t = BodySideArg::Both)]
+    pub body: BodySideArg,
+    #[arg(long, default_value_t = 16384)]
+    pub max_bytes: usize,
+    #[arg(long, default_value_t = 0)]
+    pub offset: usize,
+    #[arg(long, value_enum, default_value_t = DecodeArg::Auto)]
+    pub decode: DecodeArg,
+    #[arg(long, default_value_t = 50)]
+    pub events_limit: usize,
+    #[arg(long)]
+    pub no_redact: bool,
+    #[arg(long = "reveal-header")]
+    pub reveal_headers: Vec<String>,
+    #[arg(long)]
+    pub offline: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct FlowsTailArgs {
+    /// Substring filter against flow URL/host/path
+    pub query: Option<String>,
+    #[arg(long)]
+    pub host: Option<String>,
+    #[arg(long)]
+    pub method: Option<String>,
+    #[arg(long)]
+    pub status: Option<String>,
+    /// Stop automatically after emitting N matching flow updates
+    #[arg(long)]
+    pub count: Option<usize>,
+    /// Stop automatically after duration (e.g. 15s, 1m)
+    #[arg(long)]
+    pub timeout: Option<String>,
+    /// Emit one compact JSON object per line
+    #[arg(long)]
+    pub jsonl: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct FlowsDiffArgs {
+    pub flow_id_a: String,
+    pub flow_id_b: String,
+    #[arg(long)]
+    pub no_redact: bool,
+    #[arg(long)]
+    pub offline: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct FlowsExportArgs {
+    pub flow_id: String,
+    /// Output format: curl, fetch, axios, python, dio, go, httpie, har
+    #[arg(long, default_value = "curl")]
+    pub format: String,
+    #[arg(long)]
+    pub no_redact: bool,
+    #[arg(long = "reveal-header")]
+    pub reveal_headers: Vec<String>,
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SslAction {
+    /// List current SSL decryption mode, persisted rules, and ephemeral overrides
+    List,
+    /// Enable HTTPS decryption for a domain (ephemeral in-memory by default)
+    Enable {
+        domain: String,
+        /// Persist into ssl_rules.json instead of temporary memory overlay
+        #[arg(long)]
+        persist: bool,
+        /// Generate wildcard pattern (e.g. *.example.com)
+        #[arg(long)]
+        wildcard: bool,
+    },
+    /// Disable HTTPS decryption for a domain (ephemeral in-memory by default)
+    Disable {
+        domain: String,
+        #[arg(long)]
+        persist: bool,
+        #[arg(long)]
+        wildcard: bool,
+    },
+    /// Clear all temporary in-memory SSL domain overrides
+    ClearEphemeral,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum MockAction {
+    /// List active temporary mocks (pass --all to include persisted rules read-only)
+    List {
+        #[arg(long)]
+        all: bool,
+    },
+    /// Add a temporary in-memory Map Local or Map Remote rule
+    Add(MockAddArgs),
+    /// Remove a temporary mock rule by ID
+    Remove { rule_id: String },
+    /// Clear all temporary mock rules
+    Clear,
+}
+
+#[derive(Debug, Args)]
+pub struct MockAddArgs {
+    /// URL/host/path glob or regex pattern (e.g. https://api.example.com/v1/orders*)
+    #[arg(long = "match")]
+    pub url_pattern: String,
+    #[arg(long)]
+    pub regex: bool,
+    #[arg(long = "method")]
+    pub methods: Vec<String>,
+    #[arg(long, default_value_t = 200)]
+    pub status: u16,
+    #[arg(long, default_value = "application/json; charset=utf-8")]
+    pub content_type: String,
+    /// Extra response header in "Name: Value" format (repeatable)
+    #[arg(long = "header")]
+    pub headers: Vec<String>,
+    /// Inline Map Local response body text
+    #[arg(long)]
+    pub body: Option<String>,
+    /// Local file path for Map Local response body
+    #[arg(long)]
+    pub body_file: Option<PathBuf>,
+    /// Target URL for Map Remote instead of Map Local
+    #[arg(long)]
+    pub map_remote: Option<String>,
+    /// Optional auto-expiry duration (e.g. 15m, 1h)
+    #[arg(long)]
+    pub ttl: Option<String>,
+    #[arg(long)]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct ReplayArgs {
+    pub flow_id: String,
+    /// Explicitly confirm replaying mutating HTTP methods (POST/PUT/PATCH/DELETE)
+    #[arg(long)]
+    pub allow_mutating: bool,
+    #[arg(long, default_value_t = 16384)]
+    pub max_bytes: usize,
+    #[arg(long)]
+    pub no_redact: bool,
+    #[arg(long = "reveal-header")]
+    pub reveal_headers: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct ComposeArgs {
+    pub method: String,
+    pub url: String,
+    #[arg(long = "header")]
+    pub headers: Vec<String>,
+    #[arg(long)]
+    pub body: Option<String>,
+    #[arg(long)]
+    pub body_file: Option<PathBuf>,
+    #[arg(long)]
+    pub follow_redirects: bool,
+    #[arg(long)]
+    pub insecure: bool,
+    /// Explicitly confirm sending mutating HTTP methods (POST/PUT/PATCH/DELETE)
+    #[arg(long)]
+    pub allow_mutating: bool,
+    #[arg(long, default_value_t = 16384)]
+    pub max_bytes: usize,
+    #[arg(long)]
+    pub no_redact: bool,
+    #[arg(long = "reveal-header")]
+    pub reveal_headers: Vec<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SessionsAction {
+    List {
+        #[arg(long)]
+        offline: bool,
+    },
+    New {
+        name: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SkillAction {
+    /// Install bundled GlassProxy SKILL.md offline to local Coding Agent skill directories
+    Install {
+        /// Target agent directory: agents, claude, cursor, codex, or all
+        #[arg(long, default_value = "agents")]
+        target: String,
+        /// Install into a custom directory instead of default agent locations
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Overwrite existing SKILL.md if modified
+        #[arg(long)]
+        force: bool,
+    },
+    /// Print the bundled SKILL.md to stdout
+    Show,
+}
+
+fn parse_header_args(raw: &[String]) -> Result<Vec<[String; 2]>, AppError> {
+    let mut out = Vec::with_capacity(raw.len());
+    for item in raw {
+        let Some((k, v)) = item.split_once(':') else {
+            return Err(AppError::coded(
+                "INVALID_ARGUMENTS",
+                format!("Invalid header '{item}'. Expected 'Name: Value' format."),
+                None,
+            ));
+        };
+        let key = k.trim();
+        if key.is_empty() {
+            return Err(AppError::coded(
+                "INVALID_ARGUMENTS",
+                format!("Header name cannot be empty in '{item}'."),
+                None,
+            ));
+        }
+        out.push([key.to_string(), v.trim().to_string()]);
+    }
+    Ok(out)
+}
+
+fn normalize_export_format(raw: &str) -> Result<&'static str, AppError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "curl" => Ok("curl"),
+        "fetch" => Ok("fetch"),
+        "axios" => Ok("axios"),
+        "python" | "python_requests" | "requests" => Ok("python_requests"),
+        "dio" | "dart" | "dart_dio" => Ok("dart_dio"),
+        "go" | "go_http" => Ok("go_http"),
+        "httpie" => Ok("httpie"),
+        "har" => Ok("har"),
+        other => Err(AppError::coded(
+            "INVALID_ARGUMENTS",
+            format!(
+                "Unsupported export format '{other}'. Supported: curl, fetch, axios, python, dio, go, httpie, har."
+            ),
+            None,
+        )),
+    }
+}
+
+fn build_redaction_query(no_redact: bool, reveal_headers: &[String]) -> RedactionQuery {
+    RedactionQuery {
+        redact: if no_redact { Some(false) } else { Some(true) },
+        reveal_headers: reveal_headers.to_vec(),
+    }
+}
+
+fn probe_adb_readonly(passive: bool) -> glass_core::mobile::AdbDeviceList {
+    // Use a non-existent dummy state file so read-only diagnostics never mutate adb_guard_state.json
+    // or trigger unsolicited device restores.
+    let dummy_path = std::env::temp_dir().join(format!(
+        "glassproxy-readonly-adb-{}-{}.json",
+        std::process::id(),
+        now_epoch_ms()
+    ));
+    let guard = AdbProxyGuard::new(dummy_path);
+    list_adb_devices_with_sync(&guard, None, passive)
+}
+
+fn is_cli_in_path() -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    #[cfg(windows)]
+    let name = "glassproxy.exe";
+    #[cfg(not(windows))]
+    let name = "glassproxy";
+    std::env::split_paths(&path_var).any(|dir| dir.join(name).is_file())
+}
+
+pub async fn dispatch(ctx: GlobalContext, cmd: Commands) -> Result<(), AppError> {
+    match cmd {
+        Commands::Status => cmd_status(&ctx).await,
+        Commands::Doctor => cmd_doctor(&ctx).await,
+        Commands::Daemon { action } => cmd_daemon(&ctx, action).await,
+        Commands::Flows { action } => cmd_flows(&ctx, action).await,
+        Commands::Ssl { action } => cmd_ssl(&ctx, action).await,
+        Commands::Mock { action } => cmd_mock(&ctx, action).await,
+        Commands::Replay(args) => cmd_replay(&ctx, args).await,
+        Commands::Compose(args) => cmd_compose(&ctx, args).await,
+        Commands::Sessions { action } => cmd_sessions(&ctx, action).await,
+        Commands::Skill { action } => cmd_skill(&ctx, action),
+    }
+}
+
+async fn cmd_status(ctx: &GlobalContext) -> Result<(), AppError> {
+    let rt_inspect = EngineClient::inspect_runtime_file(&ctx.paths)?;
+    let adb = tokio::task::spawn_blocking(|| probe_adb_readonly(true))
+        .await
+        .ok();
+    let adb_connected = adb
+        .as_ref()
+        .map(|list| list.devices.iter().filter(|d| d.state == "device").count())
+        .unwrap_or(0);
+
+    match rt_inspect {
+        None => {
+            let data = json!({
+                "running": false,
+                "mode": "stopped",
+                "data_dir": ctx.paths.root_dir.to_string_lossy(),
+                "mobile": { "adb_connected_devices": adb_connected },
+            });
+            if ctx.json {
+                emit_json_ok("stopped", None, data);
+            } else {
+                println!("GlassProxy: stopped");
+                println!("Data dir:   {}", ctx.paths.root_dir.display());
+                println!("Hint:       Launch GlassProxy.app, run `glassproxy daemon start`, or pass `--offline`.");
+            }
+            Ok(())
+        }
+        Some((info, false)) => {
+            let data = json!({
+                "running": false,
+                "mode": "stale",
+                "stale_host_pid": info.host_pid,
+                "stale_engine_pid": info.engine_pid,
+                "data_dir": ctx.paths.root_dir.to_string_lossy(),
+            });
+            if ctx.json {
+                emit_json_ok("stopped", None, data);
+            } else {
+                println!(
+                    "GlassProxy: stopped (stale runtime.json from PID {})",
+                    info.host_pid
+                );
+            }
+            Ok(())
+        }
+        Some((info, true)) => {
+            let health = match EngineClient::attach(&ctx.paths, ctx.timeout).await {
+                Ok(client) => client.health().await.ok(),
+                Err(_) => None,
+            };
+            let data = json!({
+                "running": true,
+                "mode": info.mode.as_str(),
+                "host_pid": info.host_pid,
+                "engine_pid": info.engine_pid,
+                "proxy": format!("{}:{}", info.proxy_host, info.proxy_port),
+                "proxy_host": info.proxy_host,
+                "proxy_port": info.proxy_port,
+                "system_proxy_managed": info.system_proxy_managed,
+                "access_mode": info.access_mode.as_str(),
+                "allow_cli_unredacted": info.allow_cli_unredacted,
+                "data_dir": ctx.paths.root_dir.to_string_lossy(),
+                "health": health,
+                "mobile": {
+                    "adb_connected_devices": adb_connected,
+                    "wireguard_enabled": health.as_ref().map(|h| h.wireguard_enabled).unwrap_or(false),
+                    "wireguard_port": health.as_ref().map(|h| h.wireguard_port).unwrap_or(51820),
+                },
+            });
+            if ctx.json {
+                emit_json_ok(info.mode.as_str(), None, data);
+            } else {
+                println!(
+                    "GlassProxy: running ({}, host PID {}, engine PID {})",
+                    info.mode.display_name(),
+                    info.host_pid,
+                    info.engine_pid
+                );
+                println!("Proxy:      {}:{}", info.proxy_host, info.proxy_port);
+                println!(
+                    "CLI Access: {} (allow unredacted: {})",
+                    info.access_mode.as_str(),
+                    info.allow_cli_unredacted
+                );
+                if let Some(ref h) = health {
+                    println!(
+                        "Session:    {} (recording: {}, flows: {})",
+                        h.session_id, h.recording, h.flow_count
+                    );
+                    println!(
+                        "Rules:      SSL mode={}, ephemeral SSL={}, ephemeral mocks={}",
+                        h.ssl_mode, h.ephemeral_ssl_count, h.ephemeral_rewrite_count
+                    );
+                    println!(
+                        "Mobile:     ADB devices={}, WireGuard={}",
+                        adb_connected,
+                        if h.wireguard_enabled {
+                            format!("on (UDP :{})", h.wireguard_port)
+                        } else {
+                            "off".to_string()
+                        }
+                    );
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn cmd_doctor(ctx: &GlobalContext) -> Result<(), AppError> {
+    let paths = ctx.paths.clone();
+    let opts = EngineLaunchOptions::load_or_default(&paths.settings_path);
+    let rt = EngineClient::inspect_runtime_file(&paths)?;
+    let proxy_port = rt
+        .as_ref()
+        .filter(|(_, alive)| *alive)
+        .map(|(info, _)| info.proxy_port)
+        .unwrap_or(opts.proxy_port);
+
+    let health = match EngineClient::attach(&paths, ctx.timeout).await {
+        Ok(c) => c.health().await.ok(),
+        Err(_) => None,
+    };
+
+    let ca_path = paths.ca_cert_pem_path();
+    let proxy_guard_path = paths.proxy_guard_state_path.clone();
+
+    let (ca_exists, ca_trusted, ca_fingerprint, ca_platform, sys_proxy_status, adb_list, ios_sims) =
+        tokio::task::spawn_blocking(move || {
+            let cert_provider = default_cert_provider();
+            let exists = ca_path.exists();
+            let trusted = if exists {
+                cert_provider.is_root_cert_trusted(&ca_path).unwrap_or(false)
+            } else {
+                false
+            };
+            let fp = if exists {
+                pem_cert_sha256_fingerprint(&ca_path).ok()
+            } else {
+                None
+            };
+            let platform = cert_provider.platform_name();
+
+            let proxy_provider = default_proxy_provider();
+            let guard = ProxyGuard::new(proxy_guard_path, proxy_provider);
+            let sys_proxy = guard.status("127.0.0.1", proxy_port).ok();
+
+            let adb = probe_adb_readonly(false);
+            let ios = list_ios_simulators();
+            (exists, trusted, fp, platform, sys_proxy, adb, ios)
+        })
+        .await
+        .map_err(|e| AppError::Platform(format!("Doctor probe task failed: {e}")))?;
+
+    let cli_in_path = is_cli_in_path();
+    let mode_label = match &rt {
+        Some((info, true)) => info.mode.as_str(),
+        _ => "stopped",
+    };
+
+    let data = json!({
+        "runtime": {
+            "mode": mode_label,
+            "running": rt.as_ref().is_some_and(|(_, alive)| *alive),
+            "proxy_port": proxy_port,
+            "data_dir": paths.root_dir.to_string_lossy(),
+        },
+        "ca_cert": {
+            "exists": ca_exists,
+            "trusted": ca_trusted,
+            "cert_path": paths.ca_cert_pem_path().to_string_lossy(),
+            "fingerprint_sha256": ca_fingerprint,
+            "platform": ca_platform,
+        },
+        "system_proxy": sys_proxy_status,
+        "cli": {
+            "version": env!("CARGO_PKG_VERSION"),
+            "in_path": cli_in_path,
+            "executable": std::env::current_exe().ok().map(|p| p.to_string_lossy().to_string()),
+        },
+        "mobile": {
+            "adb": adb_list,
+            "ios_simulators": ios_sims,
+            "wireguard": {
+                "enabled": health.as_ref().map(|h| h.wireguard_enabled).unwrap_or(false),
+                "port": health.as_ref().map(|h| h.wireguard_port).unwrap_or(opts.wireguard_port),
+            }
+        }
+    });
+
+    if ctx.json {
+        emit_json_ok(mode_label, None, data);
+    } else {
+        println!("GlassProxy Doctor");
+        println!("  Runtime:      {mode_label} (proxy port {proxy_port})");
+        println!("  Root CA:      exists={ca_exists}, trusted={ca_trusted}");
+        if let Some(ref sp) = sys_proxy_status {
+            println!("  System Proxy: enabled={}", sp.enabled);
+            if let Some(ref diag) = sp.diagnostic {
+                if let Some(ref sum) = diag.summary {
+                    println!("  Proxy Diag:   {sum}");
+                }
+            }
+        }
+        println!("  CLI in PATH:  {cli_in_path}");
+        println!(
+            "  Android ADB:  available={}, devices={}",
+            adb_list.available,
+            adb_list.devices.len()
+        );
+        println!(
+            "  iOS Sims:     supported={}, devices={} (booted={})",
+            ios_sims.supported,
+            ios_sims.devices.len(),
+            ios_sims.devices.iter().filter(|d| d.is_booted).count()
+        );
+    }
+    Ok(())
+}
+
+async fn cmd_daemon(ctx: &GlobalContext, action: DaemonAction) -> Result<(), AppError> {
+    match action {
+        DaemonAction::Start(args) => {
+            let daemon_opts = DaemonStartOptions {
+                proxy_port: args.port,
+                listen_lan: if args.lan { Some(true) } else { None },
+                upstream_proxy: args.upstream,
+                upstream_auth: args.upstream_auth,
+                system_proxy: args.system_proxy,
+                access_mode: args.access_mode.map(Into::into),
+                allow_cli_unredacted: if args.forbid_unredacted {
+                    Some(false)
+                } else {
+                    None
+                },
+            };
+            if args.foreground {
+                run_headless_daemon(ctx.paths.clone(), daemon_opts, None).await?;
+                return Ok(());
+            }
+            let exe = std::env::current_exe()?;
+            let runtime = spawn_background_daemon(
+                &exe,
+                &ctx.paths,
+                &daemon_opts,
+                Duration::from_secs(20),
+            )?;
+            let data = json!({
+                "started": true,
+                "mode": runtime.mode.as_str(),
+                "host_pid": runtime.host_pid,
+                "engine_pid": runtime.engine_pid,
+                "proxy": format!("{}:{}", runtime.proxy_host, runtime.proxy_port),
+                "proxy_host": runtime.proxy_host,
+                "proxy_port": runtime.proxy_port,
+                "system_proxy_managed": runtime.system_proxy_managed,
+                "access_mode": runtime.access_mode.as_str(),
+            });
+            if ctx.json {
+                emit_json_ok("headless", None, data);
+            } else {
+                println!(
+                    "Started GlassProxy headless daemon (PID {}, proxy {}:{}, system_proxy={}).",
+                    runtime.host_pid,
+                    runtime.proxy_host,
+                    runtime.proxy_port,
+                    runtime.system_proxy_managed
+                );
+            }
+            Ok(())
+        }
+        DaemonAction::Stop { timeout } => {
+            let wait = parse_duration(&timeout)
+                .map_err(|m| AppError::coded("INVALID_ARGUMENTS", m, None))?;
+            let stopped = stop_background_daemon(&ctx.paths, wait)?;
+            let data = json!({
+                "stopped": true,
+                "host_pid": stopped.host_pid,
+                "engine_pid": stopped.engine_pid,
+                "proxy_port": stopped.proxy_port,
+            });
+            if ctx.json {
+                emit_json_ok("stopped", None, data);
+            } else {
+                println!("Stopped GlassProxy headless daemon (PID {}).", stopped.host_pid);
+            }
+            Ok(())
+        }
+        DaemonAction::InternalRun { args, ready_file } => {
+            let daemon_opts = DaemonStartOptions {
+                proxy_port: args.port,
+                listen_lan: if args.lan { Some(true) } else { None },
+                upstream_proxy: args.upstream,
+                upstream_auth: args.upstream_auth,
+                system_proxy: args.system_proxy,
+                access_mode: args.access_mode.map(Into::into),
+                allow_cli_unredacted: if args.forbid_unredacted {
+                    Some(false)
+                } else {
+                    None
+                },
+            };
+            run_headless_daemon(ctx.paths.clone(), daemon_opts, ready_file.as_deref()).await?;
+            Ok(())
+        }
+    }
+}
+
+async fn cmd_flows(ctx: &GlobalContext, action: FlowsAction) -> Result<(), AppError> {
+    match action {
+        FlowsAction::List(args) => {
+            let since_ms = if let Some(ref raw) = args.since {
+                let dur = parse_duration(raw)
+                    .map_err(|m| AppError::coded("INVALID_ARGUMENTS", m, None))?;
+                let cutoff = now_epoch_ms().saturating_sub(dur.as_millis() as u64);
+                Some(cutoff as i64)
+            } else {
+                None
+            };
+            let query = FlowListQuery {
+                q: args.query,
+                host: args.host,
+                client_ip: args.client,
+                protocol: args.protocol,
+                status_group: args.status,
+                method: args.method,
+                since_ms,
+                session_id: args.session,
+                limit: Some(args.limit),
+                cursor_seq: args.cursor,
+                redact: Some(!args.no_redact),
+            };
+            let (mode, data) = if args.offline {
+                let store = OfflineStore::open(&ctx.paths)?;
+                ("offline".to_string(), store.list_flows(&query)?)
+            } else {
+                let client = EngineClient::attach(&ctx.paths, ctx.timeout).await?;
+                let mode = client.runtime().mode.as_str().to_string();
+                (mode, client.list_flows(&query).await?)
+            };
+            if ctx.json {
+                emit_json_ok(&mode, Some(!args.no_redact), data);
+            } else {
+                print_flows_table(&data);
+            }
+            Ok(())
+        }
+        FlowsAction::Get(args) => {
+            let redaction = build_redaction_query(args.no_redact, &args.reveal_headers);
+            let want_req = matches!(args.body, BodySideArg::Req | BodySideArg::Both);
+            let want_res = matches!(args.body, BodySideArg::Res | BodySideArg::Both);
+
+            let (mode, data) = if args.offline {
+                let store = OfflineStore::open(&ctx.paths)?;
+                let detail = store.get_flow_detail(&args.flow_id, !args.no_redact, &args.reveal_headers)?;
+                let req_body = if want_req {
+                    store.get_flow_body(&args.flow_id, "request", args.offset, args.max_bytes, !args.no_redact)?
+                } else {
+                    None
+                };
+                let res_body = if want_res {
+                    store.get_flow_body(&args.flow_id, "response", args.offset, args.max_bytes, !args.no_redact)?
+                } else {
+                    None
+                };
+                let events = if detail.get("event_count").and_then(|v| v.as_i64()).unwrap_or(0) > 0 {
+                    Some(store.get_flow_events(&args.flow_id, args.events_limit)?)
+                } else {
+                    None
+                };
+                (
+                    "offline".to_string(),
+                    json!({
+                        "flow": detail,
+                        "request_body": req_body,
+                        "response_body": res_body,
+                        "events": events,
+                    }),
+                )
+            } else {
+                let client = EngineClient::attach(&ctx.paths, ctx.timeout).await?;
+                let mode = client.runtime().mode.as_str().to_string();
+                let detail = client.get_flow_detail(&args.flow_id, &redaction).await?;
+
+                let req_body = if want_req {
+                    client
+                        .get_flow_body(&args.flow_id, "request", "text", args.offset, args.max_bytes, &redaction)
+                        .await
+                        .ok()
+                } else {
+                    None
+                };
+                let res_body = if want_res {
+                    client
+                        .get_flow_body(&args.flow_id, "response", "text", args.offset, args.max_bytes, &redaction)
+                        .await
+                        .ok()
+                } else {
+                    None
+                };
+                let events = if detail.get("event_count").and_then(|v| v.as_i64()).unwrap_or(0) > 0 {
+                    client.get_flow_events(&args.flow_id, 0, args.events_limit).await.ok()
+                } else {
+                    None
+                };
+
+                let req_ct = detail
+                    .get("req_content_type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let res_ct = detail
+                    .get("res_content_type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+
+                let req_attachments = if req_ct.contains("multipart/form-data") {
+                    client.get_flow_attachments(&args.flow_id, "request").await.ok()
+                } else {
+                    None
+                };
+                let want_proto_req = matches!(args.decode, DecodeArg::Protobuf)
+                    || (matches!(args.decode, DecodeArg::Auto)
+                        && (req_ct.contains("protobuf") || req_ct.contains("grpc")));
+                let want_proto_res = matches!(args.decode, DecodeArg::Protobuf)
+                    || (matches!(args.decode, DecodeArg::Auto)
+                        && (res_ct.contains("protobuf") || res_ct.contains("grpc")));
+
+                let protobuf_req = if want_proto_req {
+                    client.decode_protobuf(&args.flow_id, "request").await.ok()
+                } else {
+                    None
+                };
+                let protobuf_res = if want_proto_res {
+                    client.decode_protobuf(&args.flow_id, "response").await.ok()
+                } else {
+                    None
+                };
+
+                (
+                    mode,
+                    json!({
+                        "flow": detail,
+                        "request_body": req_body,
+                        "response_body": res_body,
+                        "request_attachments": req_attachments,
+                        "events": events,
+                        "protobuf": {
+                            "request": protobuf_req,
+                            "response": protobuf_res,
+                        }
+                    }),
+                )
+            };
+
+            if ctx.json {
+                emit_json_ok(&mode, Some(!args.no_redact), data);
+            } else {
+                let flow = &data["flow"];
+                println!(
+                    "{} {} -> {} ({}ms)",
+                    flow["method"].as_str().unwrap_or("-"),
+                    flow["url"].as_str().unwrap_or("-"),
+                    flow["status_code"]
+                        .as_i64()
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| "-".into()),
+                    flow["duration_ms"]
+                        .as_i64()
+                        .map(|d| d.to_string())
+                        .unwrap_or_else(|| "-".into()),
+                );
+                if let Some(text) = data["response_body"]["content"].as_str() {
+                    println!("--- Response Body ---\n{text}");
+                }
+            }
+            Ok(())
+        }
+        FlowsAction::Tail(args) => cmd_flows_tail(ctx, args).await,
+        FlowsAction::Diff(args) => {
+            let redaction = build_redaction_query(args.no_redact, &[]);
+            let (mode, diff_val) = if args.offline {
+                let store = OfflineStore::open(&ctx.paths)?;
+                let da = store.get_flow_detail(&args.flow_id_a, !args.no_redact, &[])?;
+                let db = store.get_flow_detail(&args.flow_id_b, !args.no_redact, &[])?;
+                let rqa = store.get_flow_body(&args.flow_id_a, "request", 0, 65536, !args.no_redact)?;
+                let rqb = store.get_flow_body(&args.flow_id_b, "request", 0, 65536, !args.no_redact)?;
+                let rsa = store.get_flow_body(&args.flow_id_a, "response", 0, 65536, !args.no_redact)?;
+                let rsb = store.get_flow_body(&args.flow_id_b, "response", 0, 65536, !args.no_redact)?;
+                (
+                    "offline".to_string(),
+                    compute_flow_diff(&da, rqa.as_ref(), rsa.as_ref(), &db, rqb.as_ref(), rsb.as_ref()),
+                )
+            } else {
+                let client = EngineClient::attach(&ctx.paths, ctx.timeout).await?;
+                let mode = client.runtime().mode.as_str().to_string();
+                let da = client.get_flow_detail(&args.flow_id_a, &redaction).await?;
+                let db = client.get_flow_detail(&args.flow_id_b, &redaction).await?;
+                let rqa = client
+                    .get_flow_body(&args.flow_id_a, "request", "text", 0, 65536, &redaction)
+                    .await
+                    .ok();
+                let rqb = client
+                    .get_flow_body(&args.flow_id_b, "request", "text", 0, 65536, &redaction)
+                    .await
+                    .ok();
+                let rsa = client
+                    .get_flow_body(&args.flow_id_a, "response", "text", 0, 65536, &redaction)
+                    .await
+                    .ok();
+                let rsb = client
+                    .get_flow_body(&args.flow_id_b, "response", "text", 0, 65536, &redaction)
+                    .await
+                    .ok();
+                (
+                    mode,
+                    compute_flow_diff(&da, rqa.as_ref(), rsa.as_ref(), &db, rqb.as_ref(), rsb.as_ref()),
+                )
+            };
+            if ctx.json {
+                emit_json_ok(&mode, Some(!args.no_redact), diff_val);
+            } else {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&diff_val).unwrap_or_default()
+                );
+            }
+            Ok(())
+        }
+        FlowsAction::Export(args) => {
+            let fmt = normalize_export_format(&args.format)?;
+            let client = EngineClient::attach(&ctx.paths, ctx.timeout).await?;
+            let mode = client.runtime().mode.as_str().to_string();
+            let redaction = build_redaction_query(args.no_redact, &args.reveal_headers);
+
+            let (content, data) = if fmt == "har" {
+                let detail = client.get_flow_detail(&args.flow_id, &redaction).await?;
+                let sid = detail
+                    .get("session_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                let har_text = client
+                    .export_har(sid, std::slice::from_ref(&args.flow_id), Some(!args.no_redact))
+                    .await?;
+                let payload = json!({
+                    "flow_id": args.flow_id,
+                    "format": "har",
+                    "redacted": !args.no_redact,
+                    "content": har_text,
+                });
+                (har_text, payload)
+            } else {
+                let res = client.export_code(&args.flow_id, fmt, &redaction).await?;
+                let code = res
+                    .get("code")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                (code, res)
+            };
+
+            if let Some(ref out_path) = args.out {
+                fs::write(out_path, &content)?;
+            }
+            if ctx.json {
+                emit_json_ok(&mode, Some(!args.no_redact), data);
+            } else if let Some(ref out_path) = args.out {
+                println!("Exported {} to {}", fmt, out_path.display());
+            } else {
+                println!("{content}");
+            }
+            Ok(())
+        }
+    }
+}
+
+fn matches_tail_filter(item: &Value, args: &FlowsTailArgs) -> bool {
+    if let Some(ref host_f) = args.host {
+        let host = item.get("host").and_then(|v| v.as_str()).unwrap_or("");
+        if !host.to_ascii_lowercase().contains(&host_f.to_ascii_lowercase()) {
+            return false;
+        }
+    }
+    if let Some(ref method_f) = args.method {
+        let method = item.get("method").and_then(|v| v.as_str()).unwrap_or("");
+        if !method.eq_ignore_ascii_case(method_f) {
+            return false;
+        }
+    }
+    if let Some(ref status_f) = args.status {
+        let low = status_f.to_ascii_lowercase();
+        let code = item.get("status_code").and_then(|v| v.as_i64());
+        let state = item.get("state").and_then(|v| v.as_str()).unwrap_or("");
+        let tls_err = item.get("tls_error_category").and_then(|v| v.as_str());
+        let ok = match low.as_str() {
+            "error" => state == "error" || tls_err.is_some() || code.is_some_and(|c| c >= 500),
+            "2xx" => code.is_some_and(|c| (200..300).contains(&c)),
+            "3xx" => code.is_some_and(|c| (300..400).contains(&c)),
+            "4xx" => code.is_some_and(|c| (400..500).contains(&c)),
+            "5xx" => code.is_some_and(|c| (500..600).contains(&c)),
+            _ => low.parse::<i64>().ok().is_some_and(|n| code == Some(n)),
+        };
+        if !ok {
+            return false;
+        }
+    }
+    if let Some(ref q) = args.query {
+        let needle = q.to_ascii_lowercase();
+        let url = item.get("url").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
+        if !url.contains(&needle) {
+            return false;
+        }
+    }
+    true
+}
+
+async fn cmd_flows_tail(ctx: &GlobalContext, args: FlowsTailArgs) -> Result<(), AppError> {
+    let client = EngineClient::attach(&ctx.paths, ctx.timeout).await?;
+    let mut ws = client.connect_ws_tail().await?;
+    let max_dur = match &args.timeout {
+        Some(raw) => Some(
+            parse_duration(raw).map_err(|m| AppError::coded("INVALID_ARGUMENTS", m, None))?,
+        ),
+        None => None,
+    };
+    let deadline = max_dur.map(|d| Instant::now() + d);
+    let mut emitted = 0usize;
+
+    loop {
+        let next_msg = if let Some(dl) = deadline {
+            let rem = dl.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(rem, ws.next()).await {
+                Ok(Some(msg)) => msg,
+                Ok(None) | Err(_) => break,
+            }
+        } else {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => break,
+                item = ws.next() => match item {
+                    Some(msg) => msg,
+                    None => break,
+                }
+            }
+        };
+
+        let msg = match next_msg {
+            Ok(m) => m,
+            Err(_) => break,
+        };
+        if let Message::Text(txt) = msg {
+            let Ok(parsed) = serde_json::from_str::<Value>(&txt) else {
+                continue;
+            };
+            if parsed.get("type").and_then(|v| v.as_str()) != Some("flow.batch") {
+                continue;
+            }
+            let Some(upserts) = parsed.get("upserts").and_then(|v| v.as_array()) else {
+                continue;
+            };
+            for item in upserts {
+                if !matches_tail_filter(item, &args) {
+                    continue;
+                }
+                if args.jsonl || ctx.json {
+                    println!("{}", serde_json::to_string(item).unwrap_or_default());
+                } else {
+                    let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("-");
+                    let method = item.get("method").and_then(|v| v.as_str()).unwrap_or("-");
+                    let status = item
+                        .get("status_code")
+                        .and_then(|v| v.as_i64())
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "...".into());
+                    let url = item.get("url").and_then(|v| v.as_str()).unwrap_or("-");
+                    println!("{id:<18} {method:<7} {status:<6} {url}");
+                }
+                emitted += 1;
+                if args.count.is_some_and(|max_c| emitted >= max_c) {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_ssl(ctx: &GlobalContext, action: SslAction) -> Result<(), AppError> {
+    let client = EngineClient::attach(&ctx.paths, ctx.timeout).await?;
+    let mode = client.runtime().mode.as_str().to_string();
+    let data = match action {
+        SslAction::List => client.get_ssl_rules().await?,
+        SslAction::Enable {
+            domain,
+            persist,
+            wildcard,
+        } => {
+            client
+                .toggle_ssl_domain(&domain, true, wildcard, !persist)
+                .await?
+        }
+        SslAction::Disable {
+            domain,
+            persist,
+            wildcard,
+        } => {
+            client
+                .toggle_ssl_domain(&domain, false, wildcard, !persist)
+                .await?
+        }
+        SslAction::ClearEphemeral => client.clear_ephemeral_ssl().await?,
+    };
+    if ctx.json {
+        emit_json_ok(&mode, None, data);
+    } else {
+        println!("{}", serde_json::to_string_pretty(&data).unwrap_or_default());
+    }
+    Ok(())
+}
+
+async fn cmd_mock(ctx: &GlobalContext, action: MockAction) -> Result<(), AppError> {
+    let client = EngineClient::attach(&ctx.paths, ctx.timeout).await?;
+    let mode = client.runtime().mode.as_str().to_string();
+    let data = match action {
+        MockAction::List { all } => {
+            if all {
+                client.get_rewrite_rules().await?
+            } else {
+                client.list_ephemeral_mocks().await?
+            }
+        }
+        MockAction::Add(args) => {
+            let ttl_seconds = match &args.ttl {
+                Some(raw) => {
+                    let dur = parse_duration(raw)
+                        .map_err(|m| AppError::coded("INVALID_ARGUMENTS", m, None))?;
+                    Some(dur.as_secs().max(1))
+                }
+                None => None,
+            };
+            let payload = if let Some(ref target_url) = args.map_remote {
+                json!({
+                    "kind": "map_remote",
+                    "source": "agent",
+                    "ttl_seconds": ttl_seconds,
+                    "rule": {
+                        "name": args.name.unwrap_or_else(|| format!("Temp remote: {}", args.url_pattern)),
+                        "url_pattern": args.url_pattern,
+                        "target_url": target_url,
+                        "is_regex": args.regex,
+                        "methods": args.methods,
+                        "enabled": true,
+                    }
+                })
+            } else {
+                let headers = parse_header_args(&args.headers)?;
+                let (source_type, body_text, file_path) = if let Some(ref fp) = args.body_file {
+                    ("file", String::new(), fp.to_string_lossy().to_string())
+                } else {
+                    ("inline", args.body.unwrap_or_default(), String::new())
+                };
+                json!({
+                    "kind": "map_local",
+                    "source": "agent",
+                    "ttl_seconds": ttl_seconds,
+                    "rule": {
+                        "name": args.name.unwrap_or_else(|| format!("Temp mock: {}", args.url_pattern)),
+                        "url_pattern": args.url_pattern,
+                        "is_regex": args.regex,
+                        "methods": args.methods,
+                        "status_code": args.status,
+                        "content_type": args.content_type,
+                        "headers": headers,
+                        "source_type": source_type,
+                        "body_text": body_text,
+                        "file_path": file_path,
+                        "enabled": true,
+                    }
+                })
+            };
+            client.add_ephemeral_mock(payload).await?
+        }
+        MockAction::Remove { rule_id } => client.remove_ephemeral_mock(&rule_id).await?,
+        MockAction::Clear => client.clear_ephemeral_mocks().await?,
+    };
+    if ctx.json {
+        emit_json_ok(&mode, None, data);
+    } else {
+        println!("{}", serde_json::to_string_pretty(&data).unwrap_or_default());
+    }
+    Ok(())
+}
+
+async fn cmd_replay(ctx: &GlobalContext, args: ReplayArgs) -> Result<(), AppError> {
+    let client = EngineClient::attach(&ctx.paths, ctx.timeout).await?;
+    let mode = client.runtime().mode.as_str().to_string();
+    let redaction = build_redaction_query(args.no_redact, &args.reveal_headers);
+    let data = client
+        .replay_flow(&args.flow_id, args.allow_mutating, args.max_bytes, &redaction)
+        .await?;
+    if ctx.json {
+        emit_json_ok(&mode, Some(!args.no_redact), data);
+    } else {
+        println!(
+            "Replayed -> flow {} (HTTP {}, {}ms)",
+            data["flow_id"].as_str().unwrap_or("-"),
+            data["status_code"]
+                .as_i64()
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "-".into()),
+            data["duration_ms"].as_i64().unwrap_or(0)
+        );
+    }
+    Ok(())
+}
+
+async fn cmd_compose(ctx: &GlobalContext, args: ComposeArgs) -> Result<(), AppError> {
+    let client = EngineClient::attach(&ctx.paths, ctx.timeout).await?;
+    let mode = client.runtime().mode.as_str().to_string();
+    let redaction = build_redaction_query(args.no_redact, &args.reveal_headers);
+    let headers = parse_header_args(&args.headers)?;
+    let body_text = if let Some(ref fp) = args.body_file {
+        Some(fs::read_to_string(fp)?)
+    } else {
+        args.body
+    };
+    let payload = json!({
+        "method": args.method.to_ascii_uppercase(),
+        "url": args.url,
+        "headers": headers,
+        "body_text": body_text,
+        "follow_redirects": args.follow_redirects,
+        "insecure_ssl": args.insecure,
+        "allow_mutating": args.allow_mutating,
+        "max_bytes": args.max_bytes,
+    });
+    let data = client.compose_request(payload, &redaction).await?;
+    if ctx.json {
+        emit_json_ok(&mode, Some(!args.no_redact), data);
+    } else {
+        println!(
+            "{} -> flow {} (HTTP {}, {}ms)",
+            args.method.to_ascii_uppercase(),
+            data["flow_id"].as_str().unwrap_or("-"),
+            data["status_code"]
+                .as_i64()
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "-".into()),
+            data["duration_ms"].as_i64().unwrap_or(0)
+        );
+    }
+    Ok(())
+}
+
+async fn cmd_sessions(ctx: &GlobalContext, action: SessionsAction) -> Result<(), AppError> {
+    match action {
+        SessionsAction::List { offline } => {
+            let (mode, data) = if offline {
+                let store = OfflineStore::open(&ctx.paths)?;
+                ("offline".to_string(), store.list_sessions()?)
+            } else {
+                let client = EngineClient::attach(&ctx.paths, ctx.timeout).await?;
+                let mode = client.runtime().mode.as_str().to_string();
+                (mode, client.list_sessions().await?)
+            };
+            if ctx.json {
+                emit_json_ok(&mode, None, data);
+            } else {
+                println!("{}", serde_json::to_string_pretty(&data).unwrap_or_default());
+            }
+            Ok(())
+        }
+        SessionsAction::New { name } => {
+            let client = EngineClient::attach(&ctx.paths, ctx.timeout).await?;
+            let mode = client.runtime().mode.as_str().to_string();
+            let data = client.create_session(name.as_deref()).await?;
+            if ctx.json {
+                emit_json_ok(&mode, None, data);
+            } else {
+                println!(
+                    "Created active session: {}",
+                    data["active_session_id"].as_str().unwrap_or("-")
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+fn cmd_skill(ctx: &GlobalContext, action: SkillAction) -> Result<(), AppError> {
+    match action {
+        SkillAction::Show => {
+            print!("{EMBEDDED_SKILL_MD}");
+            Ok(())
+        }
+        SkillAction::Install { target, dir, force } => {
+            let data = install_skill(&target, dir.as_deref(), force)?;
+            if ctx.json {
+                emit_json_ok("local", None, data);
+            } else {
+                println!("Installed GlassProxy Agent SKILL.md:");
+                if let Some(items) = data["installed"].as_array() {
+                    for item in items {
+                        println!(
+                            "  - [{}] {} ({})",
+                            item["target"].as_str().unwrap_or("-"),
+                            item["path"].as_str().unwrap_or("-"),
+                            item["status"].as_str().unwrap_or("-")
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+}
