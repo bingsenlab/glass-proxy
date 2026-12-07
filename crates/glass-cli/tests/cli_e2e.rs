@@ -290,7 +290,7 @@ fn cli_full_e2e_daemon_attach_mock_ssl_replay_offline_and_skill() {
     drop(_gui_lock);
     let _ = std::fs::remove_file(tmp.join("runtime.json"));
 
-    // 7. Offline bundled SKILL installation
+    // 7. Offline bundled SKILL installation, status, and update
     let skill_dir = tmp.join("installed-skill");
     let (code, skill_res) = run_cli(
         &tmp,
@@ -298,4 +298,39 @@ fn cli_full_e2e_daemon_attach_mock_ssl_replay_offline_and_skill() {
     );
     assert_eq!(code, 0, "skill install failed: {skill_res}");
     assert!(skill_dir.join("SKILL.md").exists());
+    assert!(skill_dir.join(".glassproxy-skill.json").exists());
+
+    let (code, status_res) = run_cli(
+        &tmp,
+        &["skill", "status", "--dir", skill_dir.to_str().unwrap()],
+    );
+    assert_eq!(code, 0, "skill status failed: {status_res}");
+    assert_eq!(status_res["data"]["installed_count"], 1);
+    assert_eq!(status_res["data"]["targets"][0]["status"], "up_to_date");
+
+    // Simulate a locally modified skill and verify `skill update` protects it unless --force is passed
+    std::fs::write(skill_dir.join("SKILL.md"), "# customized locally\n").unwrap();
+    let (code, skipped_res) = run_cli(
+        &tmp,
+        &["skill", "update", "--dir", skill_dir.to_str().unwrap()],
+    );
+    assert_eq!(code, 0, "skill update (non-force) failed: {skipped_res}");
+    assert_eq!(skipped_res["data"]["skipped_count"], 1);
+    assert_eq!(
+        skipped_res["data"]["results"][0]["status"],
+        "skipped_modified"
+    );
+
+    let (code, forced_res) = run_cli(
+        &tmp,
+        &[
+            "skill",
+            "update",
+            "--dir",
+            skill_dir.to_str().unwrap(),
+            "--force",
+        ],
+    );
+    assert_eq!(code, 0, "skill update --force failed: {forced_res}");
+    assert_eq!(forced_res["data"]["updated_count"], 1);
 }

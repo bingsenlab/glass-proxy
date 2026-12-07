@@ -25,7 +25,9 @@ use tokio_tungstenite::tungstenite::Message;
 use crate::diff::compute_flow_diff;
 use crate::duration::parse_duration;
 use crate::output::{emit_json_ok, print_flows_table};
-use crate::skill::{install_skill, EMBEDDED_SKILL_MD};
+use crate::skill::{
+    doctor_skill_summary, install_skill, skill_status, update_skill, EMBEDDED_SKILL_MD,
+};
 
 #[derive(Debug, Clone)]
 pub struct GlobalContext {
@@ -69,7 +71,7 @@ pub enum Commands {
         #[command(subcommand)]
         action: SessionsAction,
     },
-    /// Install or print the official GlassProxy Agent SKILL.md
+    /// Install, inspect, update, or print the official GlassProxy Agent SKILL.md
     Skill {
         #[command(subcommand)]
         action: SkillAction,
@@ -398,7 +400,28 @@ pub enum SkillAction {
         /// Install into a custom directory instead of default agent locations
         #[arg(long)]
         dir: Option<PathBuf>,
-        /// Overwrite existing SKILL.md if modified
+        /// Overwrite existing SKILL.md if locally modified or unmanaged
+        #[arg(long)]
+        force: bool,
+    },
+    /// Inspect installed GlassProxy SKILL.md status and version drift across agent directories
+    Status {
+        /// Optional target agent directory: agents, claude, cursor, codex, or all (default: all)
+        #[arg(long)]
+        target: Option<String>,
+        /// Inspect a specific custom skill directory
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+    /// Update already-installed GlassProxy SKILL.md files to match the current CLI version
+    Update {
+        /// Optional target agent directory: agents, claude, cursor, codex, or all (default: all installed)
+        #[arg(long)]
+        target: Option<String>,
+        /// Update a specific custom skill directory
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Overwrite locally modified or unmanaged SKILL.md files
         #[arg(long)]
         force: bool,
     },
@@ -649,6 +672,7 @@ async fn cmd_doctor(ctx: &GlobalContext) -> Result<(), AppError> {
         .map_err(|e| AppError::Platform(format!("Doctor probe task failed: {e}")))?;
 
     let cli_in_path = is_cli_in_path();
+    let agent_skill = doctor_skill_summary();
     let mode_label = match &rt {
         Some((info, true)) => info.mode.as_str(),
         _ => "stopped",
@@ -674,6 +698,7 @@ async fn cmd_doctor(ctx: &GlobalContext) -> Result<(), AppError> {
             "in_path": cli_in_path,
             "executable": std::env::current_exe().ok().map(|p| p.to_string_lossy().to_string()),
         },
+        "agent_skill": agent_skill,
         "mobile": {
             "adb": adb_list,
             "ios_simulators": ios_sims,
@@ -699,6 +724,28 @@ async fn cmd_doctor(ctx: &GlobalContext) -> Result<(), AppError> {
             }
         }
         println!("  CLI in PATH:  {cli_in_path}");
+        let skill_installed = data["agent_skill"]["installed_count"].as_u64().unwrap_or(0);
+        let skill_outdated = data["agent_skill"]["outdated_count"].as_u64().unwrap_or(0);
+        let skill_modified = data["agent_skill"]["modified_count"].as_u64().unwrap_or(0);
+        if skill_installed == 0 {
+            println!("  Agent Skill:  not installed (run 'glassproxy skill install')");
+        } else if skill_outdated == 0 && skill_modified == 0 {
+            println!(
+                "  Agent Skill:  installed={skill_installed} (up to date, v{})",
+                env!("CARGO_PKG_VERSION")
+            );
+        } else {
+            println!(
+                "  Agent Skill:  installed={skill_installed}, outdated={skill_outdated}, modified={skill_modified}"
+            );
+            if let Some(warnings) = data["agent_skill"]["warnings"].as_array() {
+                for w in warnings {
+                    if let Some(msg) = w.as_str() {
+                        println!("  Skill Warn:   {msg}");
+                    }
+                }
+            }
+        }
         println!(
             "  Android ADB:  available={}, devices={}",
             adb_list.available,
@@ -1452,6 +1499,41 @@ fn cmd_skill(ctx: &GlobalContext, action: SkillAction) -> Result<(), AppError> {
             print!("{EMBEDDED_SKILL_MD}");
             Ok(())
         }
+        SkillAction::Status { target, dir } => {
+            let data = skill_status(target.as_deref(), dir.as_deref())?;
+            if ctx.json {
+                emit_json_ok("local", None, data);
+            } else {
+                println!(
+                    "GlassProxy Agent Skill Status (bundled v{}):",
+                    data["bundled_version"].as_str().unwrap_or("-")
+                );
+                if let Some(targets) = data["targets"].as_array() {
+                    for item in targets {
+                        let status = item["status"].as_str().unwrap_or("-");
+                        let ver = item["installed_version"]
+                            .as_str()
+                            .map(|v| format!(" v{v}"))
+                            .unwrap_or_default();
+                        println!(
+                            "  - [{}] {} ({}{})",
+                            item["target"].as_str().unwrap_or("-"),
+                            item["path"].as_str().unwrap_or("-"),
+                            status,
+                            ver
+                        );
+                    }
+                }
+                if let Some(warnings) = data["warnings"].as_array() {
+                    for w in warnings {
+                        if let Some(msg) = w.as_str() {
+                            println!("  ! {msg}");
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
         SkillAction::Install { target, dir, force } => {
             let data = install_skill(&target, dir.as_deref(), force)?;
             if ctx.json {
@@ -1466,6 +1548,40 @@ fn cmd_skill(ctx: &GlobalContext, action: SkillAction) -> Result<(), AppError> {
                             item["path"].as_str().unwrap_or("-"),
                             item["status"].as_str().unwrap_or("-")
                         );
+                    }
+                }
+            }
+            Ok(())
+        }
+        SkillAction::Update { target, dir, force } => {
+            let data = update_skill(target.as_deref(), dir.as_deref(), force)?;
+            if ctx.json {
+                emit_json_ok("local", None, data);
+            } else {
+                let items = data["results"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+                if items.is_empty() {
+                    println!(
+                        "No existing GlassProxy skill installations found. Run `glassproxy skill install` first."
+                    );
+                } else {
+                    println!(
+                        "Updated GlassProxy Agent SKILL.md (bundled v{}):",
+                        data["version"].as_str().unwrap_or("-")
+                    );
+                    for item in items {
+                        println!(
+                            "  - [{}] {} ({})",
+                            item["target"].as_str().unwrap_or("-"),
+                            item["path"].as_str().unwrap_or("-"),
+                            item["status"].as_str().unwrap_or("-")
+                        );
+                    }
+                    if let Some(warnings) = data["warnings"].as_array() {
+                        for w in warnings {
+                            if let Some(msg) = w.as_str() {
+                                println!("  ! {msg}");
+                            }
+                        }
                     }
                 }
             }

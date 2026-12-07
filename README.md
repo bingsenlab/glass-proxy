@@ -83,7 +83,7 @@ Verify download integrity against `SHA256SUMS.txt` attached to each release.
 - **Agent-Native CLI, Headless Daemon & Official SKILL (`glassproxy`)**:
   - **Attach-First Human + Coding Agent Workflow**: `glassproxy` automatically attaches to your running desktop GUI over a `0600` / user-ACL `runtime.json` with a default-deny 3-tier token model (`off` / `read` / `debug`), redaction-by-default, in-memory ephemeral mocks & SSL overrides, and `--allow-mutating` guardrails.
   - **Headless Daemon & Offline SQLite**: Run `glassproxy daemon start` (with optional `--system-proxy` backed by the 5-layer `ProxyGuard`) or inspect saved SQLite + FTS5 sessions via `--offline`.
-  - **Bundled Agent SKILL**: Run `glassproxy skill install` to install the official `glass-proxy` skill offline for Claude Code, Cursor, Codex, and `~/.agents/skills`.
+  - **Bundled Agent SKILL**: Run `glassproxy skill install` (offline, version-locked to your installed CLI) or `npx skills add bingsenlab/glass-proxy` to install the official `glass-proxy` skill for `~/.agents/skills`, Claude Code, Cursor, and Codex; use `glassproxy skill status` / `glassproxy skill update` (and `glassproxy doctor`) to keep installed skills in sync across upgrades without overwriting local edits.
 - **Native Desktop UX**: Frosted Grid warm-graphite aesthetic, macOS overlay titlebar, bilingual UI (English / 简体中文), tri-state theme (`System` / `Light` / `Dark`) with zero FOUC, virtualized flow table, and native macOS monochrome menu bar tray.
 
 ---

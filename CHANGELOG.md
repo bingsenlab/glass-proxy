@@ -12,13 +12,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Attach-First `glassproxy` CLI & Headless Daemon**:
   - Automatic attach to a running GlassProxy GUI via permission-restricted `runtime.json` (`0600` / Windows current-user ACL) with PID and health verification.
   - Headless daemon (`glassproxy daemon start` / `stop` / `--foreground`) with optional explicit `--system-proxy` backed by the full 5-layer crash-safe `ProxyGuard`, plus strict single-instance conflict diagnostics.
-  - Complete agent-friendly CLI commands (`status`, `doctor`, `flows list|get|tail|diff|export`, `ssl list|enable|disable|clear-ephemeral`, `mock list|add|remove|clear`, `replay`, `compose`, `sessions list|new`, `skill install|show`) with unified `--json` envelopes, stable exit codes, and `--offline` read-only SQLite + FTS5 + Blob history queries.
+  - Complete agent-friendly CLI commands (`status`, `doctor`, `flows list|get|tail|diff|export`, `ssl list|enable|disable|clear-ephemeral`, `mock list|add|remove|clear`, `replay`, `compose`, `sessions list|new`, `skill install|status|update|show`) with unified `--json` envelopes, stable exit codes, and `--offline` read-only SQLite + FTS5 + Blob history queries.
 - **3-Tier Security Model, Default Redaction & Ephemeral Rules**:
   - Added scoped `cli_token` with default-deny route policy (`off` / `read` / `debug`, defaulting to `debug`) and zero-restart hot policy updates / token rotation via `host_token`.
   - Added unified redaction (`redaction.py` + Rust offline parity) for sensitive headers, query secrets, and JSON credential keys with length hints, `--reveal-header` / `--no-redact` overrides governed by `allow_cli_unredacted`, and `--allow-mutating` guardrails on mutating `replay`/`compose` requests.
   - Added in-memory `ephemeral` Map Local / Map Remote rules (with optional `--ttl` and priority over persisted rules) and in-memory `ephemeral` per-domain SSL overrides.
 - **Minimal GUI Escape Hatches**: Added live **CLI / Agent Local Access** controls (`Off` / `Read-Only` / `Debug`, unredacted toggle, token rotation, and CLI PATH installation) in Settings, plus temporary rule badges and one-click clear banners in Rewrite Rules and SSL Rules modals.
-- **Bundled Official Agent SKILL & Installer Distribution**: Added `skills/glass-proxy/SKILL.md` embedded into `glassproxy` for offline `glassproxy skill install`, bundled `glassproxy` inside macOS `.app` (auto-linked via Homebrew Cask `binary`) and Windows installers.
+- **Bundled Official Agent SKILL & Installer Distribution**: Added `skills/glass-proxy/SKILL.md` embedded into `glassproxy` for offline `glassproxy skill install|status|update` (with SHA-256 managed metadata tracking for seamless version upgrades, local-modification protection, and `glassproxy doctor` drift warnings), compatible with `npx skills add bingsenlab/glass-proxy`, and bundled `glassproxy` inside macOS `.app` (auto-linked via Homebrew Cask `binary`) and Windows installers.
 
 ## [0.2.0] - 2026-12-04
 

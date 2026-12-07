@@ -83,7 +83,7 @@ brew install --cask bingsenlab/tap/glass-proxy
 - **Agent-Native CLI、无头守护进程与官方 SKILL（`glassproxy`）**：
   - **Attach-First 人机协同联调**：`glassproxy` CLI 通过 `0600` / 当前用户 ACL 权限的 `runtime.json` 自动附着到运行中的桌面端；内置三级令牌（`off` / `read` / `debug`）、默认严格脱敏、纯内存临时 Mock 与单域名 SSL 覆盖，以及非幂等重放 `--allow-mutating` 护栏。
   - **无头模式与离线历史查询**：支持 `glassproxy daemon start`（可选 `--system-proxy` 接入五重防断网守护）以及 `--offline` 只读直查本地 SQLite + FTS5 历史会话。
-  - **内置官方 SKILL**：支持 `glassproxy skill install` 一键离线安装至 `~/.agents/skills`、Claude Code、Cursor、Codex 等 Coding Agent。
+  - **内置官方 SKILL**：支持 `glassproxy skill install` 离线安装（与本机 CLI 版本严格一致）或通过 `npx skills add bingsenlab/glass-proxy` 安装至 `~/.agents/skills`、Claude Code、Cursor、Codex 等 Coding Agent；后续升级可用 `glassproxy skill status` / `glassproxy skill update`（及 `glassproxy doctor` 漂移检测）无痛同步，同时保护本地自定义修改。
 - **原生桌面体验**：Frosted Grid 暖石墨磨砂美学、macOS 沉浸式标题栏、中英双语即时切换、浅/深/跟随系统三态零闪烁主题、高密度虚拟滚动列表以及 macOS 原生单色菜单栏托盘。
 
 ---
