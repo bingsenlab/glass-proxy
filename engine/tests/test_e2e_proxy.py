@@ -6,10 +6,38 @@ import asyncio
 import json
 import sys
 from pathlib import Path
+from typing import Any, Callable
 
 import aiohttp
 import pytest
 from aiohttp import web
+
+
+async def _wait_for_flows(
+    client: aiohttp.ClientSession,
+    flows_url: str,
+    headers: dict[str, str],
+    *,
+    expected_total: int,
+    predicate: Callable[[dict[str, Any]], bool] | None = None,
+    timeout: float = 3.0,
+    interval: float = 0.05,
+) -> dict[str, Any]:
+    """Poll `/api/v1/flows` until asynchronous StorageWriter commits become visible."""
+    deadline = asyncio.get_running_loop().time() + timeout
+    last_data: dict[str, Any] = {}
+    while True:
+        async with client.get(flows_url, headers=headers) as resp:
+            assert resp.status == 200, await resp.text()
+            last_data = await resp.json()
+        total = last_data.get("total_matched", 0)
+        if total > expected_total:
+            return last_data
+        if total == expected_total and (predicate is None or predicate(last_data)):
+            return last_data
+        if asyncio.get_running_loop().time() >= deadline:
+            return last_data
+        await asyncio.sleep(interval)
 
 
 async def _start_upstream_server() -> tuple[web.AppRunner, int]:
@@ -190,13 +218,23 @@ async def test_e2e_sidecar_http_sse_ws_large_stream_and_watchdog(tmp_path: Path)
             ) as resp:
                 assert resp.status == 200
 
-            # Give writer batching a brief moment to commit
-            await asyncio.sleep(0.15)
+            # Wait for asynchronous StorageWriter batch commit to flush all recorded flows and events
+            def _all_four_committed(data: dict[str, Any]) -> bool:
+                items = {item["path"]: item for item in data.get("items", [])}
+                return (
+                    "/api/echo" in items
+                    and items.get("/api/sse", {}).get("event_count") == 3
+                    and items.get("/api/ws", {}).get("event_count") == 4
+                    and items.get("/api/large", {}).get("is_res_streamed") is True
+                )
 
-            # Query captured flows via control REST API
-            async with client.get(f"{control_base}/flows", headers=auth_headers) as resp:
-                assert resp.status == 200
-                flows_data = await resp.json()
+            flows_data = await _wait_for_flows(
+                client,
+                f"{control_base}/flows",
+                auth_headers,
+                expected_total=4,
+                predicate=_all_four_committed,
+            )
             assert flows_data["total_matched"] == 4, f"Expected 4 flows (paused one excluded), got: {flows_data}"
 
             by_path = {item["path"]: item for item in flows_data["items"]}
@@ -314,10 +352,13 @@ async def test_e2e_upstream_proxy_chaining(tmp_path: Path) -> None:
                 payload = await resp.json()
                 assert payload["chained"] is True
 
-            await asyncio.sleep(0.1)
-            async with client.get(f"{control_base}/flows", headers=headers) as resp:
-                flows = await resp.json()
-            assert flows["total_matched"] == 1
+            flows = await _wait_for_flows(
+                client,
+                f"{control_base}/flows",
+                headers,
+                expected_total=1,
+            )
+            assert flows["total_matched"] == 1, f"Expected 1 chained flow, got: {flows}"
             assert flows["items"][0]["host"] == "upstream-target.example"
 
         assert len(upstream_hits) == 1

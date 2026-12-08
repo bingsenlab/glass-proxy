@@ -354,14 +354,41 @@ class EngineRunner:
         ps = self._master.addons.get("proxyserver")
         if ps is None:
             raise RuntimeError("mitmproxy proxyserver addon unavailable")
+
+        # mitmproxy's AsyncioServerInstance._stop() calls `s.close()` without awaiting
+        # `wait_closed()` (working around CPython #104344 on TCP servers). Rust-backed
+        # WireGuardServer UDP sockets release asynchronously on Tokio, so an immediate
+        # rebind on the same UDP port can fail with EADDRINUSE unless we await `wait_closed()`.
+        target_modes = set(modes)
+        stopping_wg: list[tuple[Any, list[Any]]] = []
+        for inst in ps.servers:
+            if (
+                isinstance(inst, mode_servers.WireGuardServerInstance)
+                and inst.mode not in target_modes
+            ):
+                servers = list(getattr(inst, "_servers", ()) or ())
+                if servers:
+                    stopping_wg.append((inst, servers))
+
         collector = _LogErrorCollector()
         root_logger = logging.getLogger()
         root_logger.addHandler(collector)
         try:
             ok = await ps.servers.update(modes)
-            return ok, collector.messages
         finally:
             root_logger.removeHandler(collector)
+            for inst, servers in stopping_wg:
+                # Only wait on instances whose `_stop()` actually ran and cleared `_servers`.
+                if getattr(inst, "_servers", None):
+                    continue
+                for srv in servers:
+                    wait_closed = getattr(srv, "wait_closed", None)
+                    if callable(wait_closed):
+                        try:
+                            await asyncio.wait_for(wait_closed(), timeout=1.5)
+                        except Exception as exc:  # noqa: BLE001
+                            logger.debug("WireGuardServer.wait_closed() did not finish cleanly: %s", exc)
+        return ok, collector.messages
 
     async def set_local_capture(self, enabled: bool, app_filter: str | None = None) -> dict[str, Any]:
         """Hot-toggle mitmproxy OS-level transparent local capture without restarting the sidecar."""
