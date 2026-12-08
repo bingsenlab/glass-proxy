@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime
 from pathlib import Path
+from typing import Any
 
 import aiohttp
 import pytest
@@ -436,43 +437,64 @@ async def test_wireguard_auto_restore_and_host_only_key_transfer(tmp_path: Path)
                 exported = json.loads(await resp.text())
                 assert exported["server_public_key"] == ident["server_public_key"]
 
-            # Dry-run + commit import of a brand-new keypair while WireGuard is running (hot-reload).
-            new_srv = mitmproxy_rs.wireguard.genkey()
-            new_cli = mitmproxy_rs.wireguard.genkey()
-            new_raw = json.dumps({"server_key": new_srv, "client_key": new_cli})
-            async with client.post(
-                f"{control_base}/wireguard/keys/import",
-                json={"raw_text": new_raw, "dry_run": True},
-                headers=host_headers,
-            ) as resp:
-                assert resp.status == 200
-                preview = await resp.json()
-                assert preview["valid"] is True and preview["imported"] is False
-                assert preview["server_public_key"] == mitmproxy_rs.wireguard.pubkey(new_srv)
+            # Dry-run + repeated commit imports of brand-new keypairs while WireGuard is running (hot-reload),
+            # verifying UDP socket teardown completes cleanly before rebinding the same port.
+            latest_preview: dict[str, Any] = {}
+            for _ in range(3):
+                new_srv = mitmproxy_rs.wireguard.genkey()
+                new_cli = mitmproxy_rs.wireguard.genkey()
+                new_raw = json.dumps({"server_key": new_srv, "client_key": new_cli})
+                async with client.post(
+                    f"{control_base}/wireguard/keys/import",
+                    json={"raw_text": new_raw, "dry_run": True},
+                    headers=host_headers,
+                ) as resp:
+                    assert resp.status == 200, await resp.text()
+                    preview = await resp.json()
+                    assert preview["valid"] is True and preview["imported"] is False
+                    assert preview["server_public_key"] == mitmproxy_rs.wireguard.pubkey(new_srv)
 
-            async with client.post(
-                f"{control_base}/wireguard/keys/import",
-                json={
-                    "raw_text": new_raw,
-                    "dry_run": False,
-                    "expected_server_public_key": preview["server_public_key"],
-                    "expected_client_public_key": preview["client_public_key"],
-                },
-                headers=host_headers,
-            ) as resp:
-                assert resp.status == 200
-                committed = await resp.json()
-                assert committed["imported"] is True
-                assert committed["enabled"] is True
+                async with client.post(
+                    f"{control_base}/wireguard/keys/import",
+                    json={
+                        "raw_text": new_raw,
+                        "dry_run": False,
+                        "expected_server_public_key": preview["server_public_key"],
+                        "expected_client_public_key": preview["client_public_key"],
+                    },
+                    headers=host_headers,
+                ) as resp:
+                    assert resp.status == 200, await resp.text()
+                    committed = await resp.json()
+                    assert committed["imported"] is True
+                    assert committed["enabled"] is True
+                latest_preview = preview
+
+            # Rapid disable/re-enable on the same UDP port must also wait for UDP unbind.
+            for _ in range(2):
+                async with client.post(
+                    f"{control_base}/control/wireguard",
+                    json={"enabled": False},
+                    headers=headers,
+                ) as resp:
+                    assert resp.status == 200, await resp.text()
+                    assert (await resp.json())["enabled"] is False
+                async with client.post(
+                    f"{control_base}/control/wireguard",
+                    json={"enabled": True, "port": wg_port},
+                    headers=headers,
+                ) as resp:
+                    assert resp.status == 200, await resp.text()
+                    assert (await resp.json())["enabled"] is True
 
             async with client.get(
                 f"{control_base}/wireguard/config?endpoint_ip=192.168.1.9",
                 headers=headers,
             ) as resp:
-                assert resp.status == 200
+                assert resp.status == 200, await resp.text()
                 wg_cfg = await resp.json()
-                assert wg_cfg["server_public_key"] == preview["server_public_key"]
-                assert wg_cfg["client_public_key"] == preview["client_public_key"]
+                assert wg_cfg["server_public_key"] == latest_preview["server_public_key"]
+                assert wg_cfg["client_public_key"] == latest_preview["client_public_key"]
 
         proc.stdin.close()
         assert await asyncio.wait_for(proc.wait(), timeout=5.0) == 0
