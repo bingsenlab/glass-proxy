@@ -266,6 +266,7 @@ impl TerminationSignals {
         }
     }
 
+    #[cfg_attr(not(unix), allow(unused_mut))]
     async fn wait(mut self) {
         #[cfg(unix)]
         {
@@ -296,6 +297,31 @@ impl TerminationSignals {
         #[cfg(not(unix))]
         {
             let _ = tokio::signal::ctrl_c().await;
+        }
+    }
+}
+
+#[cfg(windows)]
+fn disable_stdio_handle_inheritance() {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{
+        SetHandleInformation, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+    };
+
+    // On Windows, `std::process::Command::spawn()` passes `bInheritHandles = TRUE` when
+    // redirecting stdio (even to `Stdio::null()`). Clear `HANDLE_FLAG_INHERIT` on this
+    // process's own stdio handles first so the detached daemon never inherits a parent
+    // caller's stdout/stderr pipes (which would make `.output()` / Coding Agents hang on EOF).
+    let handles = [
+        std::io::stdin().as_raw_handle(),
+        std::io::stdout().as_raw_handle(),
+        std::io::stderr().as_raw_handle(),
+    ];
+    for handle in handles {
+        if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+            unsafe {
+                SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+            }
         }
     }
 }
@@ -374,6 +400,7 @@ pub fn spawn_background_daemon(
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        disable_stdio_handle_inheritance();
         const DETACHED_PROCESS: u32 = 0x0000_0008;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
