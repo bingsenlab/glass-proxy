@@ -301,7 +301,7 @@ pub enum MockAction {
         all: bool,
     },
     /// Add a temporary in-memory Map Local or Map Remote rule
-    Add(MockAddArgs),
+    Add(Box<MockAddArgs>),
     /// Remove a temporary mock rule by ID
     Remove { rule_id: String },
     /// Clear all temporary mock rules
@@ -1289,6 +1289,7 @@ async fn cmd_mock(ctx: &GlobalContext, action: MockAction) -> Result<(), AppErro
             }
         }
         MockAction::Add(args) => {
+            let args = *args;
             let ttl_seconds = match &args.ttl {
                 Some(raw) => {
                     let dur = parse_duration(raw)
