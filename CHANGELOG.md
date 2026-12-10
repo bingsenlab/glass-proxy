@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-10
+
 ### Added
 - **Cargo Workspace & Shared `glass-core` Runtime**: Split zero-Tauri Rust core (`crates/glass-core`), native CLI binary (`crates/glass-cli` / `glassproxy`), and desktop host (`src-tauri`) sharing a single `AppPaths`, `AppInstanceLock`, `ProxyGuard`, and `EngineManager`.
 - **Attach-First `glassproxy` CLI & Headless Daemon**:
@@ -19,6 +21,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Added in-memory `ephemeral` Map Local / Map Remote rules (with optional `--ttl` and priority over persisted rules) and in-memory `ephemeral` per-domain SSL overrides.
 - **Minimal GUI Escape Hatches**: Added live **CLI / Agent Local Access** controls (`Off` / `Read-Only` / `Debug`, unredacted toggle, token rotation, and CLI PATH installation) in Settings, plus temporary rule badges and one-click clear banners in Rewrite Rules and SSL Rules modals.
 - **Bundled Official Agent SKILL & Installer Distribution**: Added `skills/glass-proxy/SKILL.md` embedded into `glassproxy` for offline `glassproxy skill install|status|update` (with SHA-256 managed metadata tracking for seamless version upgrades, local-modification protection, and `glassproxy doctor` drift warnings), compatible with `npx skills add bingsenlab/glass-proxy`, and bundled `glassproxy` inside macOS `.app` (auto-linked via Homebrew Cask `binary`) and Windows installers.
+
+### Fixed
+- **WireGuard Hot-Reload UDP Teardown**: Explicitly await `WireGuardServer.wait_closed()` when stopping a WireGuard server during key import hot-reload, rollback, or rapid toggle so same-port UDP rebinds never race with Tokio socket release.
+- **Windows Detached Daemon Pipe Inheritance**: Clear `HANDLE_FLAG_INHERIT` on parent stdio handles before spawning the detached background daemon so Windows callers capturing stdout/stderr never hang waiting for EOF.
 
 ## [0.2.0] - 2026-12-04
 

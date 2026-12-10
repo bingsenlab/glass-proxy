@@ -1286,7 +1286,7 @@ dependencies = [
 
 [[package]]
 name = "glass-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "clap",
  "futures-util",
@@ -1304,7 +1304,7 @@ dependencies = [
 
 [[package]]
 name = "glass-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "futures-util",
  "hex",
@@ -1326,7 +1326,7 @@ dependencies = [
 
 [[package]]
 name = "glass-proxy"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "glass-core",
  "hex",
