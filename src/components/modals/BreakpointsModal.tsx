@@ -1,6 +1,6 @@
 import { OctagonPause, Play, Plus, Save, Trash2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { Button, ModalDialog, Switch } from "@/components/ui";
+import { Badge, Button, Input, ModalDialog, Switch } from "@/components/ui";
 import { useT } from "@/i18n";
 import { useAppStore } from "@/store/useAppStore";
 import { useLayoutStore } from "@/store/useLayoutStore";
@@ -139,14 +139,15 @@ export function BreakpointsModal() {
                 <span className="font-medium text-warning">
                   {t("bp.pausedCountTitle", { count: pausedBreakpoints.length })}
                 </span>
-                <button
-                  type="button"
+                <Button
+                  variant="secondary"
+                  size="xs"
                   onClick={() => void resumeAllBreakpoints("resume")}
-                  className="flex cursor-pointer items-center gap-1 rounded-[6px] border border-warning/30 bg-field px-2.5 py-1 text-[11px] font-medium text-warning hover:bg-surface-hover"
+                  className="border-warning/30 text-warning"
                 >
-                  <Play className="h-3 w-3" />
+                  <Play className="h-3 w-3" aria-hidden="true" />
                   <span>{t("bp.resumeAll")}</span>
-                </button>
+                </Button>
               </div>
               <div className="space-y-1.5">
                 {pausedBreakpoints.map((p) => (
@@ -155,25 +156,26 @@ export function BreakpointsModal() {
                     className="flex items-center justify-between gap-2 rounded-[8px] border border-warning/25 bg-field px-3 py-2 font-mono-code text-[11px]"
                   >
                     <div className="flex min-w-0 items-center gap-2">
-                      <span className="rounded-[5px] bg-warning-soft px-1.5 py-0.5 text-[10px] font-medium uppercase text-warning">
+                      <Badge tone="warning" className="uppercase">
                         {p.phase === "request" ? t("bp.phaseReqShort") : t("bp.phaseResShort")}
-                      </span>
+                      </Badge>
                       <span className="text-cyan font-medium">{p.method}</span>
                       <span className="truncate text-fg">
                         {p.host}
                         {p.path}
                       </span>
                     </div>
-                    <button
-                      type="button"
+                    <Button
+                      variant="primary"
+                      size="xs"
                       onClick={() => {
                         setOpen(false);
                         setActivePausedFlowId(p.flow_id);
                       }}
-                      className="shrink-0 cursor-pointer rounded-[6px] bg-accent px-2.5 py-1 font-sans text-[11px] font-medium text-accent-fg hover:bg-accent-hover"
+                      className="shrink-0 font-sans"
                     >
                       {t("bp.editResume")}
-                    </button>
+                    </Button>
                   </div>
                 ))}
               </div>
@@ -197,21 +199,17 @@ export function BreakpointsModal() {
               </label>
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              <input
+              <Input
                 type="text"
+                technical
                 value={newPattern}
                 onChange={(e) => setNewPattern(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") {
-                    e.preventDefault();
-                    void handleAdd();
-                  }
-                }}
+                onEnterPress={() => void handleAdd()}
                 placeholder="api.example.com/v1/*"
-                className="h-8 min-w-60 flex-1 rounded-[6px] border border-field-border bg-field px-2.5 font-mono-code text-xs text-fg placeholder:text-fg-muted focus:border-accent focus:outline-none"
+                className="min-w-60 flex-1"
               />
               <label
-                className="flex h-8 cursor-pointer items-center gap-1.5 rounded-[6px] border border-field-border bg-field px-2.5 text-[11px]"
+                className="gp-field flex h-8 cursor-pointer items-center gap-1.5 rounded-[var(--gp-radius-control)] border border-field-border bg-field px-3 text-[11px]"
                 title={
                   newBreakReq && !newBreakRes
                     ? t("bp.phaseMinOneHint")
@@ -228,7 +226,7 @@ export function BreakpointsModal() {
                 <span className="text-cyan font-medium">{t("bp.phaseRequest")}</span>
               </label>
               <label
-                className="flex h-8 cursor-pointer items-center gap-1.5 rounded-[6px] border border-field-border bg-field px-2.5 text-[11px]"
+                className="gp-field flex h-8 cursor-pointer items-center gap-1.5 rounded-[var(--gp-radius-control)] border border-field-border bg-field px-3 text-[11px]"
                 title={
                   newBreakRes && !newBreakReq
                     ? t("bp.phaseMinOneHint")
@@ -244,15 +242,15 @@ export function BreakpointsModal() {
                 />
                 <span className="text-warning font-medium">{t("bp.phaseResponse")}</span>
               </label>
-              <button
-                type="button"
+              <Button
+                variant="primary"
+                size="sm"
                 disabled={saving || !newPattern.trim()}
                 onClick={() => void handleAdd()}
-                className="flex h-8 cursor-pointer items-center gap-1 rounded-[6px] bg-accent px-3 font-medium text-accent-fg hover:bg-accent-hover disabled:border disabled:border-border disabled:bg-surface-hover disabled:text-fg-muted"
               >
-                <Plus className="h-3.5 w-3.5" />
+                <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>{t("common.add")}</span>
-              </button>
+              </Button>
             </div>
           </div>
 
@@ -272,13 +270,14 @@ export function BreakpointsModal() {
                       onChange={(e) => patchRule(rule.id, { enabled: e.target.checked })}
                       className="h-3.5 w-3.5 accent-accent"
                     />
-                    <input
+                    <Input
                       type="text"
+                      technical
                       value={rule.url_pattern}
                       onChange={(e) =>
                         patchRule(rule.id, { url_pattern: e.target.value, name: e.target.value })
                       }
-                      className="h-7 flex-1 rounded-[6px] border border-field-border bg-field px-2.5 font-mono-code text-xs text-fg focus:border-accent focus:outline-none"
+                      className="h-7 flex-1"
                     />
                     <label className="flex cursor-pointer items-center gap-1 text-[11px] text-fg-muted">
                       <input
@@ -326,7 +325,7 @@ export function BreakpointsModal() {
                     <button
                       type="button"
                       onClick={() => setRules((prev) => prev.filter((r) => r.id !== rule.id))}
-                      className="rounded-[6px] p-1 text-fg-muted hover:bg-danger-soft hover:text-danger"
+                      className="cursor-pointer rounded-[var(--gp-radius-control)] p-1 text-fg-muted hover:bg-danger-soft hover:text-danger"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                     </button>
@@ -335,8 +334,9 @@ export function BreakpointsModal() {
                     <span className="mr-1 text-[10px] text-fg-muted">{t("rules.methodsLabel")}</span>
                     <button
                       type="button"
+                      aria-pressed={rule.methods.length === 0}
                       onClick={() => patchRule(rule.id, { methods: [] })}
-                      className={`cursor-pointer rounded-[5px] border px-1.5 py-0.5 text-[10px] font-medium transition-colors ${
+                      className={`cursor-pointer rounded-[var(--gp-radius-control)] border px-2 py-0.5 text-[10px] font-medium transition-colors ${
                         rule.methods.length === 0
                           ? "border-warning/30 bg-warning-soft text-warning"
                           : "border-field-border bg-field text-fg-muted hover:text-fg"
@@ -348,8 +348,9 @@ export function BreakpointsModal() {
                       <button
                         key={m}
                         type="button"
+                        aria-pressed={rule.methods.includes(m)}
                         onClick={() => toggleMethod(rule, m)}
-                        className={`cursor-pointer rounded-[5px] border px-1.5 py-0.5 font-mono-code text-[10px] font-medium transition-colors ${
+                        className={`cursor-pointer rounded-[var(--gp-radius-control)] border px-2 py-0.5 font-mono-code text-[10px] font-medium transition-colors ${
                           rule.methods.includes(m)
                             ? "border-warning/30 bg-warning-soft text-warning"
                             : "border-field-border bg-field text-fg-muted hover:text-fg"

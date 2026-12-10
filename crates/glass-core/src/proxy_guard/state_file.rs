@@ -47,12 +47,16 @@ pub fn acquire_state_lock(state_path: &Path) -> Result<StateFileLock, AppError> 
 }
 
 pub fn load_state(path: &Path) -> Result<Option<ProxyGuardStateFile>, AppError> {
-    if !path.exists() {
-        return Ok(None);
-    }
-    let content = fs::read_to_string(path)?;
+    let content = match fs::read_to_string(path) {
+        Ok(c) => c,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
     if content.trim().is_empty() {
-        return Ok(None);
+        return Err(AppError::Proxy(format!(
+            "Persisted system proxy backup file '{}' is empty/corrupted.",
+            path.display()
+        )));
     }
     let parsed = serde_json::from_str::<ProxyGuardStateFile>(&content)?;
     Ok(Some(parsed))

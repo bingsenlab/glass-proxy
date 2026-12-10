@@ -19,7 +19,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useId, useMemo, useState } from "react";
 import { QrCodeBox } from "@/components/common/QrCodeBox";
-import { Collapsible, ModalDialog, Switch, TabPanel, Tabs } from "@/components/ui";
+import { Badge, Button, Collapsible, ModalDialog, Switch, TabPanel, Tabs } from "@/components/ui";
 import { useT } from "@/i18n";
 import { EngineApiError } from "@/services/engineApi";
 import {
@@ -426,9 +426,7 @@ export function MobileConnectModal() {
               label: t("mobile.tabWifi"),
               tone: "default",
               badge: listenLan ? (
-                <span className="rounded-[5px] bg-accent-soft px-1.5 py-0.5 text-[10px] font-mono-code text-fg">
-                  {t("mobile.onBadge")}
-                </span>
+                <Badge tone="accent">{t("mobile.onBadge")}</Badge>
               ) : undefined,
             },
             {
@@ -437,9 +435,7 @@ export function MobileConnectModal() {
               label: t("mobile.tabWireguard"),
               tone: "success",
               badge: wireguardEnabled ? (
-                <span className="rounded-[5px] bg-success-soft px-1.5 py-0.5 text-[10px] font-mono-code text-success">
-                  :{wireguardPort}
-                </span>
+                <Badge tone="success">:{wireguardPort}</Badge>
               ) : undefined,
             },
             {
@@ -460,14 +456,15 @@ export function MobileConnectModal() {
                 <span className="text-[11px] font-medium text-fg-muted">
                   {t("mobile.lanHeader")}
                 </span>
-                <button
-                  type="button"
+                <Button
+                  variant="ghost"
+                  size="xs"
                   onClick={() => void refreshPlatformState()}
-                  className="flex cursor-pointer items-center gap-1 text-[11px] text-fg-muted hover:text-fg"
+                  className="text-fg-muted hover:text-fg"
                 >
-                  <RefreshCw className="h-3 w-3" />
-                  {t("common.refresh")}
-                </button>
+                  <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                  <span>{t("common.refresh")}</span>
+                </Button>
               </div>
               {lanInterfaces.length === 0 ? (
                 <div className="rounded-[10px] border border-warning/30 bg-warning-soft px-3.5 py-2.5 text-[11px] text-warning">
@@ -478,27 +475,25 @@ export function MobileConnectModal() {
                   {lanInterfaces.map((iface) => {
                     const selected = activeIp === iface.ip;
                     return (
-                      <button
+                      <Button
                         key={`${iface.name}-${iface.ip}`}
-                        type="button"
+                        variant="secondary"
+                        size="xs"
+                        pressed={selected}
                         onClick={() => setSelectedIp(iface.ip)}
-                        className={`flex cursor-pointer items-center gap-1.5 rounded-[6px] border px-2.5 py-1.5 font-mono-code text-[11px] transition-colors ${
-                          selected
-                            ? "border-border-strong bg-accent-soft text-fg font-medium"
-                            : "border-field-border bg-field text-fg-muted hover:border-border-strong hover:text-fg"
-                        }`}
+                        className="font-mono-code"
                       >
-                        <Wifi className="h-3 w-3 text-cyan" />
+                        <Wifi className="h-3 w-3 text-cyan" aria-hidden="true" />
                         <span>{iface.ip}</span>
-                        <span className="rounded-[4px] bg-surface-subtle px-1 text-[10px] text-fg-muted">
+                        <span className="rounded-[var(--gp-radius-badge)] bg-surface-subtle px-1.5 py-0.5 text-[10px] leading-none text-fg-muted">
                           {iface.name}
                         </span>
                         {iface.isPrimary && (
-                          <span className="rounded-[4px] bg-success-soft px-1 text-[10px] text-success">
+                          <span className="rounded-[var(--gp-radius-badge)] bg-success-soft px-1.5 py-0.5 text-[10px] leading-none text-success">
                             {t("mobile.primaryBadge")}
                           </span>
                         )}
-                      </button>
+                      </Button>
                     );
                   })}
                 </div>
@@ -520,17 +515,14 @@ export function MobileConnectModal() {
                     {t("mobile.step1Desc", { port: proxyPort })}
                   </div>
                 </div>
-                <button
-                  type="button"
-                  disabled={busyEngine || !connection}
+                <Button
+                  variant={listenLan ? "primary" : "secondary"}
+                  size="sm"
+                  loading={busyEngine}
+                  disabled={!connection}
                   onClick={() => void setListenLan(!listenLan)}
-                  className={`flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-[6px] px-3 text-xs font-medium transition-colors disabled:opacity-50 ${
-                    listenLan
-                      ? "bg-accent text-accent-fg hover:bg-accent-hover"
-                      : "border border-field-border bg-field text-fg shadow-[var(--gp-shadow-low)] hover:bg-surface-hover"
-                  }`}
+                  className="shrink-0"
                 >
-                  {busyEngine && <Loader2 className="h-3 w-3 animate-spin" />}
                   <span>
                     {busyEngine
                       ? t("mobile.restarting")
@@ -538,7 +530,7 @@ export function MobileConnectModal() {
                         ? t("mobile.enabled")
                         : t("mobile.enableLan")}
                   </span>
-                </button>
+                </Button>
               </div>
 
               {/* Step 2: Wi-Fi Manual Proxy Card + QR Cert Portal */}
@@ -564,16 +556,17 @@ export function MobileConnectModal() {
                       </div>
                     </div>
                     {activeIp && (
-                      <button
-                        type="button"
+                      <Button
+                        variant="secondary"
+                        size="xs"
                         onClick={() =>
                           void copyText(`${activeIp}:${proxyPort}`, t("mobile.copyProxyTarget"))
                         }
-                        className="flex shrink-0 cursor-pointer items-center gap-1 rounded-[6px] border border-field-border bg-surface-subtle px-2.5 py-1 text-[11px] font-medium text-fg hover:bg-surface-hover"
+                        className="shrink-0"
                       >
-                        <Copy className="h-3 w-3" />
-                        {t("common.copy")}
-                      </button>
+                        <Copy className="h-3 w-3" aria-hidden="true" />
+                        <span>{t("common.copy")}</span>
+                      </Button>
                     )}
                   </div>
 
@@ -645,16 +638,17 @@ export function MobileConnectModal() {
                       <pre className="overflow-x-auto rounded-[8px] border border-border bg-field p-3 font-mono-code text-[11px] text-success">
                         {ANDROID_NSC_SNIPPET}
                       </pre>
-                      <button
-                        type="button"
+                      <Button
+                        variant="secondary"
+                        size="xs"
                         onClick={() =>
                           void copyText(ANDROID_NSC_SNIPPET, "network_security_config.xml")
                         }
-                        className="absolute top-2 right-2 flex cursor-pointer items-center gap-1 rounded-[6px] border border-field-border bg-surface-subtle px-2 py-0.5 text-[10px] font-medium text-fg hover:bg-surface-hover"
+                        className="absolute top-2 right-2"
                       >
-                        <Copy className="h-3 w-3" />
-                        {t("mobile.copyXml")}
-                      </button>
+                        <Copy className="h-3 w-3" aria-hidden="true" />
+                        <span>{t("mobile.copyXml")}</span>
+                      </Button>
                     </div>
                   </div>
                 </Collapsible>
@@ -670,9 +664,9 @@ export function MobileConnectModal() {
                 <div className="space-y-1 min-w-0 flex-1">
                   <div className="flex items-center gap-2 font-medium text-fg">
                     <span>{t("mobile.wgTitle")}</span>
-                    <span className="rounded-[5px] border border-success/20 bg-surface/80 px-1.5 py-0.5 text-[10px] font-medium text-success">
+                    <Badge tone="success" className="bg-surface/80 font-sans">
                       {t("mobile.wgBadge")}
-                    </span>
+                    </Badge>
                   </div>
                   <div className="text-[11px] leading-relaxed text-fg-secondary">
                     {t("mobile.wgDesc")}
@@ -680,7 +674,7 @@ export function MobileConnectModal() {
                 </div>
 
                 <div className="flex items-center gap-2 shrink-0">
-                  <div className="flex h-7 items-center gap-1.5 rounded-[6px] border border-field-border bg-field px-2.5">
+                  <div className="gp-field flex h-7 items-center gap-1.5 rounded-[var(--gp-radius-control)] border border-field-border bg-field px-2.5 shadow-[var(--gp-highlight)] transition-colors focus-within:border-accent">
                     <span className="text-[10px] font-mono-code text-fg-muted">UDP</span>
                     <input
                       type="text"
@@ -690,17 +684,13 @@ export function MobileConnectModal() {
                       className="w-12 bg-transparent font-mono-code text-xs text-fg focus:outline-none disabled:text-fg-muted"
                     />
                   </div>
-                  <button
-                    type="button"
-                    disabled={busyWireguard || !connection || Boolean(engineCrash)}
+                  <Button
+                    variant={wireguardEnabled ? "primary" : "secondary"}
+                    size="sm"
+                    loading={busyWireguard}
+                    disabled={!connection || Boolean(engineCrash)}
                     onClick={() => void handleToggleWireGuard()}
-                    className={`flex h-7 cursor-pointer items-center gap-1.5 rounded-[6px] px-3 text-xs font-medium transition-colors disabled:opacity-50 ${
-                      wireguardEnabled
-                        ? "bg-accent text-accent-fg hover:bg-accent-hover"
-                        : "border border-field-border bg-field text-fg shadow-[var(--gp-shadow-low)] hover:bg-surface-hover"
-                    }`}
                   >
-                    {busyWireguard && <Loader2 className="h-3 w-3 animate-spin" />}
                     <span>
                       {busyWireguard
                         ? t("mobile.wgApplying")
@@ -708,7 +698,7 @@ export function MobileConnectModal() {
                           ? t("mobile.wgActiveStop")
                           : t("mobile.wgStart")}
                     </span>
-                  </button>
+                  </Button>
                 </div>
               </div>
 
@@ -722,14 +712,15 @@ export function MobileConnectModal() {
                     <AlertCircle className="h-3.5 w-3.5 shrink-0" />
                     <span>{t("mobile.wgAutoStartFailedHint")}</span>
                   </div>
-                  <button
-                    type="button"
+                  <Button
+                    variant="secondary"
+                    size="xs"
                     disabled={busyWireguard}
                     onClick={() => void disableWireGuardAutoStart()}
-                    className="shrink-0 cursor-pointer rounded-[5px] border border-warning/40 bg-surface px-2 py-0.5 text-[11px] font-medium text-warning hover:opacity-90 disabled:opacity-50"
+                    className="shrink-0 border-warning/40 text-warning"
                   >
                     {t("mobile.wgDisableAutoStart")}
-                  </button>
+                  </Button>
                 </div>
               )}
 
@@ -784,52 +775,48 @@ export function MobileConnectModal() {
                     <div className="flex flex-wrap items-center gap-2">
                       {!loadingWgConfig && wgConfig && (
                         <>
-                          <button
-                            type="button"
+                          <Button
+                            variant="secondary"
+                            size="xs"
                             onClick={() => void handleCopyWgConf()}
-                            className="flex cursor-pointer items-center gap-1 rounded-[6px] border border-field-border bg-field px-2.5 py-1 text-[11px] font-medium text-fg shadow-[var(--gp-shadow-low)] hover:bg-surface-hover"
                           >
-                            <Copy className="h-3 w-3" />
-                            {t("mobile.wgCopyConf")}
-                          </button>
-                          <button
-                            type="button"
+                            <Copy className="h-3 w-3" aria-hidden="true" />
+                            <span>{t("mobile.wgCopyConf")}</span>
+                          </Button>
+                          <Button
+                            variant="secondary"
+                            size="xs"
                             onClick={() => void handleDownloadWgConf()}
-                            className="flex cursor-pointer items-center gap-1 rounded-[6px] border border-field-border bg-field px-2.5 py-1 text-[11px] font-medium text-fg shadow-[var(--gp-shadow-low)] hover:bg-surface-hover"
                           >
-                            <Download className="h-3 w-3" />
-                            {t("mobile.wgDownloadConf")}
-                          </button>
+                            <Download className="h-3 w-3" aria-hidden="true" />
+                            <span>{t("mobile.wgDownloadConf")}</span>
+                          </Button>
                         </>
                       )}
                       {isTauriRuntime() && (
                         <>
-                          <button
-                            type="button"
-                            disabled={busyWgKeyTransfer}
+                          <Button
+                            variant="secondary"
+                            size="xs"
+                            loading={busyWgKeyTransfer}
                             onClick={() => void exportWgKeys()}
-                            className="flex cursor-pointer items-center gap-1 rounded-[6px] border border-field-border bg-field px-2.5 py-1 text-[11px] font-medium text-fg shadow-[var(--gp-shadow-low)] hover:bg-surface-hover disabled:opacity-50"
                           >
-                            {busyWgKeyTransfer ? (
-                              <Loader2 className="h-3 w-3 animate-spin" />
-                            ) : (
-                              <Download className="h-3 w-3 text-cyan" />
+                            {!busyWgKeyTransfer && (
+                              <Download className="h-3 w-3 text-cyan" aria-hidden="true" />
                             )}
-                            {t("mobile.wgExportKeys")}
-                          </button>
-                          <button
-                            type="button"
-                            disabled={busyWgKeyTransfer}
+                            <span>{t("mobile.wgExportKeys")}</span>
+                          </Button>
+                          <Button
+                            variant="secondary"
+                            size="xs"
+                            loading={busyWgKeyTransfer}
                             onClick={() => void importWgKeys()}
-                            className="flex cursor-pointer items-center gap-1 rounded-[6px] border border-field-border bg-field px-2.5 py-1 text-[11px] font-medium text-fg shadow-[var(--gp-shadow-low)] hover:bg-surface-hover disabled:opacity-50"
                           >
-                            {busyWgKeyTransfer ? (
-                              <Loader2 className="h-3 w-3 animate-spin" />
-                            ) : (
-                              <Upload className="h-3 w-3 text-success" />
+                            {!busyWgKeyTransfer && (
+                              <Upload className="h-3 w-3 text-success" aria-hidden="true" />
                             )}
-                            {t("mobile.wgImportKeys")}
-                          </button>
+                            <span>{t("mobile.wgImportKeys")}</span>
+                          </Button>
                         </>
                       )}
                     </div>
@@ -846,17 +833,18 @@ export function MobileConnectModal() {
                 <span className="text-[11px] text-fg-muted">
                   {t("mobile.devtoolsIntro")}
                 </span>
-                <button
-                  type="button"
+                <Button
+                  variant="secondary"
+                  size="xs"
                   disabled={loadingSims || loadingAdb}
                   onClick={() => void refreshDevTools()}
-                  className="flex cursor-pointer items-center gap-1.5 rounded-[6px] border border-field-border bg-field px-2.5 py-1 text-[11px] font-medium text-fg shadow-[var(--gp-shadow-low)] hover:bg-surface-hover disabled:opacity-50"
                 >
                   <RefreshCw
                     className={`h-3 w-3 ${loadingSims || loadingAdb ? "animate-spin" : ""}`}
+                    aria-hidden="true"
                   />
-                  {t("mobile.refreshDevices")}
-                </button>
+                  <span>{t("mobile.refreshDevices")}</span>
+                </Button>
               </div>
 
               {/* Section A: iOS Simulators */}
@@ -914,31 +902,29 @@ export function MobileConnectModal() {
                                 <div className="flex items-center gap-2">
                                   <span className="h-2 w-2 rounded-full bg-success" />
                                   <span className="font-medium text-fg">{sim.name}</span>
-                                  <span className="rounded-[5px] bg-surface-subtle px-1.5 py-0.5 text-[10px] text-fg-secondary">
-                                    {sim.runtime}
-                                  </span>
+                                  <Badge tone="neutral">{sim.runtime}</Badge>
                                 </div>
                                 <div className="font-mono-code text-[10px] text-fg-muted mt-0.5">
                                   {sim.udid}
                                 </div>
                               </div>
-                              <button
-                                type="button"
-                                disabled={busy}
+                              <Button
+                                variant={done ? "subtle" : "primary"}
+                                size="xs"
+                                loading={busy}
                                 onClick={() => void handleInjectSimCert(sim.udid, sim.name)}
-                                className={`flex shrink-0 cursor-pointer items-center gap-1.5 rounded-[6px] px-2.5 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 ${
+                                className={
                                   done
-                                    ? "border border-success/25 bg-success-soft text-success"
-                                    : "bg-accent text-accent-fg hover:bg-accent-hover"
-                                }`}
+                                    ? "shrink-0 border-success/25 bg-success-soft text-success"
+                                    : "shrink-0"
+                                }
                               >
-                                {busy ? (
-                                  <Loader2 className="h-3 w-3 animate-spin" />
-                                ) : done ? (
-                                  <Check className="h-3 w-3" />
-                                ) : (
-                                  <Shield className="h-3 w-3" />
-                                )}
+                                {!busy &&
+                                  (done ? (
+                                    <Check className="h-3 w-3" aria-hidden="true" />
+                                  ) : (
+                                    <Shield className="h-3 w-3" aria-hidden="true" />
+                                  ))}
                                 <span>
                                   {busy
                                     ? t("mobile.simInjecting")
@@ -946,7 +932,7 @@ export function MobileConnectModal() {
                                       ? t("mobile.simInjected")
                                       : t("mobile.simInjectBtn")}
                                 </span>
-                              </button>
+                              </Button>
                             </div>
                           );
                         })}
@@ -1072,50 +1058,41 @@ export function MobileConnectModal() {
                               <span className="font-mono-code text-[10px] text-fg-muted">
                                 {dev.serial}
                               </span>
-                              {!ready && (
-                                <span className="rounded-[5px] bg-warning-soft px-1.5 py-0.5 text-[10px] text-warning">
-                                  {dev.state}
-                                </span>
-                              )}
+                              {!ready && <Badge tone="warning">{dev.state}</Badge>}
                             </div>
                             <div className="flex items-center gap-1.5 text-[10px] font-mono-code">
-                              {hasReverse && (
-                                <span className="rounded-[5px] bg-cyan-soft px-1.5 py-0.5 text-cyan">
-                                  reverse :{proxyPort}
-                                </span>
-                              )}
+                              {hasReverse && <Badge tone="cyan">reverse :{proxyPort}</Badge>}
                               {hasExternalReverse && (
-                                <span className="rounded-[5px] bg-warning-soft px-1.5 py-0.5 text-warning">
+                                <Badge tone="warning">
                                   {t("mobile.adbExternalReverseBadge", { port: proxyPort })}
-                                </span>
+                                </Badge>
                               )}
                               {dev.proxyUnknown ? (
-                                <span
-                                  title={
-                                    dev.lastKnownProxy
-                                      ? t("mobile.adbProxyLastKnownHint", {
-                                          proxy: dev.lastKnownProxy,
-                                        })
-                                      : undefined
-                                  }
-                                  className="rounded-[5px] bg-warning-soft px-1.5 py-0.5 text-warning"
-                                >
-                                  {t("mobile.adbProxyUnknown")}
-                                </span>
+                                <Badge tone="warning">
+                                  <span
+                                    title={
+                                      dev.lastKnownProxy
+                                        ? t("mobile.adbProxyLastKnownHint", {
+                                            proxy: dev.lastKnownProxy,
+                                          })
+                                        : undefined
+                                    }
+                                  >
+                                    {t("mobile.adbProxyUnknown")}
+                                  </span>
+                                </Badge>
                               ) : dev.currentProxy ? (
-                                <span className="rounded-[5px] bg-success-soft px-1.5 py-0.5 text-success">
+                                <Badge tone="success">
                                   {t("mobile.adbProxySet", { proxy: dev.currentProxy })}
-                                </span>
+                                </Badge>
                               ) : (
-                                <span className="rounded-[5px] bg-surface-subtle px-1.5 py-0.5 text-fg-muted">
-                                  {t("mobile.adbProxyNone")}
-                                </span>
+                                <Badge tone="neutral">{t("mobile.adbProxyNone")}</Badge>
                               )}
                             </div>
                           </div>
 
                           {(dev.autoReverseError || externalHint) && (
-                            <div className="flex items-start gap-1.5 rounded-[6px] border border-warning/30 bg-warning-soft px-2.5 py-1.5 text-[11px] text-warning">
+                            <div className="flex items-start gap-1.5 rounded-[8px] border border-warning/30 bg-warning-soft px-2.5 py-1.5 text-[11px] text-warning">
                               <AlertCircle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
                               <span>{dev.autoReverseError ?? externalHint}</span>
                             </div>
@@ -1123,8 +1100,10 @@ export function MobileConnectModal() {
 
                           {ready && (
                             <div className="flex flex-wrap items-center gap-1.5">
-                              <button
-                                type="button"
+                              <Button
+                                variant="primary"
+                                size="xs"
+                                loading={rowBusy}
                                 disabled={
                                   anyBusy ||
                                   hasExternalReverse ||
@@ -1133,44 +1112,40 @@ export function MobileConnectModal() {
                                 }
                                 title={externalHint ?? undefined}
                                 onClick={() => void adbSetUsbCapture(dev.serial, hasReverse)}
-                                className="flex cursor-pointer items-center gap-1 rounded-[6px] bg-accent px-2.5 py-1 text-[11px] font-medium text-accent-fg hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-50"
                               >
-                                {rowBusy ? (
-                                  <Loader2 className="h-3 w-3 animate-spin" />
-                                ) : (
-                                  <Usb className="h-3 w-3" />
-                                )}
+                                {!rowBusy && <Usb className="h-3 w-3" aria-hidden="true" />}
                                 <span>{t("mobile.adbRouteUsb", { port: proxyPort })}</span>
-                              </button>
+                              </Button>
 
                               {!hasExternalReverse && (!hasReverse || ownsReverse) && (
-                                <button
-                                  type="button"
+                                <Button
+                                  variant="secondary"
+                                  size="xs"
                                   disabled={
                                     anyBusy || (!hasReverse && (!connection || Boolean(engineCrash)))
                                   }
                                   onClick={() => void adbToggleDeviceReverse(dev.serial, !hasReverse)}
-                                  className="cursor-pointer rounded-[6px] border border-field-border bg-surface-subtle px-2.5 py-1 text-[11px] font-medium text-fg hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50"
                                 >
                                   {hasReverse
                                     ? t("mobile.adbRemoveReverse")
                                     : t("mobile.adbAddReverse", { port: proxyPort })}
-                                </button>
+                                </Button>
                               )}
 
-                              <button
-                                type="button"
+                              <Button
+                                variant="secondary"
+                                size="xs"
                                 disabled={anyBusy}
                                 onClick={() => void adbPushCaCert(dev.serial)}
-                                className="flex cursor-pointer items-center gap-1 rounded-[6px] border border-field-border bg-surface-subtle px-2.5 py-1 text-[11px] font-medium text-fg hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50"
                               >
-                                <ShieldCheck className="h-3 w-3 text-cyan" />
+                                <ShieldCheck className="h-3 w-3 text-cyan" aria-hidden="true" />
                                 <span>{t("mobile.adbPushCertBtn")}</span>
-                              </button>
+                              </Button>
 
                               {activeIp && (
-                                <button
-                                  type="button"
+                                <Button
+                                  variant="secondary"
+                                  size="xs"
                                   disabled={anyBusy || !listenLan || !connection || Boolean(engineCrash)}
                                   title={
                                     listenLan
@@ -1178,39 +1153,38 @@ export function MobileConnectModal() {
                                       : t("mobile.adbEnableLanHint")
                                   }
                                   onClick={() => void adbSetLanProxy(dev.serial, activeIp)}
-                                  className="cursor-pointer rounded-[6px] border border-field-border bg-surface-subtle px-2.5 py-1 text-[11px] font-medium text-fg hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50"
                                 >
                                   {t("mobile.adbSetWifiBtn", { ip: activeIp, port: proxyPort })}
                                   {!listenLan ? t("mobile.adbEnableLanFirstSuffix") : ""}
-                                </button>
+                                </Button>
                               )}
 
                               {dev.managedByGlass && (
-                                <button
-                                  type="button"
+                                <Button
+                                  variant="danger"
+                                  size="xs"
                                   disabled={anyBusy}
                                   onClick={() => void adbDisconnect(dev.serial)}
-                                  className="cursor-pointer rounded-[6px] border border-danger/25 bg-danger-soft px-2.5 py-1 text-[11px] font-medium text-danger hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
                                 >
                                   {t("mobile.adbDisconnectBtn")}
-                                </button>
+                                </Button>
                               )}
 
                               {(dev.currentProxy || dev.proxyUnknown || dev.proxyManagedByGlass) && (
-                                <button
-                                  type="button"
+                                <Button
+                                  variant="secondary"
+                                  size="xs"
                                   disabled={anyBusy}
                                   onClick={() =>
                                     void (dev.proxyManagedByGlass
                                       ? adbRestoreProxy(dev.serial)
                                       : adbClearProxy(dev.serial))
                                   }
-                                  className="cursor-pointer rounded-[6px] border border-field-border bg-surface-subtle px-2.5 py-1 text-[11px] font-medium text-fg hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50"
                                 >
                                   {dev.proxyManagedByGlass
                                     ? t("mobile.adbRestoreProxy")
                                     : t("mobile.adbClearProxy")}
-                                </button>
+                                </Button>
                               )}
                             </div>
                           )}
@@ -1235,23 +1209,23 @@ export function MobileConnectModal() {
                       {t("mobile.androidCertDesc")}
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    disabled={!androidCertHash || exportingAndroidCert}
+                  <Button
+                    variant="secondary"
+                    size="xs"
+                    loading={exportingAndroidCert}
+                    disabled={!androidCertHash}
                     onClick={() => void handleExportAndroidSystemCert()}
-                    className="flex shrink-0 cursor-pointer items-center gap-1.5 rounded-[6px] border border-field-border bg-field px-2.5 py-1.5 text-[11px] font-medium text-fg shadow-[var(--gp-shadow-low)] hover:bg-surface-hover disabled:opacity-50"
+                    className="shrink-0"
                   >
-                    {exportingAndroidCert ? (
-                      <Loader2 className="h-3 w-3 animate-spin" />
-                    ) : (
-                      <FolderOpen className="h-3 w-3 text-cyan" />
+                    {!exportingAndroidCert && (
+                      <FolderOpen className="h-3 w-3 text-cyan" aria-hidden="true" />
                     )}
                     <span>
                       {t("mobile.androidCertExportBtn", {
                         filename: androidCertHash?.filename ?? ".0",
                       })}
                     </span>
-                  </button>
+                  </Button>
                 </div>
               </div>
             </div>

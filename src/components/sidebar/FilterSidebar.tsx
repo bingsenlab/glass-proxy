@@ -15,7 +15,7 @@ import {
   Wifi,
 } from "lucide-react";
 import { type ReactNode, useMemo, useState } from "react";
-import { Collapsible } from "@/components/ui";
+import { Badge, Button, Collapsible, Input } from "@/components/ui";
 import { formatLocalizedNumber, useT } from "@/i18n";
 import { useAppStore } from "@/store/useAppStore";
 import { useFlowStore } from "@/store/useFlowStore";
@@ -110,14 +110,14 @@ export function FilterSidebar() {
   ];
 
   return (
-    <aside className="flex h-full w-full flex-col border-e border-border bg-surface select-none overflow-hidden">
+    <aside className="gp-sidebar flex h-full w-full flex-col border-e border-border bg-surface select-none overflow-hidden">
       {/* Compact Session Entry + Filter Reset */}
-      <div className="flex items-center justify-between gap-1.5 border-b border-border-subtle px-2.5 py-2">
+      <div className="gp-sidebar-header flex items-center justify-between gap-1.5 border-b border-border-subtle px-2.5 py-2">
         <button
           type="button"
           onClick={() => setSessionsModalOpen(true)}
           title={t("sidebar.manageSessions")}
-          className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-[6px] px-2 py-1 text-left text-xs font-medium text-fg transition-colors hover:bg-surface-hover"
+          className="gp-sidebar-session flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-[var(--gp-radius-control)] px-2 py-1 text-left text-xs font-medium text-fg transition-colors hover:bg-surface-hover"
         >
           <FolderArchive
             className={`h-3.5 w-3.5 shrink-0 ${viewingSessionId ? "text-violet" : "text-fg-secondary"}`}
@@ -125,21 +125,22 @@ export function FilterSidebar() {
           />
           <span className="truncate">{currentSession?.name ?? t("sidebar.filters")}</span>
           {viewingSessionId && (
-            <span className="shrink-0 rounded-[4px] bg-violet-soft px-1 py-0.2 text-[9px] font-medium uppercase text-violet">
+            <Badge tone="violet" className="min-h-0 shrink-0 px-1.5 py-0.5 text-[9px] uppercase">
               {currentSession?.source === "har_import" ? t("sessions.harBadge") : t("sessions.viewingBadge")}
-            </span>
+            </Badge>
           )}
           <ChevronRight className="ms-auto h-3 w-3 shrink-0 text-fg-muted" aria-hidden="true" />
         </button>
         {hasActiveFilters && (
-          <button
-            type="button"
+          <Button
+            variant="ghost"
+            size="xs"
             onClick={resetFilters}
-            className="flex shrink-0 cursor-pointer items-center gap-1 rounded-[5px] px-2 py-0.5 text-[11px] font-medium text-fg hover:bg-accent-soft"
+            className="min-h-0 shrink-0 px-2 py-0.5 text-[11px] text-fg"
           >
             <RotateCcw className="h-3 w-3" aria-hidden="true" />
             <span>{t("common.reset")}</span>
-          </button>
+          </Button>
         )}
       </div>
 
@@ -156,7 +157,7 @@ export function FilterSidebar() {
                   type="button"
                   aria-pressed={active}
                   onClick={() => setProtocolFilter(item.id)}
-                  className="flex w-full cursor-pointer items-center justify-between rounded-[6px] px-2 py-1.5 text-xs text-fg-secondary transition-colors hover:bg-surface-hover hover:text-fg aria-pressed:bg-accent-soft aria-pressed:text-fg aria-pressed:font-medium"
+                  className="gp-sidebar-item flex w-full cursor-pointer items-center justify-between rounded-[var(--gp-radius-control)] px-2 py-1.5 text-xs text-fg-secondary transition-colors hover:bg-surface-hover hover:text-fg aria-pressed:bg-accent-soft aria-pressed:text-fg aria-pressed:font-medium"
                 >
                   <span className="flex items-center gap-2 truncate">
                     <Icon className="h-3.5 w-3.5 shrink-0 opacity-80" aria-hidden="true" />
@@ -182,7 +183,7 @@ export function FilterSidebar() {
                   type="button"
                   aria-pressed={active}
                   onClick={() => setStatusGroupFilter(active ? "all" : item.id)}
-                  className="flex w-full cursor-pointer items-center justify-between rounded-[6px] px-2 py-1.5 text-xs text-fg-secondary transition-colors hover:bg-surface-hover hover:text-fg aria-pressed:bg-accent-soft aria-pressed:text-fg aria-pressed:font-medium"
+                  className="gp-sidebar-item flex w-full cursor-pointer items-center justify-between rounded-[var(--gp-radius-control)] px-2 py-1.5 text-xs text-fg-secondary transition-colors hover:bg-surface-hover hover:text-fg aria-pressed:bg-accent-soft aria-pressed:text-fg aria-pressed:font-medium"
                 >
                   <span className="flex items-center gap-2 truncate">
                     {item.id === "error" ? (
@@ -227,7 +228,7 @@ export function FilterSidebar() {
                     aria-pressed={active}
                     onClick={() => setClientIpFilter(active ? null : entry.ip)}
                     title={`${label} (${entry.ip})`}
-                    className="flex w-full cursor-pointer items-center justify-between rounded-[6px] px-2 py-1.5 text-xs text-fg-secondary transition-colors hover:bg-surface-hover hover:text-fg aria-pressed:bg-accent-soft aria-pressed:text-fg aria-pressed:font-medium"
+                    className="gp-sidebar-item flex w-full cursor-pointer items-center justify-between rounded-[var(--gp-radius-control)] px-2 py-1.5 text-xs text-fg-secondary transition-colors hover:bg-surface-hover hover:text-fg aria-pressed:bg-accent-soft aria-pressed:text-fg aria-pressed:font-medium"
                   >
                     <span className="flex min-w-0 items-center gap-2">
                       <ClientIcon
@@ -255,15 +256,13 @@ export function FilterSidebar() {
         {/* Domains Tree */}
         <SidebarSection title={t("sidebar.domains", { count: facets.hosts.length })}>
           {facets.hosts.length > 6 && (
-            <input
+            <Input
               type="search"
+              technical
               value={hostSearch}
               onChange={(e) => setHostSearch(e.target.value)}
               placeholder={t("sidebar.filterDomainsPlaceholder")}
-              autoCorrect="off"
-              autoCapitalize="none"
-              spellCheck={false}
-              className="mb-1.5 h-7 w-full rounded-[6px] border border-field-border bg-field px-2 text-[11px] text-fg placeholder:text-fg-muted focus:border-accent focus:outline-none"
+              className="mb-1.5 h-7 font-sans text-[11px]"
             />
           )}
           <div className="space-y-0.5">
@@ -279,7 +278,8 @@ export function FilterSidebar() {
                 return (
                   <div
                     key={entry.host}
-                    className={`group flex w-full items-center gap-1 rounded-[6px] px-1.5 py-1 text-xs transition-colors ${
+                    data-active={active}
+                    className={`gp-sidebar-domain group flex w-full items-center gap-1 rounded-[var(--gp-radius-control)] px-1.5 py-1 text-xs transition-colors ${
                       active
                         ? "bg-accent-soft text-fg font-medium"
                         : "text-fg-secondary hover:bg-surface-hover hover:text-fg"

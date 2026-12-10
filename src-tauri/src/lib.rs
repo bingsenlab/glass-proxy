@@ -3,22 +3,24 @@ pub mod tray;
 
 pub use glass_core::{config, error, instance_lock, mobile, platform, proxy_guard, sidecar};
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
 use tracing::{error, warn};
 use tracing_subscriber::EnvFilter;
 
 use config::AppPaths;
+use error::AppError;
 use instance_lock::{acquire_single_instance_lock, AppInstanceLock};
 use mobile::adb::AdbProxyGuard;
 use platform::{default_cert_provider, default_network_provider, default_proxy_provider};
-use proxy_guard::ProxyGuard;
+use proxy_guard::{ExitRestoreOutcome, ProxyGuard};
 use sidecar::process_guard::cleanup_stale_mitmproxy_artifacts;
 use sidecar::{EngineCrashInfo, EngineManager};
 
 /// Managed wrapper around `AppInstanceLock` so in-app updates can explicitly release
-/// `.glassproxy.instance.lock` immediately before installing & restarting the new version.
+/// `.glassproxy.instance.lock` immediately before restarting into the new version,
+/// and safely re-acquire it if an installer launch fails before exit.
 pub struct ManagedInstanceLock(Mutex<Option<AppInstanceLock>>);
 
 impl ManagedInstanceLock {
@@ -31,11 +33,83 @@ impl ManagedInstanceLock {
             let _ = guard.take();
         }
     }
+
+    pub fn is_held(&self) -> bool {
+        self.0.lock().ok().is_some_and(|guard| guard.is_some())
+    }
+
+    pub fn ensure_held(&self) -> Result<(), AppError> {
+        if self.is_held() {
+            Ok(())
+        } else {
+            Err(AppError::Platform(
+                "This GlassProxy window no longer holds the data-directory instance lock. Restart the engine or reopen GlassProxy."
+                    .into(),
+            ))
+        }
+    }
+
+    pub fn reacquire(&self, root_dir: &Path) -> Result<(), AppError> {
+        let mut guard = self
+            .0
+            .lock()
+            .map_err(|_| AppError::Platform("Instance lock mutex poisoned".into()))?;
+        if guard.is_some() {
+            return Ok(());
+        }
+        let lock = acquire_single_instance_lock(root_dir)?;
+        *guard = Some(lock);
+        Ok(())
+    }
 }
 
-/// Idempotent, crash-safe exit sequence shared by OS signals, tray Quit, `RunEvent::Exit`,
-/// and in-app updater restarts. Order matters: restore OS & Android proxies FIRST so the
-/// user never loses connectivity, stop the Python sidecar, then release the single-instance lock.
+/// Recoverable runtime preparation right before installing a verified update:
+/// 1. Restore OS System Proxy and ABORT immediately if restoration fails (keeping sidecar alive so
+///    the host OS is never left pointing at a dead proxy port).
+/// 2. Restore managed Android ADB devices WITHOUT setting `AdbProxyGuard.exiting = true`, so if
+///    installation fails or is cancelled, ADB polling and recovery remain fully functional.
+/// 3. Stop the Python sidecar to release listening ports and remove `runtime.json`.
+///
+/// NOTE: `ManagedInstanceLock` is intentionally kept held here; it is released only at the
+/// irreversible exit/restart handoff (`finalize_runtime_for_update_exit`).
+pub(crate) fn prepare_runtime_for_update_install(app_handle: &AppHandle) -> Result<(), AppError> {
+    if let Some(guard) = app_handle.try_state::<Arc<ProxyGuard>>() {
+        if let ExitRestoreOutcome::Failed(err) = guard.restore_on_exit_checked() {
+            return Err(AppError::coded(
+                "UPDATER_PROXY_RESTORE_FAILED",
+                format!("Failed to restore OS System Proxy before updating: {err}"),
+                Some(
+                    "Your capture engine was kept running to prevent losing internet access. Disable System Proxy manually and retry."
+                        .to_string(),
+                ),
+            ));
+        }
+    }
+    if let Some(adb_g) = app_handle.try_state::<Arc<AdbProxyGuard>>() {
+        mobile::adb::restore_managed_devices_for_route_change(adb_g.inner());
+    }
+    if let Some(engine) = app_handle.try_state::<EngineManager>() {
+        engine.shutdown_blocking();
+    }
+    Ok(())
+}
+
+/// Final irreversible lock/ADB handoff invoked immediately before process replacement
+/// (`app.restart()` on macOS, or Windows `on_before_exit` right before `ShellExecuteW` + `exit(0)`).
+pub(crate) fn finalize_runtime_for_update_exit(app_handle: &AppHandle, mark_adb_exiting: bool) {
+    if mark_adb_exiting {
+        if let Some(adb_g) = app_handle.try_state::<Arc<AdbProxyGuard>>() {
+            adb_g.mark_exiting();
+        }
+    }
+    if let Some(lock) = app_handle.try_state::<ManagedInstanceLock>() {
+        lock.release();
+    }
+}
+
+/// Idempotent, crash-safe exit sequence shared by OS signals, tray Quit, and `RunEvent::Exit`.
+/// Order matters: restore OS & Android proxies FIRST so the user never loses connectivity,
+/// stop the Python sidecar, then release the single-instance lock.
 pub(crate) fn shutdown_runtime_for_exit(app_handle: &AppHandle) {
     if let Some(guard) = app_handle.try_state::<Arc<ProxyGuard>>() {
         guard.restore_on_exit_best_effort();
@@ -65,10 +139,16 @@ fn resolve_app_root(app: &tauri::App) -> PathBuf {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let env_filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("info"))
+        // Prevent tauri_plugin_updater debug logs from ever printing proxy URLs with credentials.
+        .add_directive(
+            "tauri_plugin_updater=info"
+                .parse()
+                .expect("valid tracing directive"),
+        );
     let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
+        .with_env_filter(env_filter)
         .try_init();
 
     let app = tauri::Builder::default()
@@ -285,4 +365,53 @@ pub fn run() {
         }
         _ => {}
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn managed_instance_lock_reacquires_when_free_and_fails_when_contended() {
+        let dir = std::env::temp_dir().join(format!(
+            "gp-managed-lock-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let lock = acquire_single_instance_lock(&dir).expect("initial lock");
+        let managed = ManagedInstanceLock::new(lock);
+        assert!(managed.is_held());
+
+        // Reacquire while already held is an idempotent no-op
+        managed.reacquire(&dir).expect("idempotent reacquire");
+        assert!(managed.is_held());
+
+        // Release and verify ensure_held fails until reacquired
+        managed.release();
+        assert!(!managed.is_held());
+        assert!(managed.ensure_held().is_err());
+        managed.reacquire(&dir).expect("reacquire after free release");
+        assert!(managed.is_held());
+        assert!(managed.ensure_held().is_ok());
+
+        // Release, let another instance hold the lock, and confirm reacquire fails cleanly
+        managed.release();
+        let competing = acquire_single_instance_lock(&dir).expect("competing holder");
+        assert!(managed.reacquire(&dir).is_err());
+        assert!(!managed.is_held());
+
+        drop(competing);
+        managed
+            .reacquire(&dir)
+            .expect("reacquire once competing holder drops");
+        assert!(managed.is_held());
+
+        managed.release();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -10,7 +10,7 @@ import {
 import { useEffect, useId, useRef, useState } from "react";
 import { CodeEditorView, type CodeLanguage } from "@/components/inspector/CodeEditorView";
 import { KeyValueTable } from "@/components/inspector/HeadersTab";
-import { Badge, ModalDialog, TabPanel, Tabs } from "@/components/ui";
+import { Badge, Button, Input, ModalDialog, Select, TabPanel, Tabs } from "@/components/ui";
 import { useT } from "@/i18n";
 import { useAppStore } from "@/store/useAppStore";
 import { useFlowStore } from "@/store/useFlowStore";
@@ -233,19 +233,20 @@ export function ComposeModal() {
 
         {/* URL bar */}
         <div className="flex shrink-0 items-center gap-2 border-b border-border bg-surface-subtle px-4 py-3 text-xs">
-          <select
+          <Select
             value={method}
             onChange={(e) => setMethod(e.target.value)}
-            className="h-8 rounded-[6px] border border-field-border bg-field px-2.5 font-mono-code font-medium text-cyan focus:border-accent focus:outline-none"
+            className="w-auto font-mono-code font-medium text-cyan"
           >
             {METHODS.map((m) => (
               <option key={m} value={m}>
                 {m}
               </option>
             ))}
-          </select>
-          <input
+          </Select>
+          <Input
             type="text"
+            technical
             value={url}
             onChange={(e) => setUrl(e.target.value)}
             onKeyDown={(e) => {
@@ -255,7 +256,7 @@ export function ComposeModal() {
               }
             }}
             placeholder="https://api.example.com/v1/resource"
-            className="h-8 flex-1 rounded-[6px] border border-field-border bg-field px-3 font-mono-code text-xs text-fg focus:border-accent focus:outline-none"
+            className="flex-1"
           />
           <label className="flex shrink-0 cursor-pointer items-center gap-1.5 text-[11px] text-fg-muted">
             <input
@@ -278,15 +279,17 @@ export function ComposeModal() {
             />
             <span>{t("compose.skipTlsLabel")}</span>
           </label>
-          <button
-            type="button"
-            disabled={sending || loadingSource || loadError !== null || !url.trim()}
+          <Button
+            variant="primary"
+            size="sm"
+            loading={sending}
+            disabled={loadingSource || loadError !== null || !url.trim()}
             onClick={() => void handleSend()}
-            className="flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-[6px] bg-accent px-4 font-medium text-accent-fg hover:bg-accent-hover disabled:border disabled:border-border disabled:bg-surface-hover disabled:text-fg-muted"
+            className="shrink-0"
           >
-            {sending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
+            {!sending && <Send className="h-3.5 w-3.5" aria-hidden="true" />}
             <span>{sending ? t("compose.sending") : t("compose.send")}</span>
-          </button>
+          </Button>
         </div>
 
         {(loadError || bodyWarning) && (
@@ -301,14 +304,15 @@ export function ComposeModal() {
               {loadError ? t("compose.loadSourceBanner", { error: loadError }) : bodyWarning}
             </span>
             {loadError && sourceFlowId && (
-              <button
-                type="button"
+              <Button
+                variant="danger"
+                size="xs"
                 onClick={() => setReloadNonce((n) => n + 1)}
-                className="flex shrink-0 cursor-pointer items-center gap-1 rounded-[5px] border border-danger/30 bg-field px-2 py-0.5 text-[10px] font-medium text-danger hover:bg-surface-hover"
+                className="shrink-0"
               >
-                <RefreshCw className="h-3 w-3" />
+                <RefreshCw className="h-3 w-3" aria-hidden="true" />
                 <span>{t("bpEditor.retry")}</span>
-              </button>
+              </Button>
             )}
           </div>
         )}
@@ -336,14 +340,10 @@ export function ComposeModal() {
                 />
               </div>
               {reqTab === "body" && (
-                <button
-                  type="button"
-                  onClick={formatReqJson}
-                  className="flex cursor-pointer items-center gap-1 rounded-[6px] border border-field-border bg-field px-2 py-0.5 text-[10px] font-medium text-fg-secondary hover:bg-surface-hover hover:text-fg"
-                >
-                  <Wand2 className="h-3 w-3 text-cyan" />
+                <Button variant="secondary" size="xs" onClick={formatReqJson}>
+                  <Wand2 className="h-3 w-3 text-cyan" aria-hidden="true" />
                   <span>{t("sse.formatJson")}</span>
-                </button>
+                </Button>
               )}
             </div>
 
@@ -364,8 +364,9 @@ export function ComposeModal() {
                     <div className="h-full overflow-y-auto p-3.5 space-y-2">
                       {headers.map(([k, v], idx) => (
                         <div key={idx} className="flex items-center gap-1.5">
-                          <input
+                          <Input
                             type="text"
+                            technical
                             value={k}
                             onChange={(e) =>
                               setHeaders((prev) =>
@@ -373,10 +374,11 @@ export function ComposeModal() {
                               )
                             }
                             placeholder={t("compose.headerPlaceholder")}
-                            className="h-7 w-40 rounded-[6px] border border-field-border bg-field px-2.5 font-mono-code text-[11px] text-cyan focus:border-accent focus:outline-none"
+                            className="h-7 w-40 text-[11px] text-cyan"
                           />
-                          <input
+                          <Input
                             type="text"
+                            technical
                             value={v}
                             onChange={(e) =>
                               setHeaders((prev) =>
@@ -384,25 +386,26 @@ export function ComposeModal() {
                               )
                             }
                             placeholder={t("bpEditor.headerValuePlaceholder")}
-                            className="h-7 flex-1 rounded-[6px] border border-field-border bg-field px-2.5 font-mono-code text-[11px] text-fg focus:border-accent focus:outline-none"
+                            className="h-7 flex-1 text-[11px]"
                           />
                           <button
                             type="button"
                             onClick={() => setHeaders((prev) => prev.filter((_, i) => i !== idx))}
-                            className="rounded-[6px] p-1 text-fg-muted hover:bg-danger-soft hover:text-danger"
+                            className="cursor-pointer rounded-[var(--gp-radius-control)] p-1 text-fg-muted hover:bg-danger-soft hover:text-danger"
                           >
                             <Trash2 className="h-3.5 w-3.5" />
                           </button>
                         </div>
                       ))}
-                      <button
-                        type="button"
+                      <Button
+                        variant="secondary"
+                        size="xs"
                         onClick={() => setHeaders((prev) => [...prev, ["", ""]])}
-                        className="mt-2 flex cursor-pointer items-center gap-1 rounded-[6px] border border-field-border bg-field px-2.5 py-1 text-[11px] font-medium text-fg-secondary hover:bg-surface-hover hover:text-fg"
+                        className="mt-2"
                       >
-                        <Plus className="h-3 w-3" />
+                        <Plus className="h-3 w-3" aria-hidden="true" />
                         <span>{t("bpEditor.addHeader")}</span>
-                      </button>
+                      </Button>
                     </div>
                   ) : (
                     <CodeEditorView
@@ -463,17 +466,18 @@ export function ComposeModal() {
                       },
                     ]}
                   />
-                  <button
-                    type="button"
+                  <Button
+                    variant="secondary"
+                    size="xs"
                     onClick={() => {
                       selectFlow(result.flow_id);
                       closeComposeModal();
                     }}
-                    className="ml-1 flex cursor-pointer items-center gap-1 rounded-[6px] border border-field-border bg-field px-2 py-0.5 text-[10px] font-medium text-fg hover:bg-surface-hover"
+                    className="ml-1"
                   >
-                    <ExternalLink className="h-3 w-3 text-cyan" />
+                    <ExternalLink className="h-3 w-3 text-cyan" aria-hidden="true" />
                     <span>{t("compose.inspectFlow", { seq: result.seq_id })}</span>
-                  </button>
+                  </Button>
                 </div>
               )}
             </div>

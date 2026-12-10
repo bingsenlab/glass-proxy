@@ -29,6 +29,16 @@ pub struct SystemProxyStatus {
     pub diagnostic: Option<ProxyConflictDiagnostic>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExitRestoreOutcome {
+    /// No active GlassProxy-owned system proxy snapshot needed restoration.
+    NotManaged,
+    /// An active snapshot owned by this process (or a dead owner) was restored cleanly.
+    Restored,
+    /// An active snapshot owned by this process failed to restore after retries.
+    Failed(String),
+}
+
 pub struct ProxyGuard {
     state_path: PathBuf,
     provider: Arc<dyn SystemProxyProvider>,
@@ -234,10 +244,22 @@ impl ProxyGuard {
     }
 
     /// Restores OS proxy on exit/crash ONLY if owned by this process (or a dead owner).
+    /// Returns a 3-state outcome distinguishing "nothing to restore", "restored", and "restore failed"
+    /// so intentional operations (such as in-app updates) can abort before stopping the sidecar.
+    pub fn restore_on_exit_checked(&self) -> ExitRestoreOutcome {
+        let _guard = self.lock.lock().ok();
+        restore_from_disk_with_retries_checked(
+            &self.state_path,
+            self.provider.as_ref(),
+            3,
+            Duration::from_millis(120),
+        )
+    }
+
+    /// Restores OS proxy on exit/crash ONLY if owned by this process (or a dead owner).
     /// Returns `true` if an active snapshot was successfully restored.
     pub fn restore_on_exit_best_effort(&self) -> bool {
-        let _guard = self.lock.lock().ok();
-        restore_from_disk_best_effort(&self.state_path, self.provider.as_ref())
+        matches!(self.restore_on_exit_checked(), ExitRestoreOutcome::Restored)
     }
 }
 
@@ -245,7 +267,12 @@ impl ProxyGuard {
 pub fn restore_global_on_panic_best_effort() {
     if let Some(path) = GLOBAL_STATE_PATH.get() {
         let provider = default_proxy_provider();
-        let _ = restore_from_disk_best_effort(path, provider.as_ref());
+        let _ = restore_from_disk_with_retries_checked(
+            path,
+            provider.as_ref(),
+            3,
+            Duration::from_millis(120),
+        );
     }
 }
 
@@ -269,41 +296,55 @@ fn merge_snapshots(
     }
 }
 
-fn restore_from_disk_best_effort(state_path: &Path, provider: &dyn SystemProxyProvider) -> bool {
-    restore_from_disk_with_retries(state_path, provider, 3, Duration::from_millis(120))
-}
-
-fn restore_from_disk_with_retries(
+fn restore_from_disk_with_retries_checked(
     state_path: &Path,
     provider: &dyn SystemProxyProvider,
     max_attempts: usize,
     retry_delay: Duration,
-) -> bool {
-    let _flock = acquire_state_lock(state_path).ok();
+) -> ExitRestoreOutcome {
+    let _flock = match acquire_state_lock(state_path) {
+        Ok(lock) => lock,
+        Err(err) => {
+            return ExitRestoreOutcome::Failed(format!(
+                "Failed to acquire system proxy backup lock: {err}"
+            ));
+        }
+    };
     let my_pid = std::process::id();
     let attempts = max_attempts.max(1);
-    if let Ok(Some(existing)) = load_state(state_path) {
-        if existing.active && (existing.owner_pid == my_pid || !is_pid_alive(existing.owner_pid)) {
-            for attempt in 1..=attempts {
-                match provider.restore_snapshot(&existing.backup) {
-                    Ok(()) => {
-                        remove_state(state_path);
-                        return true;
-                    }
-                    Err(e) => {
-                        eprintln!(
-                            "[GlassProxy] System proxy restore attempt {attempt}/{attempts} failed during exit/panic: {e}"
-                        );
-                        if attempt < attempts && !retry_delay.is_zero() {
-                            std::thread::sleep(retry_delay);
-                        }
+    let existing = match load_state(state_path) {
+        Ok(Some(state)) => state,
+        Ok(None) => return ExitRestoreOutcome::NotManaged,
+        Err(err) => {
+            return ExitRestoreOutcome::Failed(format!(
+                "Failed to read persisted system proxy backup state: {err}"
+            ));
+        }
+    };
+
+    if existing.active && (existing.owner_pid == my_pid || !is_pid_alive(existing.owner_pid)) {
+        let mut last_err = String::from("Unknown OS proxy restoration error");
+        for attempt in 1..=attempts {
+            match provider.restore_snapshot(&existing.backup) {
+                Ok(()) => {
+                    remove_state(state_path);
+                    return ExitRestoreOutcome::Restored;
+                }
+                Err(e) => {
+                    last_err = e.to_string();
+                    eprintln!(
+                        "[GlassProxy] System proxy restore attempt {attempt}/{attempts} failed during exit/panic: {e}"
+                    );
+                    if attempt < attempts && !retry_delay.is_zero() {
+                        std::thread::sleep(retry_delay);
                     }
                 }
             }
-            return false;
         }
+        return ExitRestoreOutcome::Failed(last_err);
     }
-    false
+
+    ExitRestoreOutcome::NotManaged
 }
 
 fn now_ms() -> u64 {
@@ -628,10 +669,28 @@ mod tests {
         guard.enable("127.0.0.1", 8888).expect("enable proxy");
         *mock.fail_restore_times.lock().unwrap() = 2;
 
-        let ok = restore_from_disk_with_retries(&tmp, mock.as_ref(), 3, Duration::ZERO);
-        assert!(ok);
+        let outcome =
+            restore_from_disk_with_retries_checked(&tmp, mock.as_ref(), 3, Duration::ZERO);
+        assert_eq!(outcome, ExitRestoreOutcome::Restored);
         assert!(!tmp.exists(), "state file should be removed after retry succeeds");
         assert_eq!(mock.restore_calls.lock().unwrap().len(), 1);
+
+        // When no active snapshot exists, checked restore distinguishes NotManaged from Failed
+        let idle = restore_from_disk_with_retries_checked(&tmp, mock.as_ref(), 3, Duration::ZERO);
+        assert_eq!(idle, ExitRestoreOutcome::NotManaged);
+
+        // When an active snapshot fails all retries, checked restore reports Failed and preserves state
+        guard.enable("127.0.0.1", 8888).expect("re-enable proxy");
+        *mock.fail_restore.lock().unwrap() = true;
+        let failed = restore_from_disk_with_retries_checked(&tmp, mock.as_ref(), 2, Duration::ZERO);
+        assert!(matches!(failed, ExitRestoreOutcome::Failed(ref msg) if msg.contains("simulated restore failure")));
+        assert!(tmp.exists(), "state file must remain on disk when restore fails");
+
+        // An existing truncated/empty backup file MUST report Failed rather than NotManaged
+        std::fs::write(&tmp, "").expect("write truncated state file");
+        let corrupted =
+            restore_from_disk_with_retries_checked(&tmp, mock.as_ref(), 1, Duration::ZERO);
+        assert!(matches!(corrupted, ExitRestoreOutcome::Failed(ref msg) if msg.contains("empty/corrupted")));
 
         remove_state(&tmp);
         let _ = std::fs::remove_file(state_file::state_lock_path(&tmp));

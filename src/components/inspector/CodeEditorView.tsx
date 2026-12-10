@@ -3,10 +3,10 @@ import { html } from "@codemirror/lang-html";
 import { javascript } from "@codemirror/lang-javascript";
 import { json } from "@codemirror/lang-json";
 import { xml } from "@codemirror/lang-xml";
-import { defaultHighlightStyle, foldGutter, syntaxHighlighting } from "@codemirror/language";
+import { foldGutter, HighlightStyle, syntaxHighlighting } from "@codemirror/language";
 import { Annotation, Compartment, EditorState, type Extension } from "@codemirror/state";
-import { oneDarkHighlightStyle } from "@codemirror/theme-one-dark";
 import { EditorView, lineNumbers } from "@codemirror/view";
+import { tags } from "@lezer/highlight";
 import { useEffect, useRef } from "react";
 import { type ResolvedTheme, usePreferencesStore } from "@/store/usePreferencesStore";
 
@@ -21,6 +21,86 @@ interface CodeEditorViewProps {
   readOnly?: boolean;
   onChange?: (next: string) => void;
 }
+
+/**
+ * Theme-agnostic syntax highlighting bound to GlassProxy's semantic CSS variables
+ * (`--gp-syntax-*`), so switching between theme presets (Frosted Grid / Prism Glass)
+ * and Light / Dark modes re-skins all open editors instantaneously without remounting.
+ */
+const glassHighlightStyle = HighlightStyle.define([
+  {
+    tag: [tags.keyword, tags.modifier, tags.controlKeyword, tags.definitionKeyword],
+    color: "var(--gp-syntax-keyword)",
+  },
+  {
+    tag: [tags.string, tags.special(tags.string), tags.inserted],
+    color: "var(--gp-syntax-string)",
+  },
+  {
+    tag: [tags.regexp, tags.escape],
+    color: "var(--gp-syntax-tag)",
+  },
+  {
+    tag: [tags.number, tags.integer, tags.float, tags.unit],
+    color: "var(--gp-syntax-number)",
+  },
+  {
+    tag: [
+      tags.propertyName,
+      tags.attributeName,
+      tags.labelName,
+      tags.definition(tags.variableName),
+    ],
+    color: "var(--gp-syntax-property)",
+  },
+  {
+    tag: [tags.comment, tags.lineComment, tags.blockComment, tags.docComment, tags.meta],
+    color: "var(--gp-syntax-comment)",
+    fontStyle: "italic",
+  },
+  {
+    tag: [tags.bool, tags.null, tags.atom, tags.self],
+    color: "var(--gp-syntax-bool)",
+  },
+  {
+    tag: [tags.tagName, tags.typeName, tags.className, tags.deleted],
+    color: "var(--gp-syntax-tag)",
+  },
+  {
+    tag: [tags.operator, tags.punctuation, tags.bracket, tags.separator],
+    color: "var(--gp-syntax-operator)",
+  },
+  {
+    tag: [tags.function(tags.variableName), tags.function(tags.propertyName)],
+    color: "var(--gp-syntax-property)",
+  },
+  {
+    tag: tags.heading,
+    color: "var(--gp-syntax-keyword)",
+    fontWeight: "600",
+  },
+  {
+    tag: tags.strong,
+    fontWeight: "600",
+  },
+  {
+    tag: tags.emphasis,
+    fontStyle: "italic",
+  },
+  {
+    tag: tags.strikethrough,
+    textDecoration: "line-through",
+  },
+  {
+    tag: [tags.url, tags.link],
+    color: "var(--gp-syntax-property)",
+    textDecoration: "underline",
+  },
+  {
+    tag: tags.invalid,
+    color: "var(--gp-danger)",
+  },
+]);
 
 const glassBaseTheme = EditorView.theme({
   "&": {
@@ -46,72 +126,41 @@ const glassBaseTheme = EditorView.theme({
   ".cm-activeLine": {
     backgroundColor: "color-mix(in oklab, var(--gp-accent) 5%, transparent)",
   },
+  ".cm-foldPlaceholder": {
+    backgroundColor: "var(--gp-surface-subtle)",
+    border: "1px solid var(--gp-border)",
+    color: "var(--gp-fg-muted)",
+  },
   ".cm-content": {
     padding: "10px 0",
     caretColor: "var(--gp-accent)",
   },
-  ".cm-cursor": {
+  ".cm-cursor, .cm-dropCursor": {
     borderLeftColor: "var(--gp-accent)",
+  },
+  ".cm-selectionBackground, ::selection": {
+    backgroundColor: "var(--gp-syntax-selection) !important",
+  },
+  "&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground": {
+    backgroundColor: "var(--gp-syntax-selection)",
   },
   "&.cm-focused": {
     outline: "none",
   },
 });
 
-const glassLightTheme = [
-  syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
-  EditorView.theme(
-    {
-      "&": {
-        backgroundColor: "transparent",
-        color: "#1b1c19",
-      },
-      ".cm-selectionBackground, ::selection": {
-        backgroundColor: "rgba(29, 30, 27, 0.14) !important",
-      },
-      ".cm-cursor": {
-        borderLeftColor: "#1d1e1b",
-      },
-    },
-    { dark: false },
-  ),
+const glassLightMode = [
+  syntaxHighlighting(glassHighlightStyle),
+  EditorView.theme({}, { dark: false }),
 ];
 
-const glassDarkTheme = [
-  syntaxHighlighting(oneDarkHighlightStyle, { fallback: true }),
-  EditorView.theme(
-    {
-      "&": {
-        backgroundColor: "transparent",
-        color: "#ecebe5",
-      },
-      ".cm-gutters": {
-        backgroundColor: "var(--gp-surface)",
-        borderRight: "1px solid var(--gp-border-subtle)",
-        color: "var(--gp-fg-muted)",
-      },
-      ".cm-activeLineGutter": {
-        backgroundColor: "transparent",
-        color: "var(--gp-fg)",
-      },
-      ".cm-foldPlaceholder": {
-        backgroundColor: "var(--gp-surface-subtle)",
-        border: "1px solid var(--gp-border)",
-        color: "var(--gp-fg-muted)",
-      },
-      ".cm-selectionBackground, ::selection": {
-        backgroundColor: "rgba(233, 232, 225, 0.18) !important",
-      },
-      ".cm-cursor": {
-        borderLeftColor: "#e9e8e1",
-      },
-    },
-    { dark: true },
-  ),
+const glassDarkMode = [
+  syntaxHighlighting(glassHighlightStyle),
+  EditorView.theme({}, { dark: true }),
 ];
 
 function themeExtension(theme: ResolvedTheme): Extension {
-  return theme === "dark" ? glassDarkTheme : glassLightTheme;
+  return theme === "dark" ? glassDarkMode : glassLightMode;
 }
 
 function languageExtension(lang: CodeLanguage): Extension {

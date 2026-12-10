@@ -60,7 +60,7 @@ export const FlowRow = memo(function FlowRow({
       aria-selected={selected}
       onClick={() => onSelect(flow.id)}
       onContextMenu={(e) => onContextMenu(e, flow)}
-      className={`gp-flow-grid h-[var(--gp-row-height)] w-full cursor-pointer items-center border-b border-border-subtle px-2.5 text-xs font-mono-code transition-colors select-none ${
+      className={`gp-flow-grid gp-flow-row h-[var(--gp-row-height)] w-full cursor-pointer items-center border-b border-border-subtle px-2.5 text-xs font-mono-code transition-colors select-none ${
         selected
           ? "bg-surface-active text-fg shadow-[inset_2px_0_0_var(--gp-accent)]"
           : isPaused
@@ -78,7 +78,7 @@ export const FlowRow = memo(function FlowRow({
       {/* Method */}
       <span className="pe-1">
         <span
-          className={`inline-block rounded-[5px] border px-1.5 py-0.2 text-[10px] font-medium tracking-tight ${methodBadgeClass(flow.method)}`}
+          className={`gp-method-badge inline-block rounded-[var(--gp-radius-badge)] border px-1.5 py-0.2 text-[10px] font-medium tracking-tight ${methodBadgeClass(flow.method)}`}
         >
           {flow.method}
         </span>

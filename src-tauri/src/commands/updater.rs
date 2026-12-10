@@ -1,7 +1,9 @@
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use reqwest::header::{HeaderValue, ACCEPT};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_updater::{Update, UpdaterExt};
@@ -9,20 +11,32 @@ use tokio::sync::Mutex;
 use tracing::{error, info, warn};
 use url::Url;
 
+use crate::config::AppPaths;
 use crate::error::AppError;
 use crate::proxy_guard::ProxyGuard;
 use crate::sidecar::EngineManager;
+use crate::ManagedInstanceLock;
 
 pub const RELEASES_BASE_URL: &str = "https://github.com/bingsenlab/glass-proxy/releases";
 pub const RELEASES_LATEST_URL: &str = "https://github.com/bingsenlab/glass-proxy/releases/latest";
 const UPDATE_CHECK_TIMEOUT: Duration = Duration::from_secs(20);
+const UPDATE_DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+const UPDATE_DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(45);
+const MAX_UPDATE_PACKAGE_BYTES: usize = 512 * 1024 * 1024; // 512 MiB safety cap
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(80);
 const PROGRESS_EVENT_NAME: &str = "updater-progress";
+const UPDATER_USER_AGENT: &str = concat!("GlassProxy-Updater/", env!("CARGO_PKG_VERSION"));
 
 #[derive(Default)]
 pub struct UpdaterState {
     pending: Mutex<Option<Update>>,
     installing: AtomicBool,
+}
+
+impl UpdaterState {
+    pub fn is_installing(&self) -> bool {
+        self.installing.load(Ordering::SeqCst)
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -57,7 +71,11 @@ pub struct UpdaterProgressEvent {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum UpdaterProxyPolicy {
-    Upstream(Url),
+    /// Clean proxy URL (credentials stripped) plus optional raw `user:pass` Basic credentials.
+    Upstream {
+        proxy_url: Url,
+        auth: Option<String>,
+    },
     DirectNoProxy,
     SystemDefault,
 }
@@ -71,7 +89,8 @@ fn is_loopback_host(host: &str) -> bool {
 
 /// Resolve a deadlock-free network proxy strategy for update checks and downloads:
 /// 1. If the user configured an upstream proxy (e.g. Surge / Clash / corporate proxy) that does not
-///    point back to GlassProxy's own port, route updater requests through it.
+///    point back to GlassProxy's own port, route updater requests through it — keeping credentials
+///    separate from the proxy URL to prevent percent-decoding corruption and debug-log leakage.
 /// 2. Otherwise, if GlassProxy currently owns the OS System Proxy, explicitly disable proxies
 ///    (`no_proxy`) so update traffic never loops through our own local proxy (where throttling,
 ///    offline chaos, untrusted CA, or engine shutdown would break updates).
@@ -90,15 +109,28 @@ pub(crate) fn resolve_updater_proxy_policy(
                 && parsed.port_or_known_default() == Some(local_proxy_port);
 
             if valid_scheme && parsed.host_str().is_some() && !points_to_self {
-                if let Some(auth) = upstream_auth.map(str::trim).filter(|s| !s.is_empty()) {
-                    if let Some((user, pass)) = auth.split_once(':') {
-                        let _ = parsed.set_username(user);
-                        let _ = parsed.set_password(Some(pass));
-                    } else {
-                        let _ = parsed.set_username(auth);
+                let explicit_auth = upstream_auth
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+
+                let inline_auth = if !parsed.username().is_empty() || parsed.password().is_some() {
+                    let u = parsed.username().to_string();
+                    match parsed.password() {
+                        Some(p) => Some(format!("{u}:{p}")),
+                        None => Some(u),
                     }
-                }
-                return UpdaterProxyPolicy::Upstream(parsed);
+                } else {
+                    None
+                };
+
+                let _ = parsed.set_username("");
+                let _ = parsed.set_password(None);
+
+                return UpdaterProxyPolicy::Upstream {
+                    proxy_url: parsed,
+                    auth: explicit_auth.or(inline_auth),
+                };
             }
         }
     }
@@ -108,6 +140,150 @@ pub(crate) fn resolve_updater_proxy_policy(
     } else {
         UpdaterProxyPolicy::SystemDefault
     }
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+pub(crate) fn encode_basic_proxy_auth(auth: &str) -> Result<HeaderValue, AppError> {
+    let raw = if auth.contains(':') {
+        auth.to_string()
+    } else {
+        format!("{auth}:")
+    };
+    let header = format!("Basic {}", base64_encode(raw.as_bytes()));
+    HeaderValue::from_str(&header)
+        .map_err(|e| AppError::Config(format!("Invalid upstream proxy credentials: {e}")))
+}
+
+/// Escape literal `%` before embedding into a `Url` passed to `tauri-plugin-updater` (`check()`),
+/// because `url::Url::set_username`/`set_password` preserves `%XX` sequences while `reqwest`'s
+/// proxy URL parser later percent-decodes them (which would otherwise corrupt passwords containing `%2F`).
+pub(crate) fn upstream_url_with_escaped_auth(proxy_url: &Url, auth: Option<&str>) -> Url {
+    let mut url = proxy_url.clone();
+    if let Some(auth_str) = auth.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some((user, pass)) = auth_str.split_once(':') {
+            let _ = url.set_username(&user.replace('%', "%25"));
+            let _ = url.set_password(Some(&pass.replace('%', "%25")));
+        } else {
+            let _ = url.set_username(&auth_str.replace('%', "%25"));
+        }
+    }
+    url
+}
+
+pub(crate) fn build_updater_http_client(
+    policy: &UpdaterProxyPolicy,
+    connect_timeout: Duration,
+    read_timeout: Duration,
+) -> Result<reqwest::Client, AppError> {
+    let mut builder = reqwest::Client::builder()
+        .user_agent(UPDATER_USER_AGENT)
+        .connect_timeout(connect_timeout)
+        .read_timeout(read_timeout);
+
+    match policy {
+        UpdaterProxyPolicy::Upstream { proxy_url, auth } => {
+            let mut proxy = reqwest::Proxy::all(proxy_url.as_str()).map_err(|e| {
+                AppError::Config(format!("Invalid upstream proxy URL for update download: {e}"))
+            })?;
+            if let Some(auth_str) = auth.as_deref() {
+                proxy = proxy.custom_http_auth(encode_basic_proxy_auth(auth_str)?);
+            }
+            builder = builder.proxy(proxy);
+        }
+        UpdaterProxyPolicy::DirectNoProxy => {
+            builder = builder.no_proxy();
+        }
+        UpdaterProxyPolicy::SystemDefault => {}
+    }
+
+    builder.build().map_err(|e| {
+        AppError::coded(
+            "UPDATER_INIT_FAILED",
+            format!("Failed to initialize updater HTTP client: {e}"),
+            None,
+        )
+    })
+}
+
+/// On macOS, `tauri-plugin-updater` replaces the `.app` bundle directory — or, if invoked from an
+/// unpackaged executable (such as `target/debug/glass-proxy` in `pnpm tauri dev`), falls back to
+/// replacing the executable's entire parent directory! Verify we are genuinely inside a valid
+/// `<Name>.app/Contents/MacOS/<binary>` bundle with an `Info.plist` before permitting installation.
+pub(crate) fn validate_macos_install_target(exe_path: &Path) -> Result<(), AppError> {
+    let resolved = std::fs::canonicalize(exe_path).unwrap_or_else(|_| exe_path.to_path_buf());
+    let macos_dir = resolved.parent();
+    let contents_dir = macos_dir.and_then(Path::parent);
+    let app_dir = contents_dir.and_then(Path::parent);
+
+    let in_macos_dir = macos_dir
+        .and_then(Path::file_name)
+        .and_then(|n| n.to_str())
+        == Some("MacOS");
+    let in_contents_dir = contents_dir
+        .and_then(Path::file_name)
+        .and_then(|n| n.to_str())
+        == Some("Contents");
+    let has_app_ext = app_dir
+        .and_then(Path::extension)
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("app"));
+    let has_info_plist = contents_dir.is_some_and(|c| c.join("Info.plist").is_file());
+
+    if in_macos_dir && in_contents_dir && has_app_ext && has_info_plist {
+        Ok(())
+    } else {
+        Err(AppError::coded(
+            "UPDATER_UNPACKAGED_BINARY",
+            "In-app updates are only supported when running from an installed GlassProxy.app bundle."
+                .to_string(),
+            Some("Download the latest DMG manually from GitHub Releases.".to_string()),
+        ))
+    }
+}
+
+pub(crate) fn validate_expected_version(
+    pending_version: &str,
+    expected_version: Option<&str>,
+) -> Result<(), AppError> {
+    let Some(expected) = expected_version
+        .map(str::trim)
+        .map(|s| s.trim_start_matches('v'))
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(());
+    };
+    let actual = pending_version.trim().trim_start_matches('v');
+    if actual != expected {
+        return Err(AppError::coded(
+            "UPDATER_VERSION_MISMATCH",
+            format!("Pending update changed from v{expected} to v{actual}. Please review and retry."),
+            None,
+        ));
+    }
+    Ok(())
 }
 
 /// Restrict external release page openings strictly to official GlassProxy GitHub Releases URLs.
@@ -189,6 +365,21 @@ fn release_tag_url(version: &str) -> String {
     format!("{RELEASES_BASE_URL}/tag/v{clean}")
 }
 
+fn current_proxy_policy(engine: &EngineManager, proxy_guard: &ProxyGuard) -> UpdaterProxyPolicy {
+    let opts = engine.current_options();
+    let local_port = engine
+        .current_connection()
+        .map(|c| c.proxy_port)
+        .unwrap_or(opts.proxy_port);
+    let self_proxy_active = proxy_guard.is_active();
+    resolve_updater_proxy_policy(
+        opts.upstream_proxy.as_deref(),
+        opts.upstream_auth.as_deref(),
+        local_port,
+        self_proxy_active,
+    )
+}
+
 fn emit_progress(
     app: &AppHandle,
     phase: &'static str,
@@ -231,10 +422,20 @@ pub async fn check_for_update(
     proxy_guard: State<'_, Arc<ProxyGuard>>,
     state: State<'_, UpdaterState>,
 ) -> Result<UpdateCheckResult, AppError> {
+    if state.installing.load(Ordering::SeqCst) {
+        return Err(AppError::coded(
+            "UPDATER_BUSY",
+            "An update installation is already in progress.".to_string(),
+            None,
+        ));
+    }
+
     let current_version = app.package_info().version.to_string();
 
     let Some(pubkey) = configured_pubkey(&app) else {
-        *state.pending.lock().await = None;
+        if !state.installing.load(Ordering::SeqCst) {
+            *state.pending.lock().await = None;
+        }
         return Ok(UpdateCheckResult {
             current_version,
             available: false,
@@ -246,20 +447,28 @@ pub async fn check_for_update(
         });
     };
 
-    let opts = engine.current_options();
-    let local_port = engine
-        .current_connection()
-        .map(|c| c.proxy_port)
-        .unwrap_or(opts.proxy_port);
-    let self_proxy_active = proxy_guard.is_active();
-    let policy = resolve_updater_proxy_policy(
-        opts.upstream_proxy.as_deref(),
-        opts.upstream_auth.as_deref(),
-        local_port,
-        self_proxy_active,
-    );
+    let policy = current_proxy_policy(&engine, proxy_guard.inner());
 
-    let mut builder = app.updater_builder().pubkey(pubkey);
+    let mut builder = app
+        .updater_builder()
+        .pubkey(pubkey)
+        .configure_client(|client| {
+            client
+                .connect_timeout(UPDATE_CHECK_TIMEOUT)
+                .read_timeout(UPDATE_CHECK_TIMEOUT)
+        });
+
+    // On Windows, override the default `cleanup_before_exit()` hook (which hides the window and
+    // tears down tray resources BEFORE `ShellExecuteW` launches the installer) so that if
+    // launching NSIS/MSI fails, the user keeps a visible modal to restart the engine or download
+    // manually. We only release `ManagedInstanceLock` right before `ShellExecuteW` + `exit(0)`.
+    #[cfg(windows)]
+    {
+        let win_app = app.clone();
+        builder = builder.on_before_exit(move || {
+            crate::finalize_runtime_for_update_exit(&win_app, false);
+        });
+    }
 
     #[cfg(debug_assertions)]
     if let Some(ep) = debug_override_endpoint() {
@@ -269,15 +478,15 @@ pub async fn check_for_update(
             .map_err(|e| AppError::Config(format!("Invalid debug updater endpoint: {e}")))?;
     }
 
-    match policy {
-        UpdaterProxyPolicy::Upstream(proxy_url) => {
+    match &policy {
+        UpdaterProxyPolicy::Upstream { proxy_url, auth } => {
             info!(
                 scheme = proxy_url.scheme(),
                 host = ?proxy_url.host_str(),
                 port = ?proxy_url.port_or_known_default(),
                 "Checking for updates via configured upstream proxy"
             );
-            builder = builder.proxy(proxy_url);
+            builder = builder.proxy(upstream_url_with_escaped_auth(proxy_url, auth.as_deref()));
         }
         UpdaterProxyPolicy::DirectNoProxy => {
             info!("GlassProxy system proxy is active; bypassing local proxy for update check");
@@ -286,9 +495,13 @@ pub async fn check_for_update(
         UpdaterProxyPolicy::SystemDefault => {}
     }
 
-    let updater = builder
-        .build()
-        .map_err(|e| AppError::coded("UPDATER_INIT_FAILED", format!("Failed to initialize updater: {e}"), None))?;
+    let updater = builder.build().map_err(|e| {
+        AppError::coded(
+            "UPDATER_INIT_FAILED",
+            format!("Failed to initialize updater: {e}"),
+            None,
+        )
+    })?;
 
     let check_outcome = tokio::time::timeout(UPDATE_CHECK_TIMEOUT, updater.check())
         .await
@@ -306,6 +519,14 @@ pub async fn check_for_update(
                 None,
             )
         })?;
+
+    if state.installing.load(Ordering::SeqCst) {
+        return Err(AppError::coded(
+            "UPDATER_BUSY",
+            "An update installation started while checking for updates.".to_string(),
+            None,
+        ));
+    }
 
     if let Some(update) = check_outcome {
         let version = update.version.clone();
@@ -345,7 +566,12 @@ pub async fn check_for_update(
 #[tauri::command]
 pub async fn download_and_install_update(
     app: AppHandle,
+    engine: State<'_, EngineManager>,
+    proxy_guard: State<'_, Arc<ProxyGuard>>,
+    paths: State<'_, AppPaths>,
+    instance_lock: State<'_, ManagedInstanceLock>,
     state: State<'_, UpdaterState>,
+    expected_version: Option<String>,
 ) -> Result<(), AppError> {
     if state
         .installing
@@ -360,6 +586,14 @@ pub async fn download_and_install_update(
     }
     let _guard = InstallingGuard(&state.installing);
 
+    #[cfg(target_os = "macos")]
+    {
+        let exe = std::env::current_exe().map_err(|e| {
+            AppError::Platform(format!("Unable to resolve current executable path: {e}"))
+        })?;
+        validate_macos_install_target(&exe)?;
+    }
+
     let update = state.pending.lock().await.clone().ok_or_else(|| {
         AppError::coded(
             "UPDATER_NO_PENDING",
@@ -368,70 +602,172 @@ pub async fn download_and_install_update(
         )
     })?;
 
-    info!(version = %update.version, "Starting verified download of GlassProxy update");
+    validate_expected_version(&update.version, expected_version.as_deref())?;
+
+    #[cfg(not(debug_assertions))]
+    if update.download_url.scheme() != "https" {
+        return Err(AppError::coded(
+            "UPDATER_DOWNLOAD_FAILED",
+            "Refusing to download update over non-HTTPS transport.".to_string(),
+            Some("Download the latest release manually from GitHub Releases.".to_string()),
+        ));
+    }
+
+    // Dynamically re-resolve proxy policy at download time so toggling System Proxy or changing
+    // upstream proxy between check and install never causes self-proxy deadlocks or stale routes.
+    let policy = current_proxy_policy(&engine, proxy_guard.inner());
+    match &policy {
+        UpdaterProxyPolicy::Upstream { proxy_url, .. } => {
+            info!(
+                version = %update.version,
+                scheme = proxy_url.scheme(),
+                host = ?proxy_url.host_str(),
+                port = ?proxy_url.port_or_known_default(),
+                "Downloading update via configured upstream proxy"
+            );
+        }
+        UpdaterProxyPolicy::DirectNoProxy => {
+            info!(
+                version = %update.version,
+                "GlassProxy system proxy is active; bypassing local proxy for update download"
+            );
+        }
+        UpdaterProxyPolicy::SystemDefault => {
+            info!(version = %update.version, "Starting verified download of GlassProxy update");
+        }
+    }
+
+    let client = build_updater_http_client(
+        &policy,
+        UPDATE_DOWNLOAD_CONNECT_TIMEOUT,
+        UPDATE_DOWNLOAD_READ_TIMEOUT,
+    )?;
+
     emit_progress(&app, "downloading", 0, None);
 
-    let mut downloaded: u64 = 0;
-    let mut total_known: Option<u64> = None;
-    let mut last_emit = Instant::now() - PROGRESS_EMIT_INTERVAL;
-    let app_for_chunk = app.clone();
-    let app_for_finish = app.clone();
-
-    // `update.download` streams the artifact AND verifies the Minisign signature before returning.
-    // If download or verification fails, active capture / OS proxy / sidecar remain completely untouched.
-    let bytes = update
-        .download(
-            move |chunk_len, content_len| {
-                downloaded = downloaded.saturating_add(chunk_len as u64);
-                if content_len.is_some() {
-                    total_known = content_len;
-                }
-                let finished = total_known.is_some_and(|t| downloaded >= t);
-                if finished || last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
-                    last_emit = Instant::now();
-                    emit_progress(&app_for_chunk, "downloading", downloaded, total_known);
-                }
-            },
-            move || {
-                emit_progress(&app_for_finish, "verifying", downloaded, total_known);
-            },
-        )
+    let mut response = client
+        .get(update.download_url.clone())
+        .header(ACCEPT, HeaderValue::from_static("application/octet-stream"))
+        .send()
         .await
         .map_err(|e| {
-            warn!(error = %e, "Update download or signature verification failed");
+            warn!(error = %e, "Update download request failed");
             AppError::coded(
                 "UPDATER_DOWNLOAD_FAILED",
-                format!("Failed to download or verify update: {e}"),
+                format!("Failed to download update: {e}"),
                 Some("You can retry or download the installer manually from GitHub Releases.".to_string()),
             )
         })?;
 
+    if !response.status().is_success() {
+        return Err(AppError::coded(
+            "UPDATER_DOWNLOAD_FAILED",
+            format!("Update download failed with HTTP status {}", response.status()),
+            Some("You can retry or download the installer manually from GitHub Releases.".to_string()),
+        ));
+    }
+
+    let total_known = response.content_length();
+    if let Some(total) = total_known {
+        if total as usize > MAX_UPDATE_PACKAGE_BYTES {
+            return Err(AppError::coded(
+                "UPDATER_DOWNLOAD_FAILED",
+                format!("Update package size ({total} bytes) exceeds safety limit."),
+                None,
+            ));
+        }
+    }
+
+    let mut bytes = Vec::with_capacity(
+        total_known
+            .map(|n| (n as usize).min(64 * 1024 * 1024))
+            .unwrap_or(0),
+    );
+    let mut downloaded: u64 = 0;
+    let mut last_emit = Instant::now() - PROGRESS_EMIT_INTERVAL;
+
+    while let Some(chunk) = response.chunk().await.map_err(|e| {
+        warn!(error = %e, downloaded, "Update download stream interrupted or timed out");
+        AppError::coded(
+            "UPDATER_DOWNLOAD_FAILED",
+            format!("Update download interrupted: {e}"),
+            Some("Check your network connection, retry, or download manually from GitHub Releases.".to_string()),
+        )
+    })? {
+        if bytes.len().saturating_add(chunk.len()) > MAX_UPDATE_PACKAGE_BYTES {
+            return Err(AppError::coded(
+                "UPDATER_DOWNLOAD_FAILED",
+                "Update package exceeded maximum allowed size while downloading.".to_string(),
+                None,
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+        downloaded = bytes.len() as u64;
+        let finished = total_known.is_some_and(|t| downloaded >= t);
+        if finished || last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
+            last_emit = Instant::now();
+            emit_progress(&app, "downloading", downloaded, total_known);
+        }
+    }
+
+    let final_total = total_known.or(Some(downloaded));
+    emit_progress(&app, "verifying", downloaded, final_total);
+
+    // Cryptographically verify Minisign signature and signed version BEFORE touching OS proxy,
+    // Android ADB devices, or the running capture engine.
+    let bytes_for_verify = bytes;
+    let update_for_verify = update.clone();
+    let verified_bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
+        update_for_verify
+            .verify(&bytes_for_verify)
+            .map_err(|e| format!("Signature verification failed: {e}"))?;
+        Ok(bytes_for_verify)
+    })
+    .await
+    .map_err(|e| AppError::Platform(format!("Update verification task panicked: {e}")))?
+    .map_err(|err_msg| {
+        warn!(error = %err_msg, "Update Minisign verification failed");
+        AppError::coded(
+            "UPDATER_DOWNLOAD_FAILED",
+            err_msg,
+            Some("Download the latest release manually from GitHub Releases.".to_string()),
+        )
+    })?;
+
     info!(
         version = %update.version,
-        size_bytes = bytes.len(),
+        size_bytes = verified_bytes.len(),
         "Update verified successfully; gracefully restoring proxies and stopping engine before install"
     );
+
+    // Prepare runtime (abort immediately if OS System Proxy fails to restore so engine stays alive).
+    let app_for_prep = app.clone();
+    tokio::task::spawn_blocking(move || crate::prepare_runtime_for_update_install(&app_for_prep))
+        .await
+        .map_err(|e| AppError::Platform(format!("Update preparation task panicked: {e}")))??;
+
     emit_progress(
         &app,
         "installing",
-        bytes.len() as u64,
-        Some(bytes.len() as u64),
+        verified_bytes.len() as u64,
+        Some(verified_bytes.len() as u64),
     );
 
-    // Gracefully restore OS system proxy, restore managed Android ADB devices,
-    // stop the Python sidecar, and release the single-instance lock BEFORE replacing binaries.
-    let app_for_install = app.clone();
     let install_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
-        crate::shutdown_runtime_for_exit(&app_for_install);
         update
-            .install(&bytes)
+            .install(&verified_bytes)
             .map_err(|e| format!("Failed to install update package: {e}"))
     })
     .await
     .map_err(|e| AppError::Platform(format!("Update installer task panicked: {e}")))?;
 
     if let Err(err_msg) = install_res {
-        error!(error = %err_msg, "Update installation failed after runtime shutdown");
+        error!(error = %err_msg, "Update installation failed after runtime preparation");
+        // On Windows, `on_before_exit` released `ManagedInstanceLock` before `ShellExecuteW` failed.
+        // Re-acquire immediately so this live GUI does not run unlocked alongside another instance.
+        if let Err(lock_err) = instance_lock.reacquire(&paths.root_dir) {
+            warn!(error = %lock_err, "Failed to re-acquire instance lock after failed install");
+        }
         return Err(AppError::coded(
             "UPDATER_INSTALL_FAILED",
             err_msg,
@@ -442,8 +778,9 @@ pub async fn download_and_install_update(
     *state.pending.lock().await = None;
     emit_progress(&app, "restarting", 1, Some(1));
 
-    // Brief yield so the UI can paint the "Restarting..." state before process replacement.
+    // Brief yield so the UI can paint the "Restarting..." state before releasing the lock & restarting.
     tokio::time::sleep(Duration::from_millis(120)).await;
+    crate::finalize_runtime_for_update_exit(&app, true);
     app.restart();
 }
 
@@ -483,23 +820,71 @@ mod tests {
     use super::*;
 
     #[test]
-    fn updater_proxy_policy_prefers_valid_upstream_and_injects_auth() {
+    fn updater_proxy_policy_keeps_credentials_out_of_proxy_url() {
         let policy = resolve_updater_proxy_policy(
             Some("http://127.0.0.1:7890"),
-            Some("alice:secret"),
+            Some("alice:p%2Fsecret"),
             8888,
             true,
         );
         match policy {
-            UpdaterProxyPolicy::Upstream(url) => {
-                assert_eq!(url.scheme(), "http");
-                assert_eq!(url.host_str(), Some("127.0.0.1"));
-                assert_eq!(url.port(), Some(7890));
-                assert_eq!(url.username(), "alice");
-                assert_eq!(url.password(), Some("secret"));
+            UpdaterProxyPolicy::Upstream { proxy_url, auth } => {
+                assert_eq!(proxy_url.scheme(), "http");
+                assert_eq!(proxy_url.host_str(), Some("127.0.0.1"));
+                assert_eq!(proxy_url.port(), Some(7890));
+                assert_eq!(proxy_url.username(), "");
+                assert_eq!(proxy_url.password(), None);
+                assert_eq!(auth.as_deref(), Some("alice:p%2Fsecret"));
+
+                // Escaped URL for tauri-plugin-updater check() preserves literal `%2F` across percent-decode
+                let escaped = upstream_url_with_escaped_auth(&proxy_url, auth.as_deref());
+                assert_eq!(escaped.password(), Some("p%252Fsecret"));
             }
             other => panic!("expected Upstream policy, got {other:?}"),
         }
+
+        // Inline credentials in URL are also stripped out of `proxy_url`
+        let inline = resolve_updater_proxy_policy(
+            Some("http://bob:pass@127.0.0.1:7890"),
+            None,
+            8888,
+            false,
+        );
+        match inline {
+            UpdaterProxyPolicy::Upstream { proxy_url, auth } => {
+                assert_eq!(proxy_url.as_str(), "http://127.0.0.1:7890/");
+                assert_eq!(auth.as_deref(), Some("bob:pass"));
+            }
+            other => panic!("expected Upstream policy, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn encode_basic_proxy_auth_preserves_literal_percent_sequences() {
+        let header = encode_basic_proxy_auth("alice:p%2Fsecret").expect("valid basic auth");
+        // Base64("alice:p%2Fsecret") == "YWxpY2U6cCUyRnNlY3JldA=="
+        assert_eq!(header.to_str().unwrap(), "Basic YWxpY2U6cCUyRnNlY3JldA==");
+    }
+
+    #[test]
+    fn build_updater_http_client_supports_all_proxy_policies() {
+        let up = UpdaterProxyPolicy::Upstream {
+            proxy_url: Url::parse("http://127.0.0.1:7890").unwrap(),
+            auth: Some("alice:p%2Fsecret".to_string()),
+        };
+        assert!(build_updater_http_client(&up, Duration::from_secs(5), Duration::from_secs(10)).is_ok());
+        assert!(build_updater_http_client(
+            &UpdaterProxyPolicy::DirectNoProxy,
+            Duration::from_secs(5),
+            Duration::from_secs(10)
+        )
+        .is_ok());
+        assert!(build_updater_http_client(
+            &UpdaterProxyPolicy::SystemDefault,
+            Duration::from_secs(5),
+            Duration::from_secs(10)
+        )
+        .is_ok());
     }
 
     #[test]
@@ -525,6 +910,43 @@ mod tests {
             resolve_updater_proxy_policy(None, None, 8888, false),
             UpdaterProxyPolicy::SystemDefault
         );
+    }
+
+    #[test]
+    fn validate_macos_install_target_accepts_app_bundle_and_rejects_dev_binary() {
+        let base = std::env::temp_dir().join(format!("gp-updater-bundle-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+
+        // Valid macOS .app bundle layout
+        let app_macos = base.join("GlassProxy.app").join("Contents").join("MacOS");
+        std::fs::create_dir_all(&app_macos).unwrap();
+        let app_plist = base.join("GlassProxy.app").join("Contents").join("Info.plist");
+        std::fs::write(&app_plist, "<plist/>").unwrap();
+        let app_bin = app_macos.join("glass-proxy");
+        std::fs::write(&app_bin, b"bin").unwrap();
+        assert!(validate_macos_install_target(&app_bin).is_ok());
+
+        // Bare development binary in target/debug MUST be rejected so updater cannot wipe target/debug
+        let dev_dir = base.join("target").join("debug");
+        std::fs::create_dir_all(&dev_dir).unwrap();
+        let dev_bin = dev_dir.join("glass-proxy");
+        std::fs::write(&dev_bin, b"bin").unwrap();
+        let err = validate_macos_install_target(&dev_bin).unwrap_err();
+        assert!(err.to_string().contains("GlassProxy.app"));
+
+        // .app path missing Info.plist must also be rejected
+        std::fs::remove_file(&app_plist).unwrap();
+        assert!(validate_macos_install_target(&app_bin).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn validate_expected_version_guards_against_stale_check_overwrite() {
+        assert!(validate_expected_version("0.3.2", Some("0.3.2")).is_ok());
+        assert!(validate_expected_version("0.3.2", Some("v0.3.2")).is_ok());
+        assert!(validate_expected_version("0.3.2", None).is_ok());
+        assert!(validate_expected_version("0.3.3", Some("0.3.2")).is_err());
     }
 
     #[test]

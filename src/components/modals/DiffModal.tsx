@@ -1,6 +1,6 @@
 import { AlertTriangle, ArrowLeftRight, Columns2, GitCompare, Loader2, RefreshCw, Rows2 } from "lucide-react";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
-import { ModalDialog, TabPanel, Tabs } from "@/components/ui";
+import { Badge, Button, ModalDialog, Select, TabPanel, Tabs } from "@/components/ui";
 import { useT } from "@/i18n";
 import { useAppStore } from "@/store/useAppStore";
 import { useFlowStore } from "@/store/useFlowStore";
@@ -235,13 +235,13 @@ export function DiffModal() {
         {/* Flow Selectors */}
         <div className="flex shrink-0 items-center gap-2 border-b border-border bg-surface-subtle px-4 py-2.5 text-xs">
           <div className="flex flex-1 items-center gap-2 min-w-0">
-            <span className="shrink-0 rounded-[5px] bg-danger-soft px-1.5 py-0.5 font-mono-code text-[10px] font-medium text-danger">
+            <Badge tone="danger" className="shrink-0">
               {t("diff.baseBadge")}
-            </span>
-            <select
+            </Badge>
+            <Select
               value={leftId}
               onChange={(e) => setLeftId(e.target.value)}
-              className="h-7 min-w-0 flex-1 rounded-[6px] border border-field-border bg-field px-2 font-mono-code text-[11px] text-fg focus:border-accent focus:outline-none"
+              className="h-7 min-w-0 flex-1 font-mono-code text-[11px]"
             >
               <option value="">{t("diff.selectBasePlaceholder")}</option>
               {eligibleItems.map((f) => (
@@ -250,26 +250,27 @@ export function DiffModal() {
                   {f.path.slice(0, 60)}
                 </option>
               ))}
-            </select>
+            </Select>
           </div>
 
-          <button
-            type="button"
+          <Button
+            variant="secondary"
+            size="xs"
             onClick={swapSides}
             title={t("diff.swapTitle")}
-            className="flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-[6px] border border-field-border bg-field text-fg-secondary shadow-[var(--gp-shadow-low)] hover:bg-surface-hover hover:text-fg"
+            className="min-h-0 h-7 w-7 shrink-0 px-0"
           >
-            <ArrowLeftRight className="h-3.5 w-3.5" />
-          </button>
+            <ArrowLeftRight className="h-3.5 w-3.5" aria-hidden="true" />
+          </Button>
 
           <div className="flex flex-1 items-center gap-2 min-w-0">
-            <span className="shrink-0 rounded-[5px] bg-success-soft px-1.5 py-0.5 font-mono-code text-[10px] font-medium text-success">
+            <Badge tone="success" className="shrink-0">
               {t("diff.compareBadge")}
-            </span>
-            <select
+            </Badge>
+            <Select
               value={rightId}
               onChange={(e) => setRightId(e.target.value)}
-              className="h-7 min-w-0 flex-1 rounded-[6px] border border-field-border bg-field px-2 font-mono-code text-[11px] text-fg focus:border-accent focus:outline-none"
+              className="h-7 min-w-0 flex-1 font-mono-code text-[11px]"
             >
               <option value="">{t("diff.selectComparePlaceholder")}</option>
               {eligibleItems.map((f) => (
@@ -278,7 +279,7 @@ export function DiffModal() {
                   {f.path.slice(0, 60)}
                 </option>
               ))}
-            </select>
+            </Select>
           </div>
         </div>
 
@@ -325,14 +326,19 @@ export function DiffModal() {
                 />
                 <span>{t("diff.changesOnly")}</span>
               </label>
-              <button
-                type="button"
+              <Button
+                variant="secondary"
+                size="xs"
+                pressed={sideBySide}
                 onClick={() => setSideBySide(!sideBySide)}
-                className="flex cursor-pointer items-center gap-1 rounded-[6px] border border-field-border bg-field px-2 py-0.5 font-medium text-fg-secondary hover:bg-surface-hover hover:text-fg"
               >
-                {sideBySide ? <Rows2 className="h-3 w-3" /> : <Columns2 className="h-3 w-3" />}
+                {sideBySide ? (
+                  <Rows2 className="h-3 w-3" aria-hidden="true" />
+                ) : (
+                  <Columns2 className="h-3 w-3" aria-hidden="true" />
+                )}
                 <span>{sideBySide ? t("diff.viewUnified") : t("diff.viewSplit")}</span>
-              </button>
+              </Button>
             </div>
           )}
         </div>
@@ -355,14 +361,10 @@ export function DiffModal() {
                   </p>
                 ))}
               </div>
-              <button
-                type="button"
-                onClick={() => setReloadNonce((n) => n + 1)}
-                className="flex cursor-pointer items-center gap-1.5 rounded-[6px] border border-field-border bg-field px-3 py-1.5 font-medium text-fg shadow-[var(--gp-shadow-low)] hover:bg-surface-hover"
-              >
-                <RefreshCw className="h-3.5 w-3.5" />
+              <Button variant="secondary" size="sm" onClick={() => setReloadNonce((n) => n + 1)}>
+                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>{t("bpEditor.retry")}</span>
-              </button>
+              </Button>
             </div>
           ) : !leftData.detail || !rightData.detail ? (
             <div className="flex h-full items-center justify-center text-fg-muted">
@@ -506,14 +508,10 @@ export function DiffModal() {
                   </p>
                 ))}
               </div>
-              <button
-                type="button"
-                onClick={() => setReloadNonce((n) => n + 1)}
-                className="flex cursor-pointer items-center gap-1.5 rounded-[6px] border border-field-border bg-field px-3 py-1.5 font-medium text-fg shadow-[var(--gp-shadow-low)] hover:bg-surface-hover"
-              >
-                <RefreshCw className="h-3.5 w-3.5" />
+              <Button variant="secondary" size="sm" onClick={() => setReloadNonce((n) => n + 1)}>
+                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>{t("bpEditor.retry")}</span>
-              </button>
+              </Button>
             </div>
           ) : visibleLines.length === 0 ? (
             <div className="flex h-full flex-col items-center justify-center gap-1.5 text-center p-4">

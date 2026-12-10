@@ -229,8 +229,10 @@ export async function checkForUpdate(): Promise<UpdateCheckResult> {
   return invoke<UpdateCheckResult>("check_for_update");
 }
 
-export async function downloadAndInstallUpdate(): Promise<void> {
-  return invoke<void>("download_and_install_update");
+export async function downloadAndInstallUpdate(expectedVersion?: string | null): Promise<void> {
+  return invoke<void>("download_and_install_update", {
+    expectedVersion: expectedVersion ?? null,
+  });
 }
 
 export async function openReleasePage(url?: string): Promise<void> {

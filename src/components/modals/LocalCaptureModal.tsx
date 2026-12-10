@@ -203,15 +203,20 @@ export function LocalCaptureModal() {
               {QUICK_APPS.map((app) => {
                 const active = selectedChips.has(app.toLowerCase());
                 return (
-                  <button
+                  <Button
                     key={app}
-                    type="button"
-                    aria-pressed={active}
+                    variant="secondary"
+                    size="xs"
+                    pressed={active}
                     onClick={() => toggleQuickApp(app)}
-                    className="cursor-pointer rounded-[6px] border border-field-border bg-field px-2.5 py-1 text-[11px] text-fg-secondary transition-colors hover:border-border-strong hover:text-fg aria-pressed:border-violet/35 aria-pressed:bg-violet-soft aria-pressed:text-violet aria-pressed:font-medium"
+                    className={
+                      active
+                        ? "!border-violet/35 !bg-violet-soft !text-violet"
+                        : "text-fg-secondary"
+                    }
                   >
                     {app}
-                  </button>
+                  </Button>
                 );
               })}
             </div>

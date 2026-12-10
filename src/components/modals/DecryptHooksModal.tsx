@@ -1,6 +1,5 @@
 import {
   KeyRound,
-  Loader2,
   Play,
   Plus,
   Save,
@@ -10,7 +9,7 @@ import {
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { CodeEditorView } from "@/components/inspector/CodeEditorView";
-import { Badge, Button, ModalDialog, Switch } from "@/components/ui";
+import { Badge, Button, Input, ModalDialog, Select, Switch, Textarea } from "@/components/ui";
 import { useT } from "@/i18n";
 import { useAppStore } from "@/store/useAppStore";
 import { useFlowStore } from "@/store/useFlowStore";
@@ -196,14 +195,10 @@ export function DecryptHooksModal() {
               <span className="text-[11px] font-medium text-fg-muted">
                 {t("hooks.listHeader", { count: hooks.length })}
               </span>
-              <button
-                type="button"
-                onClick={() => addHook()}
-                className="flex cursor-pointer items-center gap-1 rounded-[6px] border border-field-border bg-field px-2.5 py-1 text-[11px] font-medium text-fg shadow-[var(--gp-shadow-low)] hover:bg-surface-hover"
-              >
-                <Plus className="h-3 w-3" />
+              <Button variant="secondary" size="xs" onClick={() => addHook()}>
+                <Plus className="h-3 w-3" aria-hidden="true" />
                 <span>{t("hooks.blankBtn")}</span>
-              </button>
+              </Button>
             </div>
 
             <div className="flex-1 overflow-y-auto divide-y divide-border-subtle">
@@ -240,13 +235,13 @@ export function DecryptHooksModal() {
                         <div className="truncate font-mono-code text-[10px] text-fg-muted">
                           {h.url_pattern}
                         </div>
-                        <span className="mt-1 inline-block rounded-[4px] border border-border-subtle bg-field px-1.5 py-0.5 text-[9px] uppercase text-fg-muted">
+                        <Badge tone="neutral" className="mt-1 min-h-0 py-0.5 text-[9px] uppercase">
                           {h.side === "both"
                             ? t("hooks.sideBoth")
                             : h.side === "request"
                               ? t("hooks.sideRequest")
                               : t("hooks.sideResponse")}
-                        </span>
+                        </Badge>
                       </div>
                     </div>
                     <button
@@ -255,7 +250,7 @@ export function DecryptHooksModal() {
                         e.stopPropagation();
                         deleteHook(h.id);
                       }}
-                      className="rounded-[6px] p-1 text-fg-muted hover:bg-danger-soft hover:text-danger"
+                      className="cursor-pointer rounded-[var(--gp-radius-control)] p-1 text-fg-muted hover:bg-danger-soft hover:text-danger"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                     </button>
@@ -291,11 +286,11 @@ export function DecryptHooksModal() {
               <div className="grid shrink-0 grid-cols-12 gap-2.5 border-b border-border bg-surface-subtle p-3.5">
                 <div className="col-span-4">
                   <label className="mb-1 block text-[10px] font-medium text-fg-muted">{t("hooks.nameLabel")}</label>
-                  <input
+                  <Input
                     type="text"
                     value={selected.name}
                     onChange={(e) => patchHook(selected.id, { name: e.target.value })}
-                    className="h-7 w-full rounded-[6px] border border-field-border bg-field px-2 text-fg focus:border-accent focus:outline-none"
+                    className="h-7"
                   />
                 </div>
                 <div className="col-span-4">
@@ -311,34 +306,36 @@ export function DecryptHooksModal() {
                       <span>{t("rules.regexLabel")}</span>
                     </label>
                   </div>
-                  <input
+                  <Input
                     type="text"
+                    technical
                     value={selected.url_pattern}
                     onChange={(e) => patchHook(selected.id, { url_pattern: e.target.value })}
                     placeholder="api.app.com/v1/*"
-                    className="h-7 w-full rounded-[6px] border border-field-border bg-field px-2 font-mono-code text-fg focus:border-accent focus:outline-none"
+                    className="h-7"
                   />
                 </div>
                 <div className="col-span-2">
                   <label className="mb-1 block text-[10px] font-medium text-fg-muted">{t("hooks.appliesToLabel")}</label>
-                  <select
+                  <Select
                     value={selected.side}
                     onChange={(e) =>
                       patchHook(selected.id, {
                         side: e.target.value as DecryptHook["side"],
                       })
                     }
-                    className="h-7 w-full rounded-[6px] border border-field-border bg-field px-1.5 text-fg focus:border-accent focus:outline-none"
+                    className="h-7"
                   >
                     <option value="both">{t("hooks.sideBoth")}</option>
                     <option value="request">{t("hooks.sideRequest")}</option>
                     <option value="response">{t("hooks.sideResponse")}</option>
-                  </select>
+                  </Select>
                 </div>
                 <div className="col-span-2">
                   <label className="mb-1 block text-[10px] font-medium text-fg-muted">{t("hooks.timeoutLabel")}</label>
-                  <input
+                  <Input
                     type="number"
+                    technical
                     min={200}
                     max={5000}
                     step={200}
@@ -348,7 +345,7 @@ export function DecryptHooksModal() {
                         timeout_ms: Math.max(200, Math.min(5000, Number(e.target.value) || 2000)),
                       })
                     }
-                    className="h-7 w-full rounded-[6px] border border-field-border bg-field px-2 font-mono-code text-fg focus:border-accent focus:outline-none"
+                    className="h-7"
                   />
                 </div>
               </div>
@@ -373,49 +370,47 @@ export function DecryptHooksModal() {
               <div className="flex h-48 shrink-0 flex-col border-t border-border bg-surface-subtle">
                 <div className="flex shrink-0 items-center justify-between border-b border-border px-3.5 py-2 text-[11px]">
                   <div className="flex items-center gap-2">
-                    <span className="font-medium text-fg-secondary">{t("hooks.sandboxTitle")}</span>
-                    <select
+                    <span className="shrink-0 whitespace-nowrap font-medium text-fg-secondary">{t("hooks.sandboxTitle")}</span>
+                    <Select
                       value={testMode}
                       onChange={(e) => setTestMode(e.target.value as "sample" | "selected")}
-                      className="h-6 rounded-[6px] border border-field-border bg-field px-1.5 text-[11px] text-fg focus:border-accent focus:outline-none"
+                      className="h-6 w-auto text-[11px]"
                     >
                       <option value="sample">{t("hooks.modeSample")}</option>
                       <option value="selected" disabled={!selectedFlowId}>
                         {selectedFlowId ? t("hooks.modeSelected") : t("hooks.modeSelectedNone")}
                       </option>
-                    </select>
-                    <select
+                    </Select>
+                    <Select
                       value={testSide}
                       onChange={(e) => setTestSide(e.target.value as "request" | "response")}
-                      className="h-6 rounded-[6px] border border-field-border bg-field px-1.5 text-[11px] text-fg focus:border-accent focus:outline-none"
+                      className="h-6 w-auto text-[11px]"
                     >
                       <option value="response">{t("bp.phaseResponse")}</option>
                       <option value="request">{t("bp.phaseRequest")}</option>
-                    </select>
+                    </Select>
                   </div>
-                  <button
-                    type="button"
-                    disabled={runningTest}
+                  <Button
+                    variant="subtle"
+                    size="xs"
+                    loading={runningTest}
                     onClick={() => void handleRunTest()}
-                    className="flex cursor-pointer items-center gap-1 rounded-[6px] border border-success/30 bg-success-soft px-2.5 py-1 font-medium text-success hover:opacity-90 disabled:opacity-40"
+                    className="border-success/30 bg-success-soft text-success hover:opacity-90"
                   >
-                    {runningTest ? (
-                      <Loader2 className="h-3 w-3 animate-spin" />
-                    ) : (
-                      <Play className="h-3 w-3" />
-                    )}
+                    {!runningTest && <Play className="h-3 w-3" aria-hidden="true" />}
                     <span>{t("hooks.runTestBtn")}</span>
-                  </button>
+                  </Button>
                 </div>
 
                 <div className="grid flex-1 min-h-0 grid-cols-2 divide-x divide-border overflow-hidden">
                   <div className="flex flex-col min-h-0 p-2.5">
                     {testMode === "sample" ? (
-                      <textarea
+                      <Textarea
+                        technical
                         value={sampleBody}
                         onChange={(e) => setSampleBody(e.target.value)}
                         placeholder={t("hooks.samplePlaceholder")}
-                        className="flex-1 resize-none rounded-[6px] border border-field-border bg-field p-2 font-mono-code text-[11px] text-fg focus:border-accent focus:outline-none"
+                        className="flex-1 resize-none text-[11px]"
                       />
                     ) : (
                       <div className="flex h-full items-center justify-center text-[11px] text-fg-muted">

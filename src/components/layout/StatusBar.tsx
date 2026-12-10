@@ -32,7 +32,7 @@ export function StatusBar() {
   );
 
   return (
-    <footer className="flex h-7 shrink-0 items-center justify-between gap-2 border-t border-border bg-surface px-3.5 text-[11px] text-fg-muted select-none font-mono-code">
+    <footer className="gp-statusbar flex h-7 shrink-0 items-center justify-between gap-2 border-t border-border bg-surface px-3.5 text-[11px] text-fg-muted select-none font-mono-code">
       <div className="flex min-w-0 items-center gap-3 overflow-hidden">
         <span className="flex shrink-0 items-center gap-1.5">
           <Circle
@@ -83,7 +83,7 @@ export function StatusBar() {
             type="button"
             onClick={() => setUpdateModalOpen(true)}
             title={t("updater.badgeTip", { version: updateInfo.version })}
-            className="flex cursor-pointer items-center gap-1 rounded-[5px] border border-success/35 bg-success-soft px-1.5 py-0.5 text-[10px] font-medium text-success transition-colors hover:border-success/55"
+            className="gp-statusbar-pill flex cursor-pointer items-center gap-1 rounded-[var(--gp-radius-control)] border border-success/35 bg-success-soft px-1.5 py-0.5 text-[10px] font-medium text-success transition-colors hover:border-success/55"
           >
             <ArrowUpCircle className="h-3 w-3 shrink-0" aria-hidden="true" />
             <span>{t("updater.badgeLabel", { version: updateInfo.version })}</span>
@@ -105,7 +105,7 @@ export function StatusBar() {
           aria-pressed={autoScroll}
           onClick={() => setAutoScroll(!autoScroll)}
           title={t("status.followTip")}
-          className="flex cursor-pointer items-center gap-1 rounded-[5px] border border-transparent px-1.5 py-0.5 text-[10px] transition-colors bg-surface-subtle text-fg-muted hover:text-fg aria-pressed:border-border aria-pressed:bg-accent-soft aria-pressed:text-fg"
+          className="gp-statusbar-pill flex cursor-pointer items-center gap-1 rounded-[var(--gp-radius-control)] border border-transparent px-1.5 py-0.5 text-[10px] transition-colors bg-surface-subtle text-fg-muted hover:text-fg aria-pressed:border-border aria-pressed:bg-accent-soft aria-pressed:text-fg"
         >
           <ArrowDownToLine className="h-3 w-3" aria-hidden="true" />
           <span>{t("status.follow")}</span>

@@ -1,7 +1,7 @@
 import { Binary, FileUp, Link2, Plus, Save, Trash2 } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
 import { CodeEditorView } from "@/components/inspector/CodeEditorView";
-import { ModalDialog, TabPanel, Tabs } from "@/components/ui";
+import { Badge, Button, Input, ModalDialog, Select, TabPanel, Tabs } from "@/components/ui";
 import { useT } from "@/i18n";
 import { useAppStore } from "@/store/useAppStore";
 import { useLayoutStore } from "@/store/useLayoutStore";
@@ -167,7 +167,7 @@ export function ProtoSchemasModal() {
                         <button
                           type="button"
                           onClick={() => void deleteProtoSchema(s.id)}
-                          className="rounded-[6px] p-1 text-fg-muted hover:bg-danger-soft hover:text-danger"
+                          className="cursor-pointer rounded-[var(--gp-radius-control)] p-1 text-fg-muted hover:bg-danger-soft hover:text-danger"
                           title={t("proto.deleteSchemaTitle")}
                         >
                           <Trash2 className="h-3.5 w-3.5" />
@@ -175,12 +175,9 @@ export function ProtoSchemasModal() {
                       </div>
                       <div className="flex flex-wrap gap-1">
                         {s.messages.slice(0, 8).map((m) => (
-                          <span
-                            key={m}
-                            className="rounded-[5px] border border-border-subtle bg-field px-1.5 py-0.5 font-mono-code text-[10px] text-fg-secondary"
-                          >
+                          <Badge key={m} tone="neutral">
                             {m}
-                          </span>
+                          </Badge>
                         ))}
                         {s.messages.length > 8 && (
                           <span className="text-[10px] text-fg-muted">
@@ -202,12 +199,13 @@ export function ProtoSchemasModal() {
             {/* Import form */}
             <div className="flex flex-col min-h-0 gap-3.5 p-5">
               <div className="flex items-center justify-between gap-2">
-                <input
+                <Input
                   type="text"
+                  technical
                   value={name}
                   onChange={(e) => setName(e.target.value)}
                   placeholder={t("proto.namePlaceholder")}
-                  className="h-8 flex-1 rounded-[6px] border border-field-border bg-field px-2.5 font-mono-code text-xs text-fg focus:border-accent focus:outline-none"
+                  className="flex-1"
                 />
                 <input
                   ref={fileInputRef}
@@ -216,24 +214,24 @@ export function ProtoSchemasModal() {
                   onChange={(e) => void handleFileUpload(e)}
                   className="hidden"
                 />
-                <button
-                  type="button"
+                <Button
+                  variant="secondary"
+                  size="sm"
                   onClick={() => fileInputRef.current?.click()}
-                  className="flex h-8 cursor-pointer items-center gap-1.5 rounded-[6px] border border-field-border bg-field px-3 font-medium text-fg shadow-[var(--gp-shadow-low)] hover:bg-surface-hover"
                 >
-                  <FileUp className="h-3.5 w-3.5 text-cyan" />
+                  <FileUp className="h-3.5 w-3.5 text-cyan" aria-hidden="true" />
                   <span>{t("proto.loadFileBtn")}</span>
-                </button>
-                <button
-                  type="button"
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="sm"
                   onClick={() => {
                     setName("demo.proto");
                     setContent(SAMPLE_PROTO);
                   }}
-                  className="h-8 cursor-pointer rounded-[6px] border border-field-border bg-field px-2.5 text-[11px] font-medium text-fg-secondary hover:bg-surface-hover hover:text-fg"
                 >
                   {t("proto.insertSampleBtn")}
-                </button>
+                </Button>
               </div>
 
               <div className="flex flex-1 min-h-0 flex-col overflow-hidden rounded-[10px] border border-border bg-surface-subtle">
@@ -251,15 +249,16 @@ export function ProtoSchemasModal() {
               </div>
 
               <div className="flex items-center justify-end gap-2">
-                <button
-                  type="button"
-                  disabled={busy || !content.trim()}
+                <Button
+                  variant="primary"
+                  size="sm"
+                  loading={busy}
+                  disabled={!content.trim()}
                   onClick={() => void handleImport()}
-                  className="flex h-8 cursor-pointer items-center gap-1.5 rounded-[6px] bg-accent px-4 font-medium text-accent-fg hover:bg-accent-hover disabled:border disabled:border-border disabled:bg-surface-hover disabled:text-fg-muted"
                 >
-                  <Plus className="h-3.5 w-3.5" />
+                  {!busy && <Plus className="h-3.5 w-3.5" aria-hidden="true" />}
                   <span>{busy ? t("proto.parsing") : t("proto.importBtn")}</span>
-                </button>
+                </Button>
               </div>
             </div>
           </div>
@@ -269,14 +268,10 @@ export function ProtoSchemasModal() {
               <p className="text-[11px] text-fg-muted">
                 {t("proto.mappingsDesc")}
               </p>
-              <button
-                type="button"
-                onClick={addMapping}
-                className="flex shrink-0 cursor-pointer items-center gap-1 rounded-[6px] border border-field-border bg-field px-2.5 py-1 font-medium text-fg shadow-[var(--gp-shadow-low)] hover:bg-surface-hover"
-              >
-                <Plus className="h-3.5 w-3.5" />
+              <Button variant="secondary" size="xs" onClick={addMapping} className="shrink-0">
+                <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>{t("proto.addMappingBtn")}</span>
-              </button>
+              </Button>
             </div>
 
             <div className="flex-1 overflow-y-auto rounded-[10px] border border-border bg-surface-subtle divide-y divide-border-subtle">
@@ -295,8 +290,9 @@ export function ProtoSchemasModal() {
                       }
                       className="accent-accent"
                     />
-                    <input
+                    <Input
                       type="text"
+                      technical
                       value={m.url_pattern}
                       onChange={(e) =>
                         setMappings((prev) =>
@@ -304,9 +300,9 @@ export function ProtoSchemasModal() {
                         )
                       }
                       placeholder="api.example.com/pb/*"
-                      className="h-7 rounded-[6px] border border-field-border bg-field px-2 font-mono-code text-[11px] text-fg focus:border-accent focus:outline-none"
+                      className="h-7 text-[11px]"
                     />
-                    <select
+                    <Select
                       value={m.request_message}
                       onChange={(e) =>
                         setMappings((prev) =>
@@ -315,7 +311,7 @@ export function ProtoSchemasModal() {
                           ),
                         )
                       }
-                      className="h-7 rounded-[6px] border border-field-border bg-field px-2 font-mono-code text-[11px] text-fg focus:border-accent focus:outline-none"
+                      className="h-7 font-mono-code text-[11px]"
                     >
                       <option value="">{t("proto.reqAutoBlind")}</option>
                       {allMessages.map((msg) => (
@@ -323,8 +319,8 @@ export function ProtoSchemasModal() {
                           {t("proto.reqOption", { msg })}
                         </option>
                       ))}
-                    </select>
-                    <select
+                    </Select>
+                    <Select
                       value={m.response_message}
                       onChange={(e) =>
                         setMappings((prev) =>
@@ -333,7 +329,7 @@ export function ProtoSchemasModal() {
                           ),
                         )
                       }
-                      className="h-7 rounded-[6px] border border-field-border bg-field px-2 font-mono-code text-[11px] text-fg focus:border-accent focus:outline-none"
+                      className="h-7 font-mono-code text-[11px]"
                     >
                       <option value="">{t("proto.resAutoBlind")}</option>
                       {allMessages.map((msg) => (
@@ -341,11 +337,11 @@ export function ProtoSchemasModal() {
                           {t("proto.resOption", { msg })}
                         </option>
                       ))}
-                    </select>
+                    </Select>
                     <button
                       type="button"
                       onClick={() => setMappings((prev) => prev.filter((_, i) => i !== idx))}
-                      className="rounded-[6px] p-1 text-fg-muted hover:bg-danger-soft hover:text-danger"
+                      className="cursor-pointer rounded-[var(--gp-radius-control)] p-1 text-fg-muted hover:bg-danger-soft hover:text-danger"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                     </button>
@@ -355,15 +351,15 @@ export function ProtoSchemasModal() {
             </div>
 
             <div className="flex justify-end">
-              <button
-                type="button"
-                disabled={busy}
+              <Button
+                variant="primary"
+                size="sm"
+                loading={busy}
                 onClick={() => void saveMappings()}
-                className="flex h-8 cursor-pointer items-center gap-1.5 rounded-[6px] bg-accent px-3.5 font-medium text-accent-fg hover:bg-accent-hover disabled:border disabled:border-border disabled:bg-surface-hover disabled:text-fg-muted"
               >
-                <Save className="h-3.5 w-3.5" aria-hidden="true" />
+                {!busy && <Save className="h-3.5 w-3.5" aria-hidden="true" />}
                 <span>{t("proto.saveMappingsBtn")}</span>
-              </button>
+              </Button>
             </div>
           </div>
         )}

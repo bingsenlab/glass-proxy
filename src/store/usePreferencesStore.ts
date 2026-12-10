@@ -1,7 +1,16 @@
 import { create } from "zustand";
 import { getPlatformInfo, isTauriRuntime, setWindowTheme } from "@/services/tauriBridge";
+import {
+  DEFAULT_PRISM_ATMOSPHERE,
+  DEFAULT_THEME_PRESET,
+  isPrismAtmosphere,
+  isThemePreset,
+  type PrismAtmosphere,
+  type ThemePreset,
+} from "@/styles/themes";
 import type { PlatformInfo } from "@/types/ipc";
 
+export type { PrismAtmosphere, ThemePreset };
 export type ThemeMode = "system" | "light" | "dark";
 export type ResolvedTheme = "light" | "dark";
 export type AppLocale = "en" | "zh-CN";
@@ -9,6 +18,8 @@ export type UiDensity = "compact" | "default" | "comfortable";
 export type CodeFontSize = 11 | 12 | 13 | 14;
 
 const STORAGE_THEME = "glassproxy.theme";
+const STORAGE_THEME_PRESET = "glassproxy.themePreset";
+const STORAGE_PRISM_ATMOSPHERE = "glassproxy.prismAtmosphere";
 const STORAGE_LOCALE = "glassproxy.locale";
 const STORAGE_DENSITY = "glassproxy.density";
 const STORAGE_CODE_FONT = "glassproxy.codeFontSize";
@@ -45,7 +56,7 @@ function safeRemoveItem(key: string): void {
 
 export function getSystemTheme(): ResolvedTheme {
   if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
-    return "dark";
+    return "light";
   }
   return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
 }
@@ -63,6 +74,16 @@ function detectInitialThemeMode(): ThemeMode {
   const stored = safeGetItem(STORAGE_THEME);
   if (stored === "light" || stored === "dark") return stored;
   return "system";
+}
+
+function detectInitialThemePreset(): ThemePreset {
+  const stored = safeGetItem(STORAGE_THEME_PRESET);
+  return isThemePreset(stored) ? stored : DEFAULT_THEME_PRESET;
+}
+
+function detectInitialPrismAtmosphere(): PrismAtmosphere {
+  const stored = safeGetItem(STORAGE_PRISM_ATMOSPHERE);
+  return isPrismAtmosphere(stored) ? stored : DEFAULT_PRISM_ATMOSPHERE;
 }
 
 function detectInitialDensity(): UiDensity {
@@ -88,8 +109,16 @@ function detectInitialSkippedUpdateVersion(): string | null {
   return stored ? stored : null;
 }
 
-function applyThemeToDom(mode: ThemeMode): void {
+function applyThemeToDom(
+  preset: ThemePreset,
+  atmosphere: PrismAtmosphere,
+  mode: ThemeMode,
+  resolved: ResolvedTheme,
+): void {
   if (typeof document === "undefined") return;
+  document.documentElement.dataset.theme = preset;
+  document.documentElement.dataset.prismAtmosphere = atmosphere;
+  document.documentElement.dataset.resolvedTheme = resolved;
   let meta = document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]');
   if (!meta) {
     meta = document.createElement("meta");
@@ -122,6 +151,8 @@ function resolveTheme(mode: ThemeMode, systemTheme: ResolvedTheme): ResolvedThem
 }
 
 interface PreferencesState {
+  themePreset: ThemePreset;
+  prismAtmosphere: PrismAtmosphere;
   themeMode: ThemeMode;
   systemTheme: ResolvedTheme;
   resolvedTheme: ResolvedTheme;
@@ -134,6 +165,8 @@ interface PreferencesState {
   initialized: boolean;
 
   initPreferences: () => void;
+  setThemePreset: (preset: ThemePreset) => void;
+  setPrismAtmosphere: (atmosphere: PrismAtmosphere) => void;
   setThemeMode: (mode: ThemeMode) => void;
   setLocale: (locale: AppLocale) => void;
   setDensity: (density: UiDensity) => void;
@@ -144,10 +177,14 @@ interface PreferencesState {
 
 let mediaListenerAttached = false;
 
+const initialThemePreset = detectInitialThemePreset();
+const initialPrismAtmosphere = detectInitialPrismAtmosphere();
 const initialThemeMode = detectInitialThemeMode();
 const initialSystemTheme = getSystemTheme();
 
 export const usePreferencesStore = create<PreferencesState>((set, get) => ({
+  themePreset: initialThemePreset,
+  prismAtmosphere: initialPrismAtmosphere,
   themeMode: initialThemeMode,
   systemTheme: initialSystemTheme,
   resolvedTheme: resolveTheme(initialThemeMode, initialSystemTheme),
@@ -172,7 +209,8 @@ export const usePreferencesStore = create<PreferencesState>((set, get) => ({
 
   initPreferences: () => {
     const state = get();
-    applyThemeToDom(state.themeMode);
+    const resolved = resolveTheme(state.themeMode, state.systemTheme);
+    applyThemeToDom(state.themePreset, state.prismAtmosphere, state.themeMode, resolved);
     applyLocaleToDom(state.locale);
     applyDensityToDom(state.density);
     applyCodeFontSizeToDom(state.codeFontSize);
@@ -189,11 +227,13 @@ export const usePreferencesStore = create<PreferencesState>((set, get) => ({
       const mq = window.matchMedia("(prefers-color-scheme: dark)");
       const onChange = (e: MediaQueryListEvent) => {
         const nextSys: ResolvedTheme = e.matches ? "dark" : "light";
-        const curMode = get().themeMode;
+        const cur = get();
+        const nextResolved = resolveTheme(cur.themeMode, nextSys);
         // Never erase an explicit user override when OS preference happens to match it
+        applyThemeToDom(cur.themePreset, cur.prismAtmosphere, cur.themeMode, nextResolved);
         set({
           systemTheme: nextSys,
-          resolvedTheme: resolveTheme(curMode, nextSys),
+          resolvedTheme: nextResolved,
         });
       };
       mq.addEventListener("change", onChange);
@@ -202,11 +242,27 @@ export const usePreferencesStore = create<PreferencesState>((set, get) => ({
         if (e.key === STORAGE_THEME) {
           const nextMode: ThemeMode =
             e.newValue === "light" || e.newValue === "dark" ? e.newValue : "system";
-          applyThemeToDom(nextMode);
+          const cur = get();
+          const nextResolved = resolveTheme(nextMode, cur.systemTheme);
+          applyThemeToDom(cur.themePreset, cur.prismAtmosphere, nextMode, nextResolved);
           set({
             themeMode: nextMode,
-            resolvedTheme: resolveTheme(nextMode, get().systemTheme),
+            resolvedTheme: nextResolved,
           });
+        } else if (e.key === STORAGE_THEME_PRESET) {
+          const nextPreset: ThemePreset = isThemePreset(e.newValue)
+            ? e.newValue
+            : DEFAULT_THEME_PRESET;
+          const cur = get();
+          applyThemeToDom(nextPreset, cur.prismAtmosphere, cur.themeMode, cur.resolvedTheme);
+          set({ themePreset: nextPreset });
+        } else if (e.key === STORAGE_PRISM_ATMOSPHERE) {
+          const nextAtmo: PrismAtmosphere = isPrismAtmosphere(e.newValue)
+            ? e.newValue
+            : DEFAULT_PRISM_ATMOSPHERE;
+          const cur = get();
+          applyThemeToDom(cur.themePreset, nextAtmo, cur.themeMode, cur.resolvedTheme);
+          set({ prismAtmosphere: nextAtmo });
         } else if (e.key === STORAGE_LOCALE && (e.newValue === "en" || e.newValue === "zh-CN")) {
           applyLocaleToDom(e.newValue);
           set({ locale: e.newValue });
@@ -217,18 +273,46 @@ export const usePreferencesStore = create<PreferencesState>((set, get) => ({
     set({ initialized: true });
   },
 
+  setThemePreset: (preset) => {
+    const validPreset: ThemePreset = isThemePreset(preset) ? preset : DEFAULT_THEME_PRESET;
+    if (validPreset === DEFAULT_THEME_PRESET) {
+      safeRemoveItem(STORAGE_THEME_PRESET);
+    } else {
+      safeSetItem(STORAGE_THEME_PRESET, validPreset);
+    }
+    const cur = get();
+    applyThemeToDom(validPreset, cur.prismAtmosphere, cur.themeMode, cur.resolvedTheme);
+    set({ themePreset: validPreset });
+  },
+
+  setPrismAtmosphere: (atmosphere) => {
+    const validAtmo: PrismAtmosphere = isPrismAtmosphere(atmosphere)
+      ? atmosphere
+      : DEFAULT_PRISM_ATMOSPHERE;
+    if (validAtmo === DEFAULT_PRISM_ATMOSPHERE) {
+      safeRemoveItem(STORAGE_PRISM_ATMOSPHERE);
+    } else {
+      safeSetItem(STORAGE_PRISM_ATMOSPHERE, validAtmo);
+    }
+    const cur = get();
+    applyThemeToDom(cur.themePreset, validAtmo, cur.themeMode, cur.resolvedTheme);
+    set({ prismAtmosphere: validAtmo });
+  },
+
   setThemeMode: (mode) => {
     if (mode === "system") {
       safeRemoveItem(STORAGE_THEME);
     } else {
       safeSetItem(STORAGE_THEME, mode);
     }
-    applyThemeToDom(mode);
     const sys = getSystemTheme();
+    const resolved = resolveTheme(mode, sys);
+    const cur = get();
+    applyThemeToDom(cur.themePreset, cur.prismAtmosphere, mode, resolved);
     set({
       themeMode: mode,
       systemTheme: sys,
-      resolvedTheme: resolveTheme(mode, sys),
+      resolvedTheme: resolved,
     });
     if (isTauriRuntime()) {
       void setWindowTheme(mode).catch(() => {});

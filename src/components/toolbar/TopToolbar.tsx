@@ -11,7 +11,6 @@ import {
   GitCompare,
   Globe,
   KeyRound,
-  Loader2,
   Lock,
   LockOpen,
   Network,
@@ -36,7 +35,7 @@ import {
   Wrench,
 } from "lucide-react";
 import { useEffect, useRef } from "react";
-import { Badge, PopoverPanel, Switch } from "@/components/ui";
+import { Badge, Button, PopoverPanel, Switch } from "@/components/ui";
 import { useT } from "@/i18n";
 import { isTauriRuntime, toggleWindowMaximize } from "@/services/tauriBridge";
 import { useAppStore } from "@/store/useAppStore";
@@ -318,8 +317,9 @@ export function TopToolbar() {
   return (
     <header
       data-tauri-drag-region
+      data-overlay-titlebar={platformInfo.overlayTitlebar}
       onDoubleClick={handleTitlebarDoubleClick}
-      className={`flex h-11 shrink-0 items-center gap-2 border-b border-border bg-surface/92 pe-3 backdrop-blur-md shadow-[var(--gp-highlight)] select-none ${
+      className={`gp-toolbar flex h-11 shrink-0 items-center gap-2 border-b border-border bg-surface/92 pe-3 backdrop-blur-md shadow-[var(--gp-highlight)] select-none ${
         platformInfo.overlayTitlebar ? "ps-[86px]" : "ps-3"
       }`}
     >
@@ -340,7 +340,7 @@ export function TopToolbar() {
             aria-label={t("toolbar.toggleSidebar")}
             title={t("toolbar.toggleSidebar")}
             onClick={toggleSidebar}
-            className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-[6px] border border-transparent text-fg-muted transition-colors hover:bg-surface-hover hover:text-fg aria-pressed:bg-accent-soft aria-pressed:text-fg"
+            className="gp-toolbar-icon-btn flex h-7 w-7 cursor-pointer items-center justify-center rounded-[var(--gp-radius-control)] border border-transparent text-fg-muted transition-colors hover:bg-surface-hover hover:text-fg aria-pressed:bg-accent-soft aria-pressed:text-fg"
           >
             <PanelLeft className="h-3.5 w-3.5" aria-hidden="true" />
           </button>
@@ -348,11 +348,12 @@ export function TopToolbar() {
           <button
             type="button"
             data-toolbar-item="true"
+            data-recording={recording}
             aria-pressed={recording}
             aria-label={recording ? t("toolbar.pauseRecordingTip") : t("toolbar.resumeRecordingTip")}
             title={recording ? t("toolbar.pauseRecordingTip") : t("toolbar.resumeRecordingTip")}
             onClick={() => void toggleRecording()}
-            className={`flex h-7 cursor-pointer items-center gap-1.5 rounded-[6px] border px-2.5 text-xs font-medium transition-colors ${
+            className={`gp-toolbar-pill gp-live-pill flex h-7 cursor-pointer items-center gap-1.5 rounded-[var(--gp-radius-control)] border px-2.5 text-xs font-medium transition-colors ${
               recording
                 ? "border-danger/25 bg-danger-soft text-danger hover:border-danger/45"
                 : "border-border bg-field text-fg-secondary shadow-[var(--gp-shadow-low)] hover:bg-surface-hover hover:text-fg"
@@ -360,7 +361,7 @@ export function TopToolbar() {
           >
             {recording ? (
               <>
-                <span className="h-1.5 w-1.5 rounded-full bg-danger animate-pulse" aria-hidden="true" />
+                <span className="gp-live-dot h-1.5 w-1.5 rounded-full bg-danger animate-pulse" aria-hidden="true" />
                 <Pause className="h-3 w-3" aria-hidden="true" />
                 <span className="hidden lg:inline">{t("toolbar.recording")}</span>
               </>
@@ -378,7 +379,7 @@ export function TopToolbar() {
             aria-label={t("toolbar.clearSessionTip")}
             title={t("toolbar.clearSessionTip")}
             onClick={() => void clearSession()}
-            className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-[6px] border border-transparent text-fg-muted transition-colors hover:bg-surface-hover hover:text-fg"
+            className="gp-toolbar-icon-btn flex h-7 w-7 cursor-pointer items-center justify-center rounded-[var(--gp-radius-control)] border border-transparent text-fg-muted transition-colors hover:bg-surface-hover hover:text-fg"
           >
             <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
           </button>
@@ -396,10 +397,12 @@ export function TopToolbar() {
                 ref={triggerRef}
                 type="button"
                 data-toolbar-item="true"
+                data-capture-active={captureActive}
+                data-capture-conflict={proxyShadowed}
                 popoverTarget={popoverId}
                 aria-expanded={open}
                 title={t("toolbar.captureCenterTip")}
-                className={`relative flex h-7 cursor-pointer items-center gap-1.5 rounded-[6px] border px-2.5 text-xs font-medium transition-colors ${
+                className={`gp-toolbar-pill gp-capture-pill relative flex h-7 cursor-pointer items-center gap-1.5 rounded-[var(--gp-radius-control)] border px-2.5 text-xs font-medium transition-colors ${
                   proxyShadowed
                     ? "border-warning/35 bg-warning-soft text-warning"
                     : localCapture
@@ -471,21 +474,22 @@ export function TopToolbar() {
                         }
                         description={t("toolbar.localCaptureDesc")}
                       />
-                      <div className="mt-2.5 flex items-center justify-between gap-2 rounded-[6px] border border-border-subtle bg-field/70 px-2.5 py-1.5">
+                      <div className="mt-2.5 flex items-center justify-between gap-2 rounded-[var(--gp-radius-control)] border border-border-subtle bg-field/70 px-3 py-1">
                         <span className="truncate font-mono-code text-[11px] text-fg-muted">
                           {localCaptureFilter || t("toolbar.localCaptureFilter")}
                         </span>
-                        <button
-                          type="button"
+                        <Button
+                          variant="ghost"
+                          size="xs"
                           onClick={() => {
                             close();
                             setLocalCaptureModalOpen(true);
                           }}
-                          className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-[5px] px-2 py-0.5 text-[11px] font-medium text-fg hover:bg-accent-soft transition-colors"
+                          className="min-h-0 shrink-0 px-2 py-0.5 text-[11px] text-fg"
                         >
                           <SlidersHorizontal className="h-3 w-3 text-fg-secondary" aria-hidden="true" />
                           <span>{t("common.configure")}</span>
-                        </button>
+                        </Button>
                       </div>
                     </div>
 
@@ -508,29 +512,31 @@ export function TopToolbar() {
                             description={t("toolbar.wireguardTunnelDesc", { port: wireguardPort })}
                           />
                         </div>
-                        <button
-                          type="button"
+                        <Button
+                          variant="secondary"
+                          size="xs"
                           onClick={() => {
                             close();
                             openMobileModal("wireguard");
                           }}
-                          className="mt-0.5 inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-[5px] border border-border-subtle bg-field/70 px-2 py-1 text-[11px] font-medium text-fg hover:bg-accent-soft transition-colors"
+                          className="mt-0.5 shrink-0"
                         >
                           <QrCode className="h-3 w-3 text-fg-secondary" aria-hidden="true" />
                           <span>{t("toolbar.wireguardQr")}</span>
-                        </button>
+                        </Button>
                       </div>
                       {wgAutoStartPending && (
-                        <div className="mt-2 flex items-center justify-between gap-2 rounded-[6px] border border-warning/30 bg-warning-soft px-2.5 py-1.5 text-[11px] text-warning">
+                        <div className="mt-2 flex items-center justify-between gap-2 rounded-[8px] border border-warning/30 bg-warning-soft px-2.5 py-1.5 text-[11px] text-warning">
                           <span className="leading-snug">{t("mobile.wgAutoStartFailedHint")}</span>
-                          <button
-                            type="button"
+                          <Button
+                            variant="secondary"
+                            size="xs"
                             disabled={busyWireguard}
                             onClick={() => void disableWireGuardAutoStart()}
-                            className="shrink-0 cursor-pointer rounded-[4px] border border-warning/40 bg-surface px-1.5 py-0.5 text-[10px] font-medium text-warning hover:opacity-90 disabled:opacity-50"
+                            className="min-h-0 shrink-0 border-warning/40 px-2 py-0.5 text-[10px] text-warning"
                           >
                             {t("mobile.wgDisableAutoStart")}
-                          </button>
+                          </Button>
                         </div>
                       )}
                     </div>
@@ -633,7 +639,7 @@ export function TopToolbar() {
                   popoverTarget={popoverId}
                   aria-expanded={open}
                   title={t("toolbar.adbDevicesTip")}
-                  className={`ml-1.5 flex h-7 cursor-pointer items-center gap-1.5 rounded-[6px] border px-2.5 text-xs font-medium transition-colors ${
+                  className={`gp-toolbar-pill ml-1.5 flex h-7 cursor-pointer items-center gap-1.5 rounded-[var(--gp-radius-control)] border px-2.5 text-xs font-medium transition-colors ${
                     hasBrokenAdbProxy
                       ? "border-warning/40 bg-warning-soft text-warning"
                       : hasActiveAdbCapture
@@ -663,7 +669,7 @@ export function TopToolbar() {
                       type="button"
                       onClick={() => void refreshAdbDevices()}
                       title={t("common.refresh")}
-                      className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-[5px] text-fg-muted hover:bg-surface-hover hover:text-fg"
+                      className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-[var(--gp-radius-control)] text-fg-muted hover:bg-surface-hover hover:text-fg"
                     >
                       <RefreshCw className="h-3 w-3" aria-hidden="true" />
                     </button>
@@ -769,63 +775,65 @@ export function TopToolbar() {
                           {ready && (
                             <div className="flex flex-wrap items-center gap-1.5">
                               {!isUsbReady && !hasExternalReverse && (
-                                <button
-                                  type="button"
+                                <Button
+                                  variant="primary"
+                                  size="xs"
+                                  loading={rowBusy}
                                   disabled={anyBusy || !engineRunning}
                                   onClick={() =>
                                     void (isBrokenUsbProxy
                                       ? adbToggleDeviceReverse(dev.serial, true)
                                       : adbSetUsbCapture(dev.serial, hasReverse))
                                   }
-                                  className="inline-flex cursor-pointer items-center gap-1 rounded-[5px] bg-accent px-2 py-1 text-[11px] font-medium text-accent-fg hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-50"
                                 >
-                                  {rowBusy && <Loader2 className="h-3 w-3 animate-spin" />}
                                   <span>
                                     {isBrokenUsbProxy
                                       ? t("toolbar.adbQuickRepair")
                                       : t("toolbar.adbQuickTakeover")}
                                   </span>
-                                </button>
+                                </Button>
                               )}
 
                               {canDisconnect && (
-                                <button
-                                  type="button"
+                                <Button
+                                  variant="danger"
+                                  size="xs"
+                                  loading={rowBusy}
                                   disabled={anyBusy}
                                   onClick={() => void adbDisconnect(dev.serial)}
-                                  className="inline-flex cursor-pointer items-center gap-1 rounded-[5px] border border-danger/25 bg-danger-soft px-2 py-1 text-[11px] font-medium text-danger hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
                                 >
-                                  {rowBusy && <Loader2 className="h-3 w-3 animate-spin" />}
                                   <span>{t("toolbar.adbQuickDisconnect")}</span>
-                                </button>
+                                </Button>
                               )}
 
                               {!hasExternalReverse && (!hasReverse || ownsReverse) && (
-                                <button
-                                  type="button"
+                                <Button
+                                  variant="secondary"
+                                  size="xs"
+                                  pressed={hasReverse}
                                   disabled={anyBusy || (!hasReverse && !engineRunning)}
                                   onClick={() =>
                                     void adbToggleDeviceReverse(dev.serial, !hasReverse)
                                   }
-                                  className={`inline-flex cursor-pointer items-center gap-1 rounded-[5px] border px-2 py-1 text-[11px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+                                  className={
                                     hasReverse
-                                      ? "border-cyan/35 bg-cyan-soft text-cyan"
-                                      : "border-field-border bg-field text-fg hover:bg-surface-hover"
-                                  }`}
+                                      ? "!border-cyan/35 !bg-cyan-soft !text-cyan"
+                                      : undefined
+                                  }
                                 >
                                   <span>{t("toolbar.adbQuickReverse")}</span>
-                                </button>
+                                </Button>
                               )}
 
-                              <button
-                                type="button"
+                              <Button
+                                variant="secondary"
+                                size="xs"
                                 disabled={anyBusy}
                                 onClick={() => void adbPushCaCert(dev.serial)}
-                                className="inline-flex cursor-pointer items-center gap-1 rounded-[5px] border border-field-border bg-field px-2 py-1 text-[11px] font-medium text-fg hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50"
                               >
                                 <ShieldCheck className="h-3 w-3 text-cyan" aria-hidden="true" />
                                 <span>{t("toolbar.adbQuickPushCert")}</span>
-                              </button>
+                              </Button>
                             </div>
                           )}
                         </div>
@@ -864,7 +872,7 @@ export function TopToolbar() {
               type="button"
               data-toolbar-item="true"
               onClick={() => setActivePausedFlowId(pausedBreakpoints[0].flow_id)}
-              className="flex h-7 cursor-pointer items-center gap-1.5 rounded-[6px] border border-warning/40 bg-warning-soft px-2.5 text-xs font-medium text-warning animate-pulse"
+              className="gp-toolbar-pill flex h-7 cursor-pointer items-center gap-1.5 rounded-[var(--gp-radius-control)] border border-warning/40 bg-warning-soft px-2.5 text-xs font-medium text-warning animate-pulse"
             >
               <OctagonPause className="h-3.5 w-3.5" aria-hidden="true" />
               <span>{t("toolbar.pausedBadge", { count: pausedCount })}</span>
@@ -882,7 +890,7 @@ export function TopToolbar() {
                 popoverTarget={popoverId}
                 aria-expanded={open}
                 title={t("toolbar.debugToolsTip")}
-                className={`flex h-7 cursor-pointer items-center gap-1.5 rounded-[6px] border px-2.5 text-xs font-medium transition-colors ${
+                className={`gp-toolbar-pill flex h-7 cursor-pointer items-center gap-1.5 rounded-[var(--gp-radius-control)] border px-2.5 text-xs font-medium transition-colors ${
                   open || totalToolsBadge > 0
                     ? "border-border-strong bg-accent-soft text-fg"
                     : "border-border bg-field text-fg-secondary shadow-[var(--gp-shadow-low)] hover:bg-surface-hover hover:text-fg"
@@ -891,7 +899,7 @@ export function TopToolbar() {
                 <Wrench className="h-3.5 w-3.5" aria-hidden="true" />
                 <span className="hidden md:inline">{t("toolbar.debugTools")}</span>
                 {totalToolsBadge > 0 && (
-                  <span className="rounded-[4px] bg-accent px-1.5 py-0.2 font-mono-code text-[10px] font-medium text-accent-fg">
+                  <span className="rounded-[var(--gp-radius-badge)] bg-accent px-1.5 py-0.2 font-mono-code text-[10px] font-medium text-accent-fg">
                     {totalToolsBadge}
                   </span>
                 )}
@@ -1111,7 +1119,7 @@ export function TopToolbar() {
                 ? t("toolbar.splitVertical")
                 : t("toolbar.splitHorizontal")
             }
-            className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-[6px] border border-transparent text-fg-muted transition-colors hover:bg-surface-hover hover:text-fg"
+            className="gp-toolbar-icon-btn flex h-7 w-7 cursor-pointer items-center justify-center rounded-[var(--gp-radius-control)] border border-transparent text-fg-muted transition-colors hover:bg-surface-hover hover:text-fg"
           >
             {splitDirection === "vertical" ? (
               <Columns2 className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1134,7 +1142,7 @@ export function TopToolbar() {
                 ? t("updater.settingsUpdateTip", { version: updateInfo.version })
                 : t("toolbar.settingsTip")
             }
-            className="relative flex h-7 w-7 cursor-pointer items-center justify-center rounded-[6px] border border-transparent text-fg-muted transition-colors hover:bg-surface-hover hover:text-fg"
+            className="gp-toolbar-icon-btn relative flex h-7 w-7 cursor-pointer items-center justify-center rounded-[var(--gp-radius-control)] border border-transparent text-fg-muted transition-colors hover:bg-surface-hover hover:text-fg"
           >
             <Settings className="h-3.5 w-3.5" aria-hidden="true" />
             {hasVisibleUpdate && (

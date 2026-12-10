@@ -1304,7 +1304,7 @@ dependencies = [
 
 [[package]]
 name = "glass-cli"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "clap",
  "futures-util",
@@ -1322,7 +1322,7 @@ dependencies = [
 
 [[package]]
 name = "glass-core"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "futures-util",
  "hex",
@@ -1344,7 +1344,7 @@ dependencies = [
 
 [[package]]
 name = "glass-proxy"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "glass-core",
  "hex",
@@ -1607,6 +1607,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "rustls",
+ "rustls-native-certs",
  "tokio",
  "tokio-rustls",
  "tower-service",
@@ -3106,6 +3107,7 @@ dependencies = [
  "pin-project-lite",
  "quinn",
  "rustls",
+ "rustls-native-certs",
  "rustls-pki-types",
  "serde",
  "serde_json",

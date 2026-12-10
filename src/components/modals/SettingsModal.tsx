@@ -1,5 +1,6 @@
 import {
   ArrowUpCircle,
+  Check,
   ExternalLink,
   FolderOpen,
   HardDrive,
@@ -38,6 +39,13 @@ import {
   usePreferencesStore,
 } from "@/store/usePreferencesStore";
 import { useUpdaterStore } from "@/store/useUpdaterStore";
+import {
+  getPrismAtmosphereMeta,
+  PRISM_ATMOSPHERES,
+  type PrismAtmosphere,
+  THEME_PRESETS,
+  type ThemePreviewPalette,
+} from "@/styles/themes";
 import type { AgentAccessMode } from "@/types/ipc";
 import { formatBytes } from "@/utils/format";
 
@@ -51,6 +59,224 @@ const SETTINGS_TAB_ORDER: readonly SettingsTab[] = [
 ];
 const STREAM_OPTIONS = ["1m", "2m", "5m", "10m", "20m", "50m"] as const;
 const CODE_FONT_SIZES: CodeFontSize[] = [11, 12, 13, 14];
+
+function ThemePreviewThumbnail({
+  palette,
+  prismAtmosphere,
+  resolvedTheme,
+}: {
+  palette: ThemePreviewPalette;
+  prismAtmosphere: PrismAtmosphere;
+  resolvedTheme: "light" | "dark";
+}) {
+  const isPrism = palette.backdropStyle === "prism";
+
+  if (isPrism) {
+    const atmo = getPrismAtmosphereMeta(prismAtmosphere);
+    return (
+      <div
+        aria-hidden="true"
+        style={{
+          backgroundColor: palette.canvas,
+          backgroundImage: atmo.previewBackdrop[resolvedTheme],
+        }}
+        className="relative flex h-[90px] w-full flex-col gap-1 overflow-hidden rounded-[12px] border border-border-subtle p-1.5"
+      >
+        {/* Floating Glass Top Bar Island */}
+        <div
+          style={{
+            backgroundColor: palette.glass,
+            borderColor: palette.glassEdge,
+          }}
+          className="flex h-3.5 shrink-0 items-center justify-between rounded-[6px] border px-1.5 backdrop-blur-sm"
+        >
+          <div className="flex items-center gap-1">
+            <span style={{ backgroundColor: palette.danger }} className="h-1 w-1 rounded-full opacity-80" />
+            <span style={{ backgroundColor: palette.warning }} className="h-1 w-1 rounded-full opacity-80" />
+            <span style={{ backgroundColor: palette.success }} className="h-1 w-1 rounded-full opacity-80" />
+            <span
+              style={{ background: atmo.spectrumSwatch }}
+              className="ms-1 h-1.5 w-1.5 rounded-full"
+            />
+          </div>
+          <div
+            style={{
+              backgroundColor: palette.glassRaised,
+              borderColor: palette.glassEdge,
+            }}
+            className="h-2 w-12 rounded-full border"
+          />
+          <div
+            style={{ backgroundColor: palette.glassRaised }}
+            className="h-2 w-4 rounded-full"
+          />
+        </div>
+
+        {/* Floating Sidebar Island + Floating Main Workspace Island */}
+        <div className="flex flex-1 min-h-0 gap-1">
+          <div
+            style={{
+              backgroundColor: palette.surface,
+              borderColor: palette.glassEdge,
+            }}
+            className="flex w-9 shrink-0 flex-col gap-1 rounded-[7px] border p-1 backdrop-blur-sm"
+          >
+            <div
+              style={{
+                backgroundColor: palette.glassRaised,
+                borderColor: palette.glassEdge,
+              }}
+              className="h-2 w-full rounded-full border"
+            />
+            <div style={{ backgroundColor: palette.fgMuted }} className="mx-0.5 h-1 w-5 rounded-full opacity-35" />
+            <div style={{ backgroundColor: palette.fgMuted }} className="mx-0.5 h-1 w-4 rounded-full opacity-25" />
+          </div>
+
+          <div
+            style={{
+              backgroundColor: palette.surface,
+              borderColor: palette.glassEdge,
+            }}
+            className="flex flex-1 flex-col justify-between rounded-[7px] border p-1.5 backdrop-blur-sm"
+          >
+            <div className="grid grid-cols-2 gap-1">
+              <div
+                style={{
+                  backgroundColor: palette.glassRaised,
+                  borderColor: palette.glassEdge,
+                }}
+                className="flex h-6 flex-col justify-between rounded-[5px] border p-1"
+              >
+                <div style={{ backgroundColor: palette.fg }} className="h-1 w-2/3 rounded-full opacity-45" />
+                <div style={{ backgroundColor: palette.success }} className="h-1 w-1/2 rounded-full opacity-75" />
+              </div>
+              <div
+                style={{
+                  backgroundColor: palette.glassRaised,
+                  borderColor: palette.glassEdge,
+                }}
+                className="flex h-6 flex-col justify-between rounded-[5px] border p-1"
+              >
+                <div style={{ backgroundColor: palette.fg }} className="h-1 w-3/4 rounded-full opacity-45" />
+                <div style={{ backgroundColor: palette.accent }} className="h-1.5 w-3/5 rounded-full opacity-85" />
+              </div>
+            </div>
+            {/* Prism "Light as State" Spectrum Ray */}
+            <div
+              style={{ background: atmo.previewSpectrumLine }}
+              className="h-1 w-2/3 rounded-full opacity-95"
+            />
+          </div>
+        </div>
+
+        {/* Floating Statusbar Island */}
+        <div
+          style={{
+            backgroundColor: palette.glass,
+            borderColor: palette.glassEdge,
+          }}
+          className="flex h-2 shrink-0 items-center justify-between rounded-[4px] border px-1.5 backdrop-blur-sm"
+        >
+          <span style={{ backgroundColor: palette.success }} className="h-1 w-1 rounded-full" />
+          <span style={{ backgroundColor: palette.fgMuted }} className="h-0.5 w-8 rounded-full opacity-40" />
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      aria-hidden="true"
+      style={{
+        backgroundColor: palette.surface,
+        borderColor: palette.border,
+      }}
+      className="relative flex h-[90px] w-full flex-col overflow-hidden rounded-[8px] border"
+    >
+      {/* Edge-to-edge Flat Toolbar */}
+      <div
+        style={{
+          borderBottomColor: palette.border,
+          backgroundColor: palette.surface,
+        }}
+        className="flex h-4 shrink-0 items-center justify-between border-b px-2"
+      >
+        <div className="flex items-center gap-1">
+          <span style={{ backgroundColor: palette.danger }} className="h-1.5 w-1.5 rounded-full opacity-80" />
+          <span style={{ backgroundColor: palette.warning }} className="h-1.5 w-1.5 rounded-full opacity-80" />
+          <span style={{ backgroundColor: palette.success }} className="h-1.5 w-1.5 rounded-full opacity-80" />
+        </div>
+        <div
+          style={{ borderColor: palette.border, backgroundColor: palette.canvas }}
+          className="h-2 w-12 rounded-[2px] border"
+        />
+        <div
+          style={{ backgroundColor: palette.accent }}
+          className="h-2 w-4 rounded-[2px] opacity-85"
+        />
+      </div>
+
+      {/* Edge-to-edge Sidebar + 10px Hairline Grid Paper Workspace */}
+      <div className="flex flex-1 min-h-0">
+        <div
+          style={{
+            borderRightColor: palette.border,
+            backgroundColor: palette.surfaceSubtle,
+          }}
+          className="flex w-10 shrink-0 flex-col gap-1 border-r p-1.5"
+        >
+          <div style={{ backgroundColor: palette.glassRaised }} className="h-2 w-full rounded-[3px]" />
+          <div style={{ backgroundColor: palette.fgMuted }} className="h-1 w-5 rounded-[2px] opacity-35" />
+          <div style={{ backgroundColor: palette.fgMuted }} className="h-1 w-4 rounded-[2px] opacity-25" />
+        </div>
+
+        <div
+          style={{
+            backgroundColor: palette.canvas,
+            backgroundImage: `linear-gradient(to right, ${palette.border} 1px, transparent 1px), linear-gradient(to bottom, ${palette.border} 1px, transparent 1px)`,
+            backgroundSize: "8px 8px",
+          }}
+          className="flex flex-1 flex-col justify-center gap-1.5 p-2"
+        >
+          <div className="grid grid-cols-2 gap-1.5">
+            <div
+              style={{
+                backgroundColor: palette.glass,
+                borderColor: palette.border,
+              }}
+              className="flex h-7 flex-col justify-between rounded-[4px] border p-1"
+            >
+              <div style={{ backgroundColor: palette.fg }} className="h-1 w-3/4 rounded-[1px] opacity-45" />
+              <div style={{ backgroundColor: palette.success }} className="h-1 w-1/2 rounded-[1px] opacity-75" />
+            </div>
+            <div
+              style={{
+                backgroundColor: palette.glass,
+                borderColor: palette.border,
+              }}
+              className="flex h-7 flex-col justify-between rounded-[4px] border p-1"
+            >
+              <div style={{ backgroundColor: palette.fg }} className="h-1 w-2/3 rounded-[1px] opacity-45" />
+              <div style={{ backgroundColor: palette.accent }} className="h-1.5 w-3/5 rounded-[2px] opacity-85" />
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Edge-to-edge Status Bar */}
+      <div
+        style={{
+          borderTopColor: palette.border,
+          backgroundColor: palette.surface,
+        }}
+        className="flex h-2.5 shrink-0 items-center justify-between border-t px-2"
+      >
+        <span style={{ backgroundColor: palette.success }} className="h-1 w-1 rounded-full" />
+        <span style={{ backgroundColor: palette.fgMuted }} className="h-0.5 w-8 rounded-[1px] opacity-40" />
+      </div>
+    </div>
+  );
+}
 
 export function SettingsModal() {
   const { t } = useT();
@@ -72,13 +298,18 @@ export function SettingsModal() {
   const showToast = useAppStore((s) => s.showToast);
 
   const locale = usePreferencesStore((s) => s.locale);
+  const themePreset = usePreferencesStore((s) => s.themePreset);
+  const prismAtmosphere = usePreferencesStore((s) => s.prismAtmosphere);
   const themeMode = usePreferencesStore((s) => s.themeMode);
   const systemTheme = usePreferencesStore((s) => s.systemTheme);
+  const resolvedTheme = usePreferencesStore((s) => s.resolvedTheme);
   const density = usePreferencesStore((s) => s.density);
   const codeFontSize = usePreferencesStore((s) => s.codeFontSize);
   const autoCheckUpdates = usePreferencesStore((s) => s.autoCheckUpdates);
   const platformInfo = usePreferencesStore((s) => s.platformInfo);
   const setLocale = usePreferencesStore((s) => s.setLocale);
+  const setThemePreset = usePreferencesStore((s) => s.setThemePreset);
+  const setPrismAtmosphere = usePreferencesStore((s) => s.setPrismAtmosphere);
   const setThemeMode = usePreferencesStore((s) => s.setThemeMode);
   const setDensity = usePreferencesStore((s) => s.setDensity);
   const setCodeFontSize = usePreferencesStore((s) => s.setCodeFontSize);
@@ -368,7 +599,7 @@ export function SettingsModal() {
                   </p>
                   <p className="text-[11px] text-fg-muted">{t("settings.agentAccessHelp")}</p>
                 </div>
-                <div className="inline-flex rounded-[10px] border border-border bg-field p-0.5">
+                <div className="inline-flex rounded-[var(--gp-radius-tab-track)] border border-border bg-field p-0.5">
                   {(
                     [
                       { value: "off", label: t("settings.agentModeOff") },
@@ -535,7 +766,7 @@ export function SettingsModal() {
                 </p>
                 <p className="text-[11px] text-fg-muted">{t("settings.languageHelp")}</p>
               </div>
-              <div className="inline-flex rounded-[10px] border border-border bg-field p-0.5">
+              <div className="inline-flex rounded-[var(--gp-radius-tab-track)] border border-border bg-field p-0.5">
                 {(
                   [
                     { value: "en", label: "English" },
@@ -555,40 +786,131 @@ export function SettingsModal() {
               </div>
             </div>
 
-            {/* Tri-State Theme Switcher */}
-            <div className="space-y-2.5 rounded-[10px] border border-border bg-surface-subtle p-4">
-              <p className="text-xs font-medium text-fg">{t("settings.theme")}</p>
-              <div className="grid grid-cols-3 gap-2">
-                {(
-                  [
-                    {
-                      value: "system",
-                      label: t("settings.themeSystem", { current: currentSystemLabel }),
-                      icon: Monitor,
-                    },
-                    { value: "light", label: t("settings.themeLight"), icon: Sun },
-                    { value: "dark", label: t("settings.themeDark"), icon: Moon },
-                  ] as { value: ThemeMode; label: string; icon: typeof Sun }[]
-                ).map((item) => {
-                  const Icon = item.icon;
-                  const active = themeMode === item.value;
+            {/* Theme Preset & Light/Dark Mode Selector */}
+            <div className="space-y-3.5 rounded-[10px] border border-border bg-surface-subtle p-4">
+              <div className="space-y-0.5">
+                <p className="text-xs font-medium text-fg">{t("settings.themePreset")}</p>
+                <p className="text-[11px] text-fg-muted">{t("settings.themePresetHelp")}</p>
+              </div>
+
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                {THEME_PRESETS.map((preset) => {
+                  const active = themePreset === preset.id;
+                  const previewPalette = preset.preview[resolvedTheme];
                   return (
                     <button
-                      key={item.value}
+                      key={preset.id}
                       type="button"
                       aria-pressed={active}
-                      onClick={() => setThemeMode(item.value)}
-                      className={`flex cursor-pointer items-center justify-center gap-1.5 rounded-[8px] border px-2.5 py-2 text-xs font-medium transition-colors ${
+                      onClick={() => setThemePreset(preset.id)}
+                      className={`gp-theme-card group flex cursor-pointer flex-col gap-2.5 rounded-[10px] border p-2.5 text-left transition-colors ${
                         active
-                          ? "border-border-strong bg-accent-soft text-fg"
-                          : "border-field-border bg-field text-fg-secondary hover:bg-surface-hover hover:text-fg"
+                          ? "border-accent bg-surface shadow-[var(--gp-shadow-low)]"
+                          : "border-field-border bg-field/80 hover:border-border-strong hover:bg-surface"
                       }`}
                     >
-                      <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                      <span className="truncate">{item.label}</span>
+                      <ThemePreviewThumbnail
+                        palette={previewPalette}
+                        prismAtmosphere={prismAtmosphere}
+                        resolvedTheme={resolvedTheme}
+                      />
+                      <div className="flex items-start justify-between gap-2 px-0.5">
+                        <div className="min-w-0 space-y-0.5">
+                          <p className="truncate text-xs font-medium text-fg">
+                            {t(preset.nameKey)}
+                          </p>
+                          <p className="line-clamp-2 text-[11px] leading-snug text-fg-muted">
+                            {t(preset.descKey)}
+                          </p>
+                        </div>
+                        <span
+                          aria-hidden="true"
+                          className={`mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full border transition-colors ${
+                            active
+                              ? "border-accent bg-accent text-accent-fg"
+                              : "border-border-strong bg-transparent text-transparent"
+                          }`}
+                        >
+                          <Check className="h-2.5 w-2.5 stroke-[2.5]" />
+                        </span>
+                      </div>
                     </button>
                   );
                 })}
+              </div>
+
+              {themePreset === "prism-glass" && (
+                <div className="space-y-2 pt-0.5">
+                  <p className="text-xs font-medium text-fg">{t("settings.prismAtmosphere")}</p>
+                  <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
+                    {PRISM_ATMOSPHERES.map((atmo) => {
+                      const active = prismAtmosphere === atmo.id;
+                      return (
+                        <button
+                          key={atmo.id}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() => setPrismAtmosphere(atmo.id)}
+                          className={`gp-atmo-pill flex cursor-pointer items-center gap-2 rounded-[8px] border px-2.5 py-1.5 text-[11px] font-medium transition-colors ${
+                            active
+                              ? "border-border-strong bg-accent-soft text-fg"
+                              : "border-field-border bg-field text-fg-secondary hover:bg-surface-hover hover:text-fg"
+                          }`}
+                        >
+                          <span aria-hidden="true" className="relative flex h-3.5 w-5 shrink-0 items-center">
+                            <span
+                              style={{ backgroundColor: atmo.backdropSwatch[resolvedTheme] }}
+                              className="h-3.5 w-3.5 rounded-full border border-border-strong/50"
+                            />
+                            <span
+                              style={{ background: atmo.spectrumSwatch }}
+                              className="-ms-1.5 h-3 w-3 rounded-full border border-surface"
+                            />
+                          </span>
+                          <span className="truncate">{t(atmo.nameKey)}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              <div className="h-px bg-border-subtle" />
+
+              <div className="space-y-2">
+                <p className="text-xs font-medium text-fg">{t("settings.themeMode")}</p>
+                <div className="grid grid-cols-3 gap-2">
+                  {(
+                    [
+                      {
+                        value: "system",
+                        label: t("settings.themeSystem", { current: currentSystemLabel }),
+                        icon: Monitor,
+                      },
+                      { value: "light", label: t("settings.themeLight"), icon: Sun },
+                      { value: "dark", label: t("settings.themeDark"), icon: Moon },
+                    ] as { value: ThemeMode; label: string; icon: typeof Sun }[]
+                  ).map((item) => {
+                    const Icon = item.icon;
+                    const active = themeMode === item.value;
+                    return (
+                      <button
+                        key={item.value}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => setThemeMode(item.value)}
+                        className={`gp-mode-btn flex cursor-pointer items-center justify-center gap-1.5 rounded-[8px] border px-2.5 py-2 text-xs font-medium transition-colors ${
+                          active
+                            ? "border-border-strong bg-accent-soft text-fg"
+                            : "border-field-border bg-field text-fg-secondary hover:bg-surface-hover hover:text-fg"
+                        }`}
+                      >
+                        <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                        <span className="truncate">{item.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
             </div>
 

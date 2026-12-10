@@ -1,6 +1,6 @@
-import { Check, Copy, Download, Loader2, Radio } from "lucide-react";
+import { Check, Copy, Download, Radio } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
-import { Button } from "@/components/ui";
+import { Badge, Button, Input } from "@/components/ui";
 import { useT } from "@/i18n";
 import { useAppStore } from "@/store/useAppStore";
 import type { FlowEvent } from "@/types/flow";
@@ -104,27 +104,25 @@ export function SseStreamTab({ events, isStreaming }: SseStreamTabProps) {
           <span className="font-mono-code text-fg-muted">
             {t("sse.eventsCount", { count: sseEvents.length })}
           </span>
-          <input
+          <Input
             type="search"
+            technical
             value={filter}
             onChange={(e) => setFilter(e.target.value)}
             placeholder={t("sse.filterPlaceholder")}
-            autoCorrect="off"
-            autoCapitalize="none"
-            spellCheck={false}
-            className="h-6 w-44 rounded-[6px] border border-field-border bg-field px-2 text-[11px] text-fg placeholder:text-fg-muted focus:border-accent focus:outline-none"
+            className="h-6 w-44 font-sans text-[11px]"
           />
         </div>
 
         <div className="flex items-center gap-2">
-          <button
-            type="button"
-            aria-pressed={pretty}
+          <Button
+            variant="ghost"
+            size="xs"
+            pressed={pretty}
             onClick={() => setPretty(!pretty)}
-            className="cursor-pointer rounded-[6px] px-2 py-0.5 text-fg-muted hover:bg-surface-hover aria-pressed:bg-accent-soft aria-pressed:text-fg aria-pressed:font-medium"
           >
             {t("sse.formatJson")}
-          </button>
+          </Button>
           <Button
             variant="subtle"
             size="xs"
@@ -161,31 +159,26 @@ export function SseStreamTab({ events, isStreaming }: SseStreamTabProps) {
                 <div className="flex items-center justify-between border-b border-border-subtle bg-surface-subtle/60 px-3 py-1.5 text-[10px] font-mono-code text-fg-muted">
                   <div className="flex items-center gap-2">
                     <span>#{evt.seq}</span>
-                    <span className="rounded-[5px] bg-violet-soft px-1.5 py-0.5 text-violet font-medium">
-                      {evt.sse_event || "message"}
-                    </span>
+                    <Badge tone="violet">{evt.sse_event || "message"}</Badge>
                     {evt.sse_id && <span className="text-fg-secondary">id: {evt.sse_id}</span>}
                     {evt.is_truncated && (
-                      <span className="rounded-[5px] bg-warning-soft px-1.5 py-0.5 text-warning">
-                        {t("sse.truncated")}
-                      </span>
+                      <Badge tone="warning">{t("sse.truncated")}</Badge>
                     )}
                   </div>
                   <div className="flex items-center gap-2">
                     {canLoadFull && evt.id != null && (
-                      <button
-                        type="button"
-                        disabled={loadingId === evt.id}
+                      <Button
+                        variant="secondary"
+                        size="xs"
+                        loading={loadingId === evt.id}
                         onClick={() => void handleLoadFull(evt.id!)}
-                        className="flex cursor-pointer items-center gap-1 rounded-[5px] border border-field-border bg-field px-1.5 py-0.5 text-fg hover:bg-surface-hover disabled:opacity-50"
+                        className="min-h-0 px-2 py-0.5 text-[10px]"
                       >
-                        {loadingId === evt.id ? (
-                          <Loader2 className="h-2.5 w-2.5 animate-spin" aria-hidden="true" />
-                        ) : (
+                        {loadingId !== evt.id && (
                           <Download className="h-2.5 w-2.5" aria-hidden="true" />
                         )}
                         <span>{t("sse.loadFull")}</span>
-                      </button>
+                      </Button>
                     )}
                     <span>{formatBytes(evt.size_bytes)}</span>
                     <span>{formatClockTime(evt.timestamp_ms)}</span>

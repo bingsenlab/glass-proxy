@@ -335,7 +335,7 @@ export function Tabs<T extends string>({
 
   const containerClasses =
     variant === "pill"
-      ? "relative inline-flex items-center gap-0.5 rounded-[10px] border border-border bg-surface-subtle p-0.5"
+      ? "gp-seg relative inline-flex items-center gap-0.5 rounded-[var(--gp-radius-tab-track)] border border-border bg-surface-subtle p-0.5"
       : variant === "underline"
         ? "relative flex items-center gap-1"
         : "relative inline-flex flex-wrap items-center gap-0.5";
@@ -344,8 +344,8 @@ export function Tabs<T extends string>({
     variant === "underline"
       ? "px-3 py-2 text-xs gap-1.5"
       : size === "xs"
-        ? "rounded-[6px] px-2 py-0.5 text-[11px] gap-1"
-        : "rounded-[6px] px-2.5 py-1 text-xs gap-1.5";
+        ? "gp-seg-btn rounded-[var(--gp-radius-tab-item)] px-2 py-0.5 text-[11px] gap-1"
+        : "gp-seg-btn rounded-[var(--gp-radius-tab-item)] px-2.5 py-1 text-xs gap-1.5";
 
   return (
     <div
@@ -375,7 +375,7 @@ export function Tabs<T extends string>({
           className={`gp-tab-indicator ${
             variant === "underline"
               ? `rounded-full ${UNDERLINE_INDICATOR_TONE[activeTone]}`
-              : `rounded-[6px] ${PILL_INDICATOR_TONE[activeTone]}`
+              : `rounded-[var(--gp-radius-tab-item)] ${PILL_INDICATOR_TONE[activeTone]}`
           }`}
         />
       )}

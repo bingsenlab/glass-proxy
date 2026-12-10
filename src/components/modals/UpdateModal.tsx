@@ -5,6 +5,7 @@ import {
   ExternalLink,
   Loader2,
   RefreshCw,
+  Shield,
   ShieldCheck,
   Sparkles,
 } from "lucide-react";
@@ -152,6 +153,8 @@ export function UpdateModal() {
     status === "verifying" ||
     status === "installing" ||
     status === "restarting";
+  const isChecking = status === "checking";
+  const isSignatureVerified = status === "installing" || status === "restarting";
 
   const targetVersion = updateInfo?.version ?? "";
   const formattedDate = formatPublishDate(updateInfo?.date, locale);
@@ -215,17 +218,19 @@ export function UpdateModal() {
               <Button
                 variant="primary"
                 size="sm"
-                loading={isBusy}
-                disabled={isBusy}
+                loading={isBusy || isChecking}
+                disabled={isBusy || isChecking}
                 onClick={() => void installUpdate()}
               >
-                {!isBusy && <Download className="h-3.5 w-3.5" aria-hidden="true" />}
+                {!isBusy && !isChecking && <Download className="h-3.5 w-3.5" aria-hidden="true" />}
                 <span>
                   {isBusy
                     ? phaseLabel
-                    : status === "error"
-                      ? t("updater.retryInstall")
-                      : t("updater.downloadAndInstall")}
+                    : isChecking
+                      ? t("updater.checking")
+                      : status === "error"
+                        ? t("updater.retryInstall")
+                        : t("updater.downloadAndInstall")}
                 </span>
               </Button>
             ) : (
@@ -255,9 +260,21 @@ export function UpdateModal() {
               </>
             )}
           </div>
-          <span className="inline-flex items-center gap-1.5 text-[11px] text-fg-muted">
-            <ShieldCheck className="h-3.5 w-3.5 text-success" aria-hidden="true" />
-            <span>{t("updater.signatureVerifiedHint")}</span>
+          <span
+            className={`inline-flex items-center gap-1.5 text-[11px] ${
+              isSignatureVerified ? "font-medium text-success" : "text-fg-muted"
+            }`}
+          >
+            {isSignatureVerified ? (
+              <ShieldCheck className="h-3.5 w-3.5 text-success" aria-hidden="true" />
+            ) : (
+              <Shield className="h-3.5 w-3.5 text-fg-muted" aria-hidden="true" />
+            )}
+            <span>
+              {isSignatureVerified
+                ? t("updater.signatureVerifiedHint")
+                : t("updater.signaturePendingHint")}
+            </span>
           </span>
         </div>
 

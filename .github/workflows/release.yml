@@ -343,14 +343,22 @@ jobs:
             echo "has_notes=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Generate Tauri updater manifest (latest.json)
+      - name: Generate & verify Tauri updater manifest (latest.json)
         shell: bash
         run: |
           set -euo pipefail
           shopt -s nullglob
           SIG_FILES=(dist-artifacts/*.sig)
+          IS_OFFICIAL_STABLE="false"
+          if [[ "${GITHUB_REPOSITORY}" == "bingsenlab/glass-proxy" && "${{ needs.verify-version.outputs.is_prerelease }}" != "true" ]]; then
+            IS_OFFICIAL_STABLE="true"
+          fi
           if [[ "${#SIG_FILES[@]}" -eq 0 ]]; then
-            echo "::warning::No .sig files found in dist-artifacts; skipping latest.json generation."
+            if [[ "${IS_OFFICIAL_STABLE}" == "true" ]]; then
+              echo "::error::Official stable releases require signed updater artifacts (.sig) and latest.json so /releases/latest/download/latest.json never serves 404." >&2
+              exit 1
+            fi
+            echo "::warning::No .sig files found in dist-artifacts; skipping latest.json generation for fork/prerelease."
             exit 0
           fi
           VERSION="${{ needs.verify-version.outputs.version }}"
@@ -358,6 +366,7 @@ jobs:
             --version "${VERSION}" \
             --repo "${GITHUB_REPOSITORY}" \
             --artifacts-dir dist-artifacts \
+            --pubkey-config src-tauri/tauri.conf.json \
             --out dist-artifacts/latest.json
           cat dist-artifacts/latest.json
 

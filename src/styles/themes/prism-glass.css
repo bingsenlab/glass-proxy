@@ -1,0 +1,1025 @@
+/*
+ * Prism Glass (棱镜玻璃 · v6) Full Structural Design System for GlassProxy
+ *
+ * Strictly scoped to `:root[data-theme="prism-glass"]` so the default `Frosted Grid`
+ * theme remains 100% pixel-identical.
+ *
+ * Architecture:
+ * 1. Full-window ambient blurred backdrop (4 officially paired Backdrop x Spectrum atmospheres,
+ *    each calibrated for Day and Night with dark veil).
+ * 2. Floating thick frosted glass islands for toolbar, sidebar, table/inspector panes, and statusbar.
+ * 3. Pill geometry (9999px) across controls, search, sidebar rows, tabs, and badges.
+ * 4. Neutral white-glass elevation (`--pg-raised`) for active/selected states.
+ * 5. "Light as State": spectrum rays & breathing orb strictly for active recording / live / progress.
+ * 6. Offline-safe geometric sans stack (zero external font CDN requests).
+ */
+
+/* ==========================================================================
+   1. Prism Glass Base Tokens & Palette Overrides (Day & Night)
+   ========================================================================== */
+
+:root[data-theme="prism-glass"] {
+  --font-sans: "Urbanist", "SF Pro Display", -apple-system, BlinkMacSystemFont, "Noto Sans SC", "PingFang SC", "Segoe UI", "Microsoft YaHei", sans-serif;
+
+  /* Pill & Thick-Glass Geometry Tokens */
+  --gp-radius-sm: 12px;
+  --gp-radius-md: 16px;
+  --gp-radius-lg: 22px;
+  --gp-radius-xl: 26px;
+  --gp-radius-control: 9999px;
+  --gp-radius-badge: 9999px;
+  --gp-radius-tab-track: 9999px;
+  --gp-radius-tab-item: 9999px;
+  --gp-radius-dialog: 26px;
+
+  --gp-glass-filter: blur(28px) saturate(1.4);
+  --gp-motion-state: 240ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  --gp-motion-enter: 260ms cubic-bezier(0.2, 0.8, 0.2, 1);
+
+  /* Prism Glass Day (Light) & Night (Dark) Ground & Surface Ladder */
+  --gp-canvas-light: #ebeae6;
+  --gp-canvas-dark: #0e0f11;
+
+  --gp-surface-light: rgba(255, 255, 255, 0.56);
+  --gp-surface-dark: rgba(28, 29, 34, 0.66);
+
+  --gp-surface-subtle-light: rgba(255, 255, 255, 0.36);
+  --gp-surface-subtle-dark: rgba(255, 255, 255, 0.055);
+
+  --gp-surface-elevated-light: rgba(255, 255, 255, 0.78);
+  --gp-surface-elevated-dark: rgba(32, 33, 38, 0.80);
+
+  --gp-field-light: rgba(255, 255, 255, 0.64);
+  --gp-field-dark: rgba(255, 255, 255, 0.07);
+
+  --gp-glass-light: rgba(255, 255, 255, 0.76);
+  --gp-glass-dark: rgba(34, 35, 41, 0.78);
+
+  --gp-glass-soft-light: rgba(255, 255, 255, 0.52);
+  --gp-glass-soft-dark: rgba(255, 255, 255, 0.08);
+
+  --gp-glass-edge-light: rgba(255, 255, 255, 0.92);
+  --gp-glass-edge-dark: rgba(255, 255, 255, 0.18);
+
+  --gp-surface-hover-light: rgba(255, 255, 255, 0.48);
+  --gp-surface-hover-dark: rgba(255, 255, 255, 0.08);
+
+  --gp-surface-active-light: rgba(255, 255, 255, 0.86);
+  --gp-surface-active-dark: rgba(255, 255, 255, 0.14);
+
+  --gp-border-light: rgba(24, 24, 26, 0.09);
+  --gp-border-dark: rgba(255, 255, 255, 0.10);
+
+  --gp-border-subtle-light: rgba(24, 24, 26, 0.06);
+  --gp-border-subtle-dark: rgba(255, 255, 255, 0.065);
+
+  --gp-border-strong-light: rgba(24, 24, 26, 0.20);
+  --gp-border-strong-dark: rgba(255, 255, 255, 0.22);
+
+  --gp-field-border-light: rgba(24, 24, 26, 0.12);
+  --gp-field-border-dark: rgba(255, 255, 255, 0.14);
+
+  --gp-grid-line-light: transparent;
+  --gp-grid-line-dark: transparent;
+
+  /* Ink ladder (WCAG AA calibrated on frosted surfaces) */
+  --gp-fg-light: #18181a;
+  --gp-fg-dark: #f2f1ee;
+
+  --gp-fg-secondary-light: #3f3f45;
+  --gp-fg-secondary-dark: #cacad0;
+
+  --gp-fg-muted-light: #5a5a61;
+  --gp-fg-muted-dark: #9e9ea7;
+
+  /* Neutral ink accent */
+  --gp-accent-light: #18181a;
+  --gp-accent-dark: #f2f1ee;
+
+  --gp-accent-hover-light: #2d2d33;
+  --gp-accent-hover-dark: #dcdbd6;
+
+  --gp-accent-fg-light: #f5f4f1;
+  --gp-accent-fg-dark: #18181a;
+
+  --gp-accent-soft-light: rgba(255, 255, 255, 0.78);
+  --gp-accent-soft-dark: rgba(255, 255, 255, 0.13);
+
+  /* Prism Glass semantic state tones */
+  --gp-success-light: #27693a;
+  --gp-success-dark: #86d39f;
+  --gp-success-soft-light: rgba(39, 105, 58, 0.10);
+  --gp-success-soft-dark: rgba(134, 211, 159, 0.14);
+
+  --gp-warning-light: #85500b;
+  --gp-warning-dark: #f0bd6a;
+  --gp-warning-soft-light: rgba(133, 80, 11, 0.10);
+  --gp-warning-soft-dark: rgba(240, 189, 106, 0.14);
+
+  --gp-danger-light: #b3303a;
+  --gp-danger-dark: #ff9a9a;
+  --gp-danger-soft-light: rgba(179, 48, 58, 0.10);
+  --gp-danger-soft-dark: rgba(255, 154, 154, 0.14);
+
+  --gp-violet-light: #5a48b5;
+  --gp-violet-dark: #cbb9ff;
+  --gp-violet-soft-light: rgba(90, 72, 181, 0.10);
+  --gp-violet-soft-dark: rgba(203, 185, 255, 0.14);
+
+  --gp-orange-light: #9e4735;
+  --gp-orange-dark: #ffb596;
+  --gp-orange-soft-light: rgba(158, 71, 53, 0.10);
+  --gp-orange-soft-dark: rgba(255, 181, 150, 0.14);
+
+  --gp-cyan-light: #2b5da6;
+  --gp-cyan-dark: #9bc1ff;
+  --gp-cyan-soft-light: rgba(43, 93, 166, 0.10);
+  --gp-cyan-soft-dark: rgba(155, 193, 255, 0.14);
+
+  /* Focus ring: luminous white rim + cool glow */
+  --gp-focus-ring-light: #ffffff;
+  --gp-focus-ring-dark: rgba(255, 255, 255, 0.88);
+  --gp-focus-glow-light: rgba(125, 108, 242, 0.42);
+  --gp-focus-glow-dark: rgba(180, 166, 255, 0.44);
+
+  /* Thick glass shadows with inner milky thickness */
+  --gp-shadow-low: 0 1px 2px rgba(24, 24, 26, 0.08);
+
+  --gp-shadow-light:
+    inset 0 0 24px rgba(255, 255, 255, 0.48),
+    inset 0 1px 0 rgba(255, 255, 255, 0.94),
+    0 1px 2px rgba(24, 24, 26, 0.05),
+    0 24px 48px -24px rgba(24, 24, 26, 0.22);
+  --gp-shadow-dark:
+    inset 0 0 24px rgba(255, 255, 255, 0.055),
+    inset 0 1px 0 rgba(255, 255, 255, 0.16),
+    0 1px 2px rgba(0, 0, 0, 0.42),
+    0 26px 52px -24px rgba(0, 0, 0, 0.72);
+
+  --gp-shadow-chrome-light:
+    inset 0 0 18px rgba(255, 255, 255, 0.42),
+    inset 0 1px 0 rgba(255, 255, 255, 0.92),
+    0 1px 2px rgba(24, 24, 26, 0.05),
+    0 14px 28px -18px rgba(24, 24, 26, 0.22);
+  --gp-shadow-chrome-dark:
+    inset 0 0 18px rgba(255, 255, 255, 0.045),
+    inset 0 1px 0 rgba(255, 255, 255, 0.15),
+    0 1px 2px rgba(0, 0, 0, 0.38),
+    0 16px 32px -16px rgba(0, 0, 0, 0.68);
+
+  --gp-shadow-high-light:
+    inset 0 0 32px rgba(255, 255, 255, 0.56),
+    inset 0 1px 0 rgba(255, 255, 255, 1),
+    0 2px 6px rgba(24, 24, 26, 0.06),
+    0 42px 84px -36px rgba(24, 24, 26, 0.34);
+  --gp-shadow-high-dark:
+    inset 0 0 32px rgba(255, 255, 255, 0.06),
+    inset 0 1px 0 rgba(255, 255, 255, 0.18),
+    0 2px 6px rgba(0, 0, 0, 0.46),
+    0 44px 90px -36px rgba(0, 0, 0, 0.86);
+
+  --gp-highlight-light: inset 0 1px 0 rgba(255, 255, 255, 0.92);
+  --gp-highlight-dark: inset 0 1px 0 rgba(255, 255, 255, 0.16);
+
+  --gp-backdrop-light: rgba(24, 24, 26, 0.14);
+  --gp-backdrop-dark: rgba(8, 8, 10, 0.54);
+
+  --gp-scrollbar-thumb-light: rgba(24, 24, 26, 0.20);
+  --gp-scrollbar-thumb-dark: rgba(242, 241, 238, 0.22);
+
+  /* Prism-specific optical surface tokens (Day defaults) */
+  --pg-glass-bar: rgba(255, 255, 255, 0.54);
+  --pg-glass-pane: rgba(255, 255, 255, 0.46);
+  --pg-glass-inner-pane: rgba(255, 255, 255, 0.72);
+  --pg-glass-modal-well: rgba(255, 255, 255, 0.46);
+  --pg-glass-card: rgba(255, 255, 255, 0.50);
+  --pg-glass-control: rgba(255, 255, 255, 0.68);
+  --pg-glass-control-hover: rgba(255, 255, 255, 0.90);
+  --pg-raised: rgba(255, 255, 255, 0.88);
+  --pg-raised-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.96),
+    0 1px 2px rgba(24, 24, 26, 0.06),
+    0 6px 16px -8px rgba(24, 24, 26, 0.20);
+  --pg-edge-strong: rgba(255, 255, 255, 0.82);
+  --pg-control-border: rgba(24, 24, 26, 0.11);
+  --pg-sheen: rgba(255, 255, 255, 0.64);
+  --pg-bar-sheen: rgba(255, 255, 255, 0.26);
+  --pg-pane-shadow:
+    inset 0 0 22px rgba(255, 255, 255, 0.44),
+    inset 0 1px 0 rgba(255, 255, 255, 0.92),
+    0 1px 2px rgba(24, 24, 26, 0.05),
+    0 20px 44px -26px rgba(24, 24, 26, 0.24);
+
+  /* CodeMirror syntax palette */
+  --gp-syntax-keyword-light: #5a48b5;
+  --gp-syntax-keyword-dark: #d3c2ff;
+  --gp-syntax-string-light: #24663c;
+  --gp-syntax-string-dark: #8ce0ad;
+  --gp-syntax-number-light: #9b4730;
+  --gp-syntax-number-dark: #ffb399;
+  --gp-syntax-property-light: #2758a0;
+  --gp-syntax-property-dark: #9ac2ff;
+  --gp-syntax-comment-light: #727279;
+  --gp-syntax-comment-dark: #84848e;
+  --gp-syntax-bool-light: #85500b;
+  --gp-syntax-bool-dark: #f2c474;
+  --gp-syntax-tag-light: #a62d3d;
+  --gp-syntax-tag-dark: #ff9aa8;
+  --gp-syntax-operator-light: #46464d;
+  --gp-syntax-operator-dark: #c4c4cc;
+  --gp-syntax-selection-light: rgba(125, 108, 242, 0.16);
+  --gp-syntax-selection-dark: rgba(180, 166, 255, 0.22);
+}
+
+/* Night (Dark) optical surface tokens */
+:root[data-theme="prism-glass"][data-resolved-theme="dark"] {
+  --pg-glass-bar: rgba(28, 29, 34, 0.62);
+  --pg-glass-pane: rgba(26, 27, 32, 0.56);
+  --pg-glass-inner-pane: rgba(22, 23, 27, 0.78);
+  --pg-glass-modal-well: rgba(14, 15, 20, 0.48);
+  --pg-glass-card: rgba(34, 35, 42, 0.58);
+  --pg-glass-control: rgba(255, 255, 255, 0.085);
+  --pg-glass-control-hover: rgba(255, 255, 255, 0.14);
+  --pg-raised: rgba(255, 255, 255, 0.14);
+  --pg-raised-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.22),
+    0 1px 2px rgba(0, 0, 0, 0.40),
+    0 8px 18px -8px rgba(0, 0, 0, 0.62);
+  --pg-edge-strong: rgba(255, 255, 255, 0.16);
+  --pg-control-border: rgba(255, 255, 255, 0.16);
+  --pg-sheen: rgba(255, 255, 255, 0.09);
+  --pg-bar-sheen: rgba(255, 255, 255, 0.065);
+  --pg-pane-shadow:
+    inset 0 0 22px rgba(255, 255, 255, 0.045),
+    inset 0 1px 0 rgba(255, 255, 255, 0.15),
+    0 1px 2px rgba(0, 0, 0, 0.42),
+    0 24px 48px -24px rgba(0, 0, 0, 0.74);
+}
+
+/* ==========================================================================
+   2. Four Officially Paired Prism Atmospheres (Backdrop Depth x State Spectrum)
+   ========================================================================== */
+
+/* Atmosphere 1 (Default): Sage Backdrop x Coral Spectrum (Prism Glass v6 Cover Signature) */
+:root[data-theme="prism-glass"],
+:root[data-theme="prism-glass"][data-prism-atmosphere="sage-coral"] {
+  --gp-canvas-light: #e8ebe2;
+  --gp-canvas-dark: #0e100d;
+  --pg-ray-1: #ffc6a8;
+  --pg-ray-2: #ff7b6b;
+  --pg-ray-3: #b14e3c;
+  --pg-backdrop-light:
+    radial-gradient(50% 42% at 14% 86%, rgba(155, 175, 136, 0.56), transparent 72%),
+    radial-gradient(38% 44% at 56% 48%, rgba(155, 175, 136, 0.24), transparent 72%),
+    radial-gradient(48% 44% at 86% 14%, rgba(232, 217, 193, 0.80), transparent 72%),
+    linear-gradient(180deg, #eeede6, #e1e4d7);
+  --pg-backdrop-dark:
+    radial-gradient(52% 46% at 14% 86%, rgba(155, 175, 136, 0.34), transparent 70%),
+    radial-gradient(40% 42% at 54% 48%, rgba(155, 175, 136, 0.12), transparent 72%),
+    radial-gradient(48% 44% at 86% 14%, rgba(232, 217, 193, 0.20), transparent 70%),
+    linear-gradient(180deg, #131612, #0b0c0b);
+  --pg-popover-bg-light:
+    radial-gradient(64% 58% at 12% 88%, rgba(155, 175, 136, 0.24), transparent 72%),
+    radial-gradient(58% 54% at 88% 12%, rgba(232, 217, 193, 0.34), transparent 72%),
+    linear-gradient(170deg, rgba(246, 247, 241, 0.72), rgba(238, 241, 232, 0.66));
+  --pg-popover-bg-dark:
+    radial-gradient(64% 58% at 12% 88%, rgba(155, 175, 136, 0.18), transparent 72%),
+    radial-gradient(58% 54% at 88% 12%, rgba(232, 217, 193, 0.11), transparent 72%),
+    linear-gradient(170deg, rgba(23, 26, 22, 0.74), rgba(18, 20, 18, 0.70));
+  --pg-dialog-bg-light:
+    radial-gradient(60% 54% at 14% 88%, rgba(155, 175, 136, 0.26), transparent 72%),
+    radial-gradient(56% 52% at 86% 12%, rgba(232, 217, 193, 0.38), transparent 72%),
+    linear-gradient(175deg, rgba(245, 246, 240, 0.80), rgba(237, 240, 230, 0.76));
+  --pg-dialog-bg-dark:
+    radial-gradient(60% 54% at 14% 88%, rgba(155, 175, 136, 0.20), transparent 72%),
+    radial-gradient(56% 52% at 86% 12%, rgba(232, 217, 193, 0.12), transparent 72%),
+    linear-gradient(175deg, rgba(23, 26, 22, 0.82), rgba(17, 19, 17, 0.78));
+}
+
+/* Atmosphere 2: Neutral Stone Backdrop x Aurora Spectrum */
+:root[data-theme="prism-glass"][data-prism-atmosphere="neutral-aurora"] {
+  --gp-canvas-light: #ebeae6;
+  --gp-canvas-dark: #0e0e12;
+  --pg-ray-1: #ffe3e8;
+  --pg-ray-2: #c6cfff;
+  --pg-ray-3: #8eb7ff;
+  --pg-backdrop-light:
+    radial-gradient(52% 46% at 84% 12%, rgba(250, 249, 246, 0.94), transparent 70%),
+    radial-gradient(48% 44% at 12% 88%, rgba(226, 211, 194, 0.70), transparent 72%),
+    radial-gradient(42% 38% at 52% 52%, rgba(231, 214, 255, 0.22), transparent 74%),
+    linear-gradient(180deg, #f1f0ec, #e3e2dc);
+  --pg-backdrop-dark:
+    radial-gradient(52% 46% at 84% 12%, rgba(142, 183, 255, 0.26), transparent 70%),
+    radial-gradient(48% 44% at 14% 88%, rgba(231, 214, 255, 0.22), transparent 70%),
+    radial-gradient(38% 36% at 52% 52%, rgba(255, 227, 232, 0.08), transparent 72%),
+    linear-gradient(180deg, #131318, #0b0b0e);
+  --pg-popover-bg-light:
+    radial-gradient(62% 56% at 86% 12%, rgba(250, 249, 246, 0.42), transparent 72%),
+    radial-gradient(58% 54% at 14% 88%, rgba(226, 211, 194, 0.30), transparent 72%),
+    radial-gradient(48% 46% at 54% 50%, rgba(231, 214, 255, 0.16), transparent 74%),
+    linear-gradient(170deg, rgba(248, 247, 244, 0.72), rgba(239, 238, 234, 0.66));
+  --pg-popover-bg-dark:
+    radial-gradient(62% 56% at 86% 12%, rgba(142, 183, 255, 0.16), transparent 72%),
+    radial-gradient(58% 54% at 14% 88%, rgba(231, 214, 255, 0.14), transparent 72%),
+    linear-gradient(170deg, rgba(23, 23, 29, 0.74), rgba(18, 18, 23, 0.70));
+  --pg-dialog-bg-light:
+    radial-gradient(60% 54% at 86% 12%, rgba(250, 249, 246, 0.46), transparent 72%),
+    radial-gradient(56% 52% at 14% 88%, rgba(226, 211, 194, 0.32), transparent 72%),
+    radial-gradient(48% 44% at 54% 50%, rgba(231, 214, 255, 0.16), transparent 74%),
+    linear-gradient(175deg, rgba(247, 246, 243, 0.80), rgba(238, 237, 232, 0.76));
+  --pg-dialog-bg-dark:
+    radial-gradient(60% 54% at 86% 12%, rgba(142, 183, 255, 0.18), transparent 72%),
+    radial-gradient(56% 52% at 14% 88%, rgba(231, 214, 255, 0.15), transparent 72%),
+    linear-gradient(175deg, rgba(23, 23, 29, 0.82), rgba(17, 17, 22, 0.78));
+}
+
+/* Atmosphere 3: Frost Mist Backdrop x Olive Spectrum */
+:root[data-theme="prism-glass"][data-prism-atmosphere="frost-olive"] {
+  --gp-canvas-light: #e6ecf3;
+  --gp-canvas-dark: #0c1016;
+  --pg-ray-1: #e8d9c1;
+  --pg-ray-2: #9baf88;
+  --pg-ray-3: #4e5e2c;
+  --pg-backdrop-light:
+    radial-gradient(50% 42% at 84% 14%, rgba(185, 216, 255, 0.56), transparent 72%),
+    radial-gradient(46% 42% at 14% 86%, rgba(216, 248, 231, 0.66), transparent 72%),
+    radial-gradient(34% 38% at 52% 50%, rgba(216, 197, 255, 0.24), transparent 72%),
+    linear-gradient(180deg, #edf0f4, #dfe5ec);
+  --pg-backdrop-dark:
+    radial-gradient(52% 46% at 84% 14%, rgba(160, 202, 255, 0.30), transparent 70%),
+    radial-gradient(48% 44% at 14% 86%, rgba(154, 224, 194, 0.22), transparent 70%),
+    radial-gradient(36% 36% at 52% 50%, rgba(196, 178, 255, 0.10), transparent 72%),
+    linear-gradient(180deg, #10151d, #0a0d12);
+  --pg-popover-bg-light:
+    radial-gradient(62% 56% at 86% 12%, rgba(185, 216, 255, 0.28), transparent 72%),
+    radial-gradient(58% 54% at 14% 88%, rgba(216, 248, 231, 0.32), transparent 72%),
+    radial-gradient(46% 44% at 52% 50%, rgba(216, 197, 255, 0.14), transparent 74%),
+    linear-gradient(170deg, rgba(242, 246, 252, 0.72), rgba(232, 239, 247, 0.66));
+  --pg-popover-bg-dark:
+    radial-gradient(62% 56% at 86% 12%, rgba(160, 202, 255, 0.18), transparent 72%),
+    radial-gradient(58% 54% at 14% 88%, rgba(154, 224, 194, 0.14), transparent 72%),
+    linear-gradient(170deg, rgba(20, 25, 34, 0.74), rgba(15, 19, 26, 0.70));
+  --pg-dialog-bg-light:
+    radial-gradient(60% 54% at 86% 12%, rgba(185, 216, 255, 0.30), transparent 72%),
+    radial-gradient(56% 52% at 14% 88%, rgba(216, 248, 231, 0.34), transparent 72%),
+    radial-gradient(46% 44% at 52% 50%, rgba(216, 197, 255, 0.14), transparent 74%),
+    linear-gradient(175deg, rgba(241, 245, 251, 0.80), rgba(231, 238, 246, 0.76));
+  --pg-dialog-bg-dark:
+    radial-gradient(60% 54% at 86% 12%, rgba(160, 202, 255, 0.20), transparent 72%),
+    radial-gradient(56% 52% at 14% 88%, rgba(154, 224, 194, 0.15), transparent 72%),
+    linear-gradient(175deg, rgba(19, 24, 33, 0.82), rgba(14, 18, 25, 0.78));
+}
+
+/* Atmosphere 4: Rose Blush Backdrop x Mint Spectrum */
+:root[data-theme="prism-glass"][data-prism-atmosphere="rose-mint"] {
+  --gp-canvas-light: #efe8e4;
+  --gp-canvas-dark: #110d0e;
+  --pg-ray-1: #b8f2d6;
+  --pg-ray-2: #3ed3a4;
+  --pg-ray-3: #0e8f6e;
+  --pg-backdrop-light:
+    radial-gradient(48% 42% at 18% 86%, rgba(255, 198, 168, 0.56), transparent 72%),
+    radial-gradient(44% 44% at 82% 16%, rgba(255, 227, 232, 0.86), transparent 72%),
+    radial-gradient(36% 38% at 56% 54%, rgba(255, 243, 230, 0.78), transparent 72%),
+    linear-gradient(170deg, #f4eeea, #e8dfd9);
+  --pg-backdrop-dark:
+    radial-gradient(52% 46% at 18% 86%, rgba(255, 168, 136, 0.28), transparent 70%),
+    radial-gradient(48% 44% at 82% 16%, rgba(255, 194, 210, 0.22), transparent 70%),
+    radial-gradient(38% 36% at 52% 52%, rgba(255, 226, 205, 0.08), transparent 72%),
+    linear-gradient(170deg, #181214, #0d0b0c);
+  --pg-popover-bg-light:
+    radial-gradient(62% 56% at 16% 88%, rgba(255, 198, 168, 0.26), transparent 72%),
+    radial-gradient(58% 54% at 84% 12%, rgba(255, 227, 232, 0.40), transparent 72%),
+    linear-gradient(170deg, rgba(250, 244, 242, 0.72), rgba(243, 235, 232, 0.66));
+  --pg-popover-bg-dark:
+    radial-gradient(62% 56% at 16% 88%, rgba(255, 168, 136, 0.16), transparent 72%),
+    radial-gradient(58% 54% at 84% 12%, rgba(255, 194, 210, 0.14), transparent 72%),
+    linear-gradient(170deg, rgba(29, 22, 24, 0.74), rgba(22, 17, 19, 0.70));
+  --pg-dialog-bg-light:
+    radial-gradient(60% 54% at 16% 88%, rgba(255, 198, 168, 0.28), transparent 72%),
+    radial-gradient(56% 52% at 84% 12%, rgba(255, 227, 232, 0.44), transparent 72%),
+    linear-gradient(175deg, rgba(249, 243, 240, 0.80), rgba(242, 234, 230, 0.76));
+  --pg-dialog-bg-dark:
+    radial-gradient(60% 54% at 16% 88%, rgba(255, 168, 136, 0.18), transparent 72%),
+    radial-gradient(56% 52% at 84% 12%, rgba(255, 194, 210, 0.15), transparent 72%),
+    linear-gradient(175deg, rgba(28, 21, 23, 0.82), rgba(21, 16, 18, 0.78));
+}
+
+/* Synthesized spectrum light primitives */
+:root[data-theme="prism-glass"] {
+  --pg-rim: conic-gradient(from 200deg, var(--pg-ray-1), var(--pg-ray-2), var(--pg-ray-3), var(--pg-ray-2), var(--pg-ray-1));
+  --pg-spectrum-line: linear-gradient(90deg, var(--pg-ray-1), var(--pg-ray-2) 55%, var(--pg-ray-3));
+  --pg-state-glow: color-mix(in srgb, var(--pg-ray-2) 68%, transparent);
+  --pg-backdrop-active: var(--pg-backdrop-light);
+  --pg-popover-bg-active: var(--pg-popover-bg-light);
+  --pg-dialog-bg-active: var(--pg-dialog-bg-light);
+}
+
+:root[data-theme="prism-glass"][data-resolved-theme="dark"] {
+  --pg-backdrop-active: var(--pg-backdrop-dark);
+  --pg-popover-bg-active: var(--pg-popover-bg-dark);
+  --pg-dialog-bg-active: var(--pg-dialog-bg-dark);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root[data-theme="prism-glass"]:not([data-resolved-theme="light"]) {
+    --pg-backdrop-active: var(--pg-backdrop-dark);
+    --pg-popover-bg-active: var(--pg-popover-bg-dark);
+    --pg-dialog-bg-active: var(--pg-dialog-bg-dark);
+  }
+}
+
+/* ==========================================================================
+   3. Focus Ring & Keyframes
+   ========================================================================== */
+
+@keyframes pg-breathe-orb {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.58;
+    transform: scale(0.82);
+  }
+}
+
+:root[data-theme="prism-glass"] :where(button, a, input, select, textarea, summary, [tabindex]):focus-visible {
+  outline: 1.5px solid var(--gp-focus-ring);
+  outline-offset: 2px;
+  box-shadow:
+    0 0 0 1px rgba(24, 24, 26, 0.14),
+    0 0 12px 2px var(--gp-focus-glow);
+}
+
+/* ==========================================================================
+   4. Structural Transformation: Floating Thick Frosted Glass Workbench
+      (Unlayered under `:root[data-theme="prism-glass"]` so it cleanly overrides
+       flat Frosted Grid utility borders/backgrounds without `!important` hacks.)
+   ========================================================================== */
+
+/* 4.1 Full-window ambient blurred backdrop + breathing padding */
+:root[data-theme="prism-glass"] .gp-shell {
+  padding: 8px 10px 10px 10px;
+  gap: 8px;
+  background-color: var(--gp-canvas);
+  background-image: var(--pg-backdrop-active);
+}
+
+/* macOS traffic lights sit at x=14..68, y=16..28: let them breathe on the open ambient backdrop
+   while the floating frosted glass toolbar starts right beside them at x=84, vertically aligned */
+:root[data-theme="prism-glass"] .gp-shell[data-overlay-titlebar="true"] {
+  padding-top: 5px;
+}
+
+/* 4.2 Floating Glass Navigation Bar (TopToolbar) */
+:root[data-theme="prism-glass"] .gp-toolbar {
+  height: 38px;
+  border-radius: 18px;
+  border: 1px solid var(--pg-edge-strong);
+  background:
+    linear-gradient(175deg, var(--pg-bar-sheen), rgba(255, 255, 255, 0) 48%),
+    var(--pg-glass-bar);
+  -webkit-backdrop-filter: blur(32px) saturate(1.42);
+  backdrop-filter: blur(32px) saturate(1.42);
+  box-shadow: var(--gp-shadow-chrome);
+  padding-inline: 8px;
+}
+
+:root[data-theme="prism-glass"] .gp-toolbar[data-overlay-titlebar="true"] {
+  margin-inline-start: 74px;
+  padding-inline: 6px 8px;
+}
+
+/* Pill keycap badge */
+:root[data-theme="prism-glass"] .gp-kbd {
+  border-radius: 9999px;
+  padding-inline: 6px;
+}
+
+/* Pill search input inside floating glass toolbar */
+:root[data-theme="prism-glass"] .gp-search-input {
+  background-color: var(--pg-glass-control);
+  border-color: var(--pg-edge-strong);
+  box-shadow:
+    inset 0 1px 0 var(--pg-edge-strong),
+    0 1px 2px rgba(24, 24, 26, 0.05);
+  padding-inline-start: 34px;
+}
+
+:root[data-theme="prism-glass"] .gp-search-input:focus {
+  background-color: var(--pg-raised);
+  border-color: var(--gp-focus-ring);
+  box-shadow:
+    inset 0 0 0 1.5px var(--gp-focus-ring),
+    0 0 14px 2px var(--gp-focus-glow);
+}
+
+/* Toolbar pills & circular icon buttons */
+:root[data-theme="prism-glass"] .gp-toolbar-pill {
+  background-color: var(--pg-glass-control);
+  border-color: var(--pg-edge-strong);
+  box-shadow:
+    inset 0 1px 0 var(--pg-edge-strong),
+    0 1px 2px rgba(24, 24, 26, 0.06);
+  padding-inline: 11px;
+  transition:
+    background-color var(--gp-motion-state),
+    box-shadow var(--gp-motion-state),
+    transform 160ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+:root[data-theme="prism-glass"] .gp-toolbar-pill:hover {
+  background-color: var(--pg-glass-control-hover);
+}
+
+:root[data-theme="prism-glass"] .gp-toolbar-pill:active,
+:root[data-theme="prism-glass"] .gp-toolbar-icon-btn:active,
+:root[data-theme="prism-glass"] .gp-btn:active {
+  transform: scale(0.97);
+}
+
+:root[data-theme="prism-glass"] .gp-toolbar-icon-btn {
+  border-radius: 9999px;
+  transition:
+    background-color var(--gp-motion-state),
+    box-shadow var(--gp-motion-state),
+    transform 160ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+:root[data-theme="prism-glass"] .gp-toolbar-icon-btn:hover {
+  background-color: var(--pg-glass-control);
+}
+
+:root[data-theme="prism-glass"] .gp-toolbar-icon-btn[aria-pressed="true"] {
+  background-color: var(--pg-raised);
+  box-shadow: var(--pg-raised-shadow);
+  color: var(--gp-fg);
+}
+
+/* "Light as State": Recording pill stays neutral thick glass with breathing spectrum orb */
+:root[data-theme="prism-glass"] .gp-live-pill[data-recording="true"] {
+  background-color: var(--pg-raised);
+  border-color: var(--pg-edge-strong);
+  color: var(--gp-fg);
+  box-shadow:
+    var(--pg-raised-shadow),
+    0 0 14px -6px var(--pg-state-glow);
+}
+
+:root[data-theme="prism-glass"] .gp-live-pill[data-recording="true"] .gp-live-dot {
+  width: 8px;
+  height: 8px;
+  background: var(--pg-rim);
+  box-shadow: 0 0 10px 2px var(--pg-state-glow);
+  animation: pg-breathe-orb 3.2s cubic-bezier(0.2, 0.8, 0.2, 1) infinite;
+}
+
+/* Capture mode pill: neutral raised glass with semantic text/icon rather than flat colored slab */
+:root[data-theme="prism-glass"] .gp-capture-pill[data-capture-active="true"]:not([data-capture-conflict="true"]) {
+  background-color: var(--pg-raised);
+  border-color: var(--pg-edge-strong);
+  box-shadow: var(--pg-raised-shadow);
+}
+
+/* 4.3 Floating Glass Body: Sidebar Island + Main Workspace Islands */
+:root[data-theme="prism-glass"] .gp-shell-banner {
+  border-radius: 14px;
+  border: 1px solid var(--pg-edge-strong);
+  -webkit-backdrop-filter: blur(24px) saturate(1.36);
+  backdrop-filter: blur(24px) saturate(1.36);
+  box-shadow: var(--gp-shadow-chrome);
+}
+
+:root[data-theme="prism-glass"] .gp-shell-body {
+  overflow: visible;
+}
+
+:root[data-theme="prism-glass"] .gp-shell-sidebar {
+  border-radius: 18px;
+}
+
+:root[data-theme="prism-glass"] .gp-shell-sidebar[data-open="true"] {
+  box-shadow: 0 20px 44px -26px rgba(24, 24, 26, 0.24);
+}
+
+:root[data-theme="prism-glass"][data-resolved-theme="dark"] .gp-shell-sidebar[data-open="true"] {
+  box-shadow: 0 24px 48px -24px rgba(0, 0, 0, 0.74);
+}
+
+:root[data-theme="prism-glass"] .gp-shell-sidebar[data-open="false"] {
+  box-shadow: none;
+}
+
+:root[data-theme="prism-glass"] .gp-sidebar {
+  border-radius: 18px;
+  border: 1px solid var(--pg-edge-strong);
+  background:
+    linear-gradient(170deg, var(--pg-bar-sheen), rgba(255, 255, 255, 0) 46%),
+    var(--pg-glass-pane);
+  -webkit-backdrop-filter: var(--gp-glass-filter);
+  backdrop-filter: var(--gp-glass-filter);
+  box-shadow: var(--pg-pane-shadow);
+}
+
+:root[data-theme="prism-glass"] .gp-sidebar-header {
+  border-bottom-color: var(--gp-border-subtle);
+  padding: 10px 10px 8px;
+}
+
+/* Neutral white-glass elevation for selected sidebar filter items */
+:root[data-theme="prism-glass"] .gp-sidebar-item {
+  padding-inline: 10px;
+  transition:
+    background-color var(--gp-motion-state),
+    box-shadow var(--gp-motion-state),
+    color 160ms ease;
+}
+
+:root[data-theme="prism-glass"] .gp-sidebar-item[aria-pressed="true"],
+:root[data-theme="prism-glass"] .gp-sidebar-domain[data-active="true"] {
+  background-color: var(--pg-raised);
+  box-shadow: var(--pg-raised-shadow);
+  color: var(--gp-fg);
+}
+
+/* Transparent breathing gutter resizer with subtle pill grip on hover */
+:root[data-theme="prism-glass"] .gp-resizer {
+  position: relative;
+  background-color: transparent;
+}
+
+:root[data-theme="prism-glass"] .gp-resizer.cursor-col-resize {
+  width: 8px;
+}
+
+:root[data-theme="prism-glass"] .gp-resizer.cursor-row-resize {
+  height: 8px;
+}
+
+:root[data-theme="prism-glass"] .gp-resizer:hover::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  border-radius: 9999px;
+  background-color: var(--gp-border-strong);
+}
+
+:root[data-theme="prism-glass"] .gp-resizer.cursor-col-resize:hover::after {
+  width: 3px;
+  height: 36px;
+}
+
+:root[data-theme="prism-glass"] .gp-resizer.cursor-row-resize:hover::after {
+  width: 36px;
+  height: 3px;
+}
+
+/* Main workspace split panes (FlowTable + FlowInspector) as Floating Glass Islands */
+:root[data-theme="prism-glass"] .gp-shell-main {
+  overflow: visible;
+}
+
+:root[data-theme="prism-glass"] .gp-shell-pane {
+  border-radius: 18px;
+  border: 1px solid var(--pg-edge-strong);
+  background: var(--pg-glass-pane);
+  -webkit-backdrop-filter: var(--gp-glass-filter);
+  backdrop-filter: var(--gp-glass-filter);
+  box-shadow: var(--pg-pane-shadow);
+}
+
+/* Keep populated table & inspector interior crisp and legible (Prism inner glass sheet) */
+:root[data-theme="prism-glass"] .gp-table-container[data-empty="false"],
+:root[data-theme="prism-glass"] .gp-inspector-container {
+  background-color: var(--pg-glass-inner-pane);
+}
+
+:root[data-theme="prism-glass"] .gp-table-container[data-empty="true"] {
+  background-color: transparent;
+}
+
+/* Inner inspector tabs (Body / Headers / WS / SSE / Attachments) inherit the floating glass sheet
+   instead of painting an opaque canvas slab over the frosted pane. */
+:root[data-theme="prism-glass"] .gp-shell-pane .bg-canvas:not(.gp-table-container):not(.gp-inspector-container) {
+  background-color: transparent;
+}
+
+:root[data-theme="prism-glass"] .gp-shell-pane .cm-gutters,
+:root[data-theme="prism-glass"] dialog.gp-dialog .cm-gutters {
+  background-color: var(--gp-surface-subtle);
+}
+
+:root[data-theme="prism-glass"] dialog.gp-dialog .bg-canvas {
+  background-color: var(--pg-glass-modal-well);
+}
+
+:root[data-theme="prism-glass"] .gp-table-header,
+:root[data-theme="prism-glass"] .gp-inspector-header {
+  background-color: var(--pg-glass-bar);
+  border-bottom-color: var(--gp-border-subtle);
+}
+
+/* Selected FlowRow: neutral elevated white glass with subtle sheen */
+:root[data-theme="prism-glass"] .gp-flow-row[aria-selected="true"] {
+  background-color: var(--pg-raised);
+  box-shadow:
+    inset 2.5px 0 0 var(--gp-accent),
+    inset 0 1px 0 var(--pg-edge-strong);
+}
+
+/* 4.4 Empty State & Thick Frosted Sheen Cards */
+:root[data-theme="prism-glass"] .gp-grid-paper {
+  background-color: transparent;
+  background-image: none;
+  background-size: auto;
+  background-repeat: no-repeat;
+}
+
+/* Standalone boot / error screens still get full ambient backdrop (reset Frosted 10px grid tiling) */
+:root[data-theme="prism-glass"] .gp-grid-paper.h-screen {
+  background-color: var(--gp-canvas);
+  background-image: var(--pg-backdrop-active);
+  background-size: 100% 100%;
+  background-position: center;
+  background-repeat: no-repeat;
+}
+
+:root[data-theme="prism-glass"] .gp-empty-icon {
+  width: 44px;
+  height: 44px;
+  border-radius: 9999px;
+  border-color: var(--pg-edge-strong);
+  background-color: var(--pg-raised);
+  box-shadow: var(--pg-raised-shadow);
+}
+
+:root[data-theme="prism-glass"] .gp-empty-title {
+  font-size: 20px;
+  font-weight: 300;
+  letter-spacing: -0.02em;
+}
+
+:root[data-theme="prism-glass"] .gp-glass-panel {
+  border-radius: 24px;
+  border: 1px solid var(--pg-edge-strong);
+  background:
+    linear-gradient(145deg, var(--pg-sheen), rgba(255, 255, 255, 0) 44%, rgba(255, 255, 255, 0) 76%, color-mix(in srgb, var(--pg-sheen) 35%, transparent)),
+    var(--pg-glass-card);
+  -webkit-backdrop-filter: blur(30px) saturate(1.42);
+  backdrop-filter: blur(30px) saturate(1.42);
+  box-shadow: var(--gp-shadow);
+}
+
+:root[data-theme="prism-glass"] .gp-empty-card {
+  padding: 22px;
+}
+
+/* 4.5 Floating Glass Status Bar */
+:root[data-theme="prism-glass"] .gp-statusbar {
+  height: 30px;
+  border-radius: 12px;
+  border: 1px solid var(--pg-edge-strong);
+  background: var(--pg-glass-bar);
+  -webkit-backdrop-filter: blur(24px) saturate(1.36);
+  backdrop-filter: blur(24px) saturate(1.36);
+  box-shadow: var(--gp-shadow-chrome);
+  padding-inline: 12px;
+}
+
+:root[data-theme="prism-glass"] .gp-statusbar-pill {
+  padding-inline: 8px;
+}
+
+:root[data-theme="prism-glass"] .gp-statusbar-pill[aria-pressed="true"] {
+  background-color: var(--pg-raised);
+  border-color: var(--pg-edge-strong);
+  box-shadow: var(--pg-raised-shadow);
+}
+
+/* 4.6 Buttons, Form Fields, Segmented Controls, Dialogs & Popovers */
+:root[data-theme="prism-glass"] .gp-btn[data-variant="secondary"] {
+  background-color: var(--pg-glass-control);
+  border-color: var(--pg-control-border);
+  box-shadow:
+    inset 0 1px 0 var(--pg-edge-strong),
+    0 1px 2px rgba(24, 24, 26, 0.05);
+}
+
+:root[data-theme="prism-glass"] .gp-btn[data-variant="secondary"]:hover {
+  background-color: var(--pg-glass-control-hover);
+}
+
+:root[data-theme="prism-glass"] .gp-btn[data-variant="subtle"]:not([class*="-soft"]) {
+  background-color: var(--pg-glass-control);
+  border-color: var(--pg-control-border);
+  box-shadow:
+    inset 0 1px 0 var(--pg-edge-strong),
+    0 1px 2px rgba(24, 24, 26, 0.04);
+}
+
+:root[data-theme="prism-glass"] .gp-btn[data-variant="subtle"]:not([class*="-soft"]):hover {
+  background-color: var(--pg-glass-control-hover);
+}
+
+:root[data-theme="prism-glass"] .gp-btn[aria-pressed="true"]:not([data-variant="primary"]):not([data-variant="danger"]):not([class*="-soft"]) {
+  background-color: var(--pg-raised);
+  border-color: var(--pg-control-border);
+  box-shadow: var(--pg-raised-shadow);
+  color: var(--gp-fg);
+}
+
+:root[data-theme="prism-glass"] .gp-btn[data-variant="primary"] {
+  box-shadow: 0 2px 8px -2px rgba(24, 24, 26, 0.28);
+}
+
+:root[data-theme="prism-glass"] .gp-field {
+  background-color: var(--pg-glass-control);
+  border-color: var(--pg-control-border);
+  box-shadow:
+    inset 0 1px 0 var(--pg-edge-strong),
+    0 1px 2px rgba(24, 24, 26, 0.04);
+}
+
+:root[data-theme="prism-glass"] .gp-input:not([class*="ps-"]):not([class*="pl-"]),
+:root[data-theme="prism-glass"] .gp-select:not([class*="ps-"]):not([class*="pl-"]) {
+  padding-inline-start: 12px;
+}
+
+:root[data-theme="prism-glass"] .gp-input:not([class*="pe-"]):not([class*="pr-"]),
+:root[data-theme="prism-glass"] .gp-select:not([class*="pe-"]):not([class*="pr-"]) {
+  padding-inline-end: 12px;
+}
+
+:root[data-theme="prism-glass"] .gp-field:focus,
+:root[data-theme="prism-glass"] .gp-field:focus-within {
+  background-color: var(--pg-raised);
+  border-color: var(--gp-focus-ring);
+  box-shadow:
+    inset 0 0 0 1.5px var(--gp-focus-ring),
+    0 0 12px 1px var(--gp-focus-glow);
+}
+
+:root[data-theme="prism-glass"] .gp-seg {
+  padding: 3px;
+  background-color: var(--pg-glass-pane);
+  border-color: var(--pg-edge-strong);
+  box-shadow: inset 0 1px 2px rgba(24, 24, 26, 0.05);
+}
+
+:root[data-theme="prism-glass"] .gp-seg .gp-tab-indicator {
+  background-color: var(--pg-raised);
+  box-shadow: var(--pg-raised-shadow);
+}
+
+:root[data-theme="prism-glass"] .gp-glass-floating,
+:root[data-theme="prism-glass"] [popover].gp-popover,
+:root[data-theme="prism-glass"] .gp-popover[data-fallback-open] {
+  border-radius: 20px;
+  border-color: var(--pg-edge-strong);
+  background-color: transparent;
+  background-image:
+    linear-gradient(160deg, var(--pg-bar-sheen), rgba(255, 255, 255, 0) 44%),
+    var(--pg-popover-bg-active);
+  -webkit-backdrop-filter: blur(36px) saturate(1.48);
+  backdrop-filter: blur(36px) saturate(1.48);
+  box-shadow: var(--gp-shadow-high);
+}
+
+:root[data-theme="prism-glass"] dialog.gp-dialog {
+  border-color: var(--pg-edge-strong);
+  background-color: transparent;
+  background-image:
+    linear-gradient(155deg, var(--pg-bar-sheen), rgba(255, 255, 255, 0) 42%),
+    var(--pg-dialog-bg-active);
+  -webkit-backdrop-filter: blur(44px) saturate(1.5);
+  backdrop-filter: blur(44px) saturate(1.5);
+  box-shadow: var(--gp-shadow-high);
+}
+
+:root[data-theme="prism-glass"] dialog.gp-dialog[open]:where(:not([data-closing]))::backdrop {
+  -webkit-backdrop-filter: blur(8px) saturate(1.25);
+  backdrop-filter: blur(8px) saturate(1.25);
+}
+
+:root[data-theme="prism-glass"] dialog.gp-dialog .gp-dialog-header,
+:root[data-theme="prism-glass"] dialog.gp-dialog .gp-dialog-body,
+:root[data-theme="prism-glass"] dialog.gp-dialog .gp-dialog-footer {
+  background-color: transparent;
+}
+
+/* Settings Modal: Prism-tuned theme cards, mode pills, and atmosphere pills */
+:root[data-theme="prism-glass"] .gp-theme-card {
+  border-radius: 16px;
+  border-color: var(--pg-edge-strong);
+  background-color: var(--pg-glass-pane);
+}
+
+:root[data-theme="prism-glass"] .gp-theme-card[aria-pressed="true"] {
+  background-color: var(--pg-raised);
+  box-shadow: var(--pg-raised-shadow);
+}
+
+:root[data-theme="prism-glass"] .gp-mode-btn,
+:root[data-theme="prism-glass"] .gp-atmo-pill {
+  border-radius: 9999px;
+  border-color: var(--pg-edge-strong);
+  background-color: var(--pg-glass-control);
+}
+
+:root[data-theme="prism-glass"] .gp-mode-btn:hover,
+:root[data-theme="prism-glass"] .gp-atmo-pill:hover {
+  background-color: var(--pg-glass-control-hover);
+}
+
+:root[data-theme="prism-glass"] .gp-mode-btn[aria-pressed="true"],
+:root[data-theme="prism-glass"] .gp-atmo-pill[aria-pressed="true"] {
+  background-color: var(--pg-raised);
+  border-color: var(--pg-edge-strong);
+  box-shadow: var(--pg-raised-shadow);
+  color: var(--gp-fg);
+}
+
+/* Progress bar spectrum ("light as state") */
+:root[data-theme="prism-glass"] .gp-progress-fill {
+  background: var(--pg-spectrum-line);
+  box-shadow:
+    0 0 10px var(--pg-state-glow),
+    inset 0 1px 0 rgba(255, 255, 255, 0.55);
+}
+
+/* ==========================================================================
+   5. Accessibility Overrides (Reduced Transparency & Reduced Motion)
+   ========================================================================== */
+
+@media (prefers-reduced-transparency: reduce) {
+  :root[data-theme="prism-glass"] {
+    --pg-glass-bar: #f5f4f1;
+    --pg-glass-pane: #f5f4f1;
+    --pg-glass-inner-pane: #f8f7f4;
+    --pg-glass-modal-well: #f8f7f4;
+    --pg-glass-card: #f5f4f1;
+    --pg-glass-control: #ffffff;
+    --pg-glass-control-hover: #ffffff;
+    --pg-raised: #ffffff;
+    --pg-popover-bg-active: linear-gradient(180deg, #f5f4f1, #f5f4f1);
+    --pg-dialog-bg-active: linear-gradient(180deg, #f5f4f1, #f5f4f1);
+  }
+
+  :root[data-theme="prism-glass"][data-resolved-theme="dark"] {
+    --pg-glass-bar: #18181b;
+    --pg-glass-pane: #18181b;
+    --pg-glass-inner-pane: #18181b;
+    --pg-glass-modal-well: #141418;
+    --pg-glass-card: #1d1d21;
+    --pg-glass-control: #242429;
+    --pg-glass-control-hover: #2c2c32;
+    --pg-raised: #2a2a30;
+    --pg-popover-bg-active: linear-gradient(180deg, #1c1c20, #1c1c20);
+    --pg-dialog-bg-active: linear-gradient(180deg, #1c1c20, #1c1c20);
+  }
+
+  :root[data-theme="prism-glass"] .gp-toolbar,
+  :root[data-theme="prism-glass"] .gp-shell-banner,
+  :root[data-theme="prism-glass"] .gp-sidebar,
+  :root[data-theme="prism-glass"] .gp-shell-pane,
+  :root[data-theme="prism-glass"] .gp-statusbar,
+  :root[data-theme="prism-glass"] .gp-glass-panel,
+  :root[data-theme="prism-glass"] .gp-glass-floating,
+  :root[data-theme="prism-glass"] dialog.gp-dialog,
+  :root[data-theme="prism-glass"] dialog.gp-dialog::backdrop,
+  :root[data-theme="prism-glass"] [popover].gp-popover,
+  :root[data-theme="prism-glass"] .gp-popover[data-fallback-open] {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root[data-theme="prism-glass"] .gp-live-pill[data-recording="true"] .gp-live-dot {
+    animation: none;
+  }
+}
+
+/* Windows High Contrast / Forced Colors: gradients are stripped while `background-color: transparent`
+   persists, so restore opaque system `Canvas` surfaces and `CanvasText` outlines explicitly. */
+@media (forced-colors: active) {
+  :root[data-theme="prism-glass"] .gp-toolbar,
+  :root[data-theme="prism-glass"] .gp-shell-banner,
+  :root[data-theme="prism-glass"] .gp-sidebar,
+  :root[data-theme="prism-glass"] .gp-shell-pane,
+  :root[data-theme="prism-glass"] .gp-statusbar,
+  :root[data-theme="prism-glass"] .gp-glass-panel,
+  :root[data-theme="prism-glass"] .gp-glass-floating,
+  :root[data-theme="prism-glass"] dialog.gp-dialog,
+  :root[data-theme="prism-glass"] [popover].gp-popover,
+  :root[data-theme="prism-glass"] .gp-popover[data-fallback-open] {
+    background-color: Canvas;
+    background-image: none;
+    border-color: CanvasText;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    box-shadow: none;
+  }
+}

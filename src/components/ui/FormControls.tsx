@@ -76,6 +76,9 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(function Input(
     onKeyDown?.(e);
   };
 
+  const hasHeight = /(?:^|\s)(?:[a-z0-9-]+:)?h-/.test(className);
+  const hasWidth = /(?:^|\s)(?:[a-z0-9-]+:)?(?:w-|flex-1\b)/.test(className);
+
   return (
     <input
       ref={ref}
@@ -83,7 +86,7 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(function Input(
       autoCapitalize={technical ? "none" : rest.autoCapitalize}
       spellCheck={technical ? false : rest.spellCheck}
       onKeyDown={handleKeyDown}
-      className={`gp-field h-8 w-full rounded-[6px] border border-field-border bg-field px-2.5 text-xs text-fg placeholder:text-fg-muted shadow-[var(--gp-highlight)] transition-colors focus:border-accent focus:outline-none disabled:opacity-50 ${
+      className={`gp-field gp-input ${hasHeight ? "" : "h-8"} ${hasWidth ? "min-w-0" : "w-full"} rounded-[var(--gp-radius-control)] border border-field-border bg-field px-2.5 text-xs text-fg placeholder:text-fg-muted shadow-[var(--gp-highlight)] transition-colors focus:border-accent focus:outline-none disabled:opacity-50 ${
         technical ? "font-mono-code" : ""
       } ${className}`}
       {...rest}
@@ -107,7 +110,7 @@ export const Textarea = forwardRef<HTMLTextAreaElement, TextareaProps>(function 
       autoCorrect={technical ? "off" : rest.autoCorrect}
       autoCapitalize={technical ? "none" : rest.autoCapitalize}
       spellCheck={technical ? false : rest.spellCheck}
-      className={`gp-field w-full resize-y rounded-[6px] border border-field-border bg-field px-2.5 py-2 text-xs text-fg placeholder:text-fg-muted shadow-[var(--gp-highlight)] transition-colors focus:border-accent focus:outline-none disabled:opacity-50 ${
+      className={`gp-field gp-textarea w-full resize-y rounded-[var(--gp-radius-sm)] border border-field-border bg-field px-2.5 py-2 text-xs text-fg placeholder:text-fg-muted shadow-[var(--gp-highlight)] transition-colors focus:border-accent focus:outline-none disabled:opacity-50 ${
         technical ? "font-mono-code" : ""
       } ${className}`}
       {...rest}
@@ -119,10 +122,12 @@ export const Textarea = forwardRef<HTMLTextAreaElement, TextareaProps>(function 
 
 export const Select = forwardRef<HTMLSelectElement, SelectHTMLAttributes<HTMLSelectElement>>(
   function Select({ className = "", ...rest }, ref) {
+    const hasHeight = /(?:^|\s)(?:[a-z0-9-]+:)?h-/.test(className);
+    const hasWidth = /(?:^|\s)(?:[a-z0-9-]+:)?(?:w-|flex-1\b)/.test(className);
     return (
       <select
         ref={ref}
-        className={`gp-field h-8 w-full rounded-[6px] border border-field-border bg-field px-2.5 text-xs text-fg shadow-[var(--gp-highlight)] transition-colors focus:border-accent focus:outline-none disabled:opacity-50 ${className}`}
+        className={`gp-field gp-select ${hasHeight ? "" : "h-8"} ${hasWidth ? "min-w-0" : "w-full"} rounded-[var(--gp-radius-control)] border border-field-border bg-field px-2.5 text-xs text-fg shadow-[var(--gp-highlight)] transition-colors focus:border-accent focus:outline-none disabled:opacity-50 ${className}`}
         {...rest}
       />
     );
@@ -212,7 +217,7 @@ export function Badge({
 }) {
   return (
     <span
-      className={`inline-flex min-h-[20px] items-center gap-1 rounded-[5px] border px-1.5 py-0.5 font-mono-code text-[10px] font-medium leading-none ${BADGE_TONES[tone]} ${className}`}
+      className={`gp-badge inline-flex min-h-[20px] items-center gap-1 rounded-[var(--gp-radius-badge)] border px-1.5 py-0.5 font-mono-code text-[10px] font-medium leading-none ${BADGE_TONES[tone]} ${className}`}
     >
       {children}
     </span>

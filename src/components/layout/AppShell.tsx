@@ -36,16 +36,18 @@ import { UpdateModal } from "@/components/modals/UpdateModal";
 import { UpstreamProxyModal } from "@/components/modals/UpstreamProxyModal";
 import { FilterSidebar } from "@/components/sidebar/FilterSidebar";
 import { TopToolbar } from "@/components/toolbar/TopToolbar";
-import { Button } from "@/components/ui";
+import { Badge, Button } from "@/components/ui";
 import { useT } from "@/i18n";
 import { syncTrayState } from "@/services/tauriBridge";
 import { useAppStore } from "@/store/useAppStore";
 import { useFlowStore } from "@/store/useFlowStore";
 import { useLayoutStore } from "@/store/useLayoutStore";
+import { usePreferencesStore } from "@/store/usePreferencesStore";
 import { StatusBar } from "./StatusBar";
 
 export function AppShell() {
   const { t, locale } = useT();
+  const overlayTitlebar = usePreferencesStore((s) => s.platformInfo.overlayTitlebar);
   const sidebarOpen = useLayoutStore((s) => s.sidebarOpen);
   const sidebarWidth = useLayoutStore((s) => s.sidebarWidth);
   const splitDirection = useLayoutStore((s) => s.splitDirection);
@@ -271,10 +273,11 @@ export function AppShell() {
 
   return (
     <div
+      data-overlay-titlebar={overlayTitlebar}
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
-      className="relative flex h-screen w-screen flex-col bg-canvas text-fg overflow-hidden"
+      className="gp-shell relative flex h-screen w-screen flex-col bg-canvas text-fg overflow-hidden"
     >
       <TopToolbar />
 
@@ -285,7 +288,7 @@ export function AppShell() {
 
       {/* Archived / HAR Read-only Viewing Banner */}
       {viewingSessionId && (
-        <div className="gp-panel-enter flex shrink-0 items-center justify-between gap-3 border-b border-violet/35 bg-violet-soft px-3 py-1.5 text-xs text-violet">
+        <div className="gp-panel-enter gp-shell-banner flex shrink-0 items-center justify-between gap-3 border-b border-violet/35 bg-violet-soft px-3 py-1.5 text-xs text-violet">
           <div className="flex min-w-0 items-center gap-2">
             <Archive className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
             <span className="truncate font-medium">
@@ -300,7 +303,7 @@ export function AppShell() {
 
       {/* Active Network Throttling / Chaos Warning Banner */}
       {networkProfile?.active && (
-        <div className="gp-panel-enter flex shrink-0 items-center justify-between gap-3 border-b border-warning/40 bg-warning-soft px-3 py-1 text-xs text-warning">
+        <div className="gp-panel-enter gp-shell-banner flex shrink-0 items-center justify-between gap-3 border-b border-warning/40 bg-warning-soft px-3 py-1 text-xs text-warning">
           <div className="flex min-w-0 items-center gap-2">
             <Gauge className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
             <span className="font-semibold">{t("banner.throttlingActive")}</span>
@@ -326,7 +329,7 @@ export function AppShell() {
 
       {/* Sidecar Unexpected Crash Recovery Banner */}
       {engineCrash && (
-        <div className="gp-panel-enter flex shrink-0 items-center justify-between gap-3 border-b border-danger/40 bg-danger-soft px-3 py-2 text-xs text-danger">
+        <div className="gp-panel-enter gp-shell-banner flex shrink-0 items-center justify-between gap-3 border-b border-danger/40 bg-danger-soft px-3 py-2 text-xs text-danger">
           <div className="flex min-w-0 items-center gap-2">
             <AlertCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
             <div className="min-w-0 leading-snug">
@@ -353,15 +356,15 @@ export function AppShell() {
 
       {/* Live Paused Breakpoints Banner */}
       {pausedBreakpoints.length > 0 && (
-        <div className="gp-panel-enter flex shrink-0 items-center justify-between gap-3 border-b border-warning/40 bg-warning-soft px-3 py-1.5 text-xs text-warning">
+        <div className="gp-panel-enter gp-shell-banner flex shrink-0 items-center justify-between gap-3 border-b border-warning/40 bg-warning-soft px-3 py-1.5 text-xs text-warning">
           <div className="flex min-w-0 items-center gap-2">
             <OctagonPause className="h-4 w-4 shrink-0 animate-pulse" aria-hidden="true" />
             <span className="shrink-0 font-semibold">
               {t("banner.pausedTitle", { count: pausedBreakpoints.length })}
             </span>
-            <span className="shrink-0 rounded bg-warning/20 px-1.5 py-0.2 font-mono-code text-[10px] font-semibold uppercase">
+            <Badge tone="warning" className="shrink-0 uppercase">
               {pausedBreakpoints[0].phase}
-            </span>
+            </Badge>
             <span className="truncate font-mono-code text-[11px] text-fg">
               {pausedBreakpoints[0].method} {pausedBreakpoints[0].host}
               {pausedBreakpoints[0].path}
@@ -405,7 +408,7 @@ export function AppShell() {
 
       {/* Pinned Diff Base Banner */}
       {diffBaseFlow && !diffModalOpen && (
-        <div className="gp-panel-enter flex shrink-0 items-center justify-between gap-3 border-b border-cyan/25 bg-cyan-soft px-3.5 py-1.5 text-[11px] text-cyan">
+        <div className="gp-panel-enter gp-shell-banner flex shrink-0 items-center justify-between gap-3 border-b border-cyan/25 bg-cyan-soft px-3.5 py-1.5 text-[11px] text-cyan">
           <div className="flex min-w-0 items-center gap-2">
             <GitCompare className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
             <span className="font-medium">
@@ -426,7 +429,7 @@ export function AppShell() {
               onClick={() => setDiffBaseFlowId(null)}
               aria-label={t("banner.clearDiffBase")}
               title={t("banner.clearDiffBase")}
-              className="rounded-[5px] p-0.5 text-fg-muted hover:bg-surface-hover hover:text-fg"
+              className="rounded-[var(--gp-radius-control)] p-0.5 text-fg-muted hover:bg-surface-hover hover:text-fg"
             >
               <X className="h-3.5 w-3.5" aria-hidden="true" />
             </button>
@@ -436,7 +439,7 @@ export function AppShell() {
 
       {/* Live TUN / System Proxy Conflict Diagnostic Banner */}
       {hasProxyConflict && systemProxy?.diagnostic && (
-        <div className="gp-panel-enter flex shrink-0 items-center justify-between gap-3 border-b border-warning/25 bg-warning-soft px-3.5 py-1.5 text-xs text-warning">
+        <div className="gp-panel-enter gp-shell-banner flex shrink-0 items-center justify-between gap-3 border-b border-warning/25 bg-warning-soft px-3.5 py-1.5 text-xs text-warning">
           <div className="flex min-w-0 items-center gap-2">
             <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
             <div className="min-w-0 leading-snug text-fg">
@@ -470,7 +473,7 @@ export function AppShell() {
         </div>
       )}
 
-      <div className="flex flex-1 min-h-0 overflow-hidden">
+      <div className="gp-shell-body flex flex-1 min-h-0 overflow-hidden">
         {/* Left Filter Sidebar (continuous width + translate transition; unmounts after collapse) */}
         <div
           data-open={sidebarOpen}
@@ -482,7 +485,7 @@ export function AppShell() {
             }
           }}
           style={{ width: sidebarOpen ? sidebarWidth : 0 }}
-          className="gp-sidebar-shell h-full shrink-0 overflow-hidden"
+          className="gp-sidebar-shell gp-shell-sidebar h-full shrink-0 overflow-hidden"
         >
           <div
             ref={sidebarInnerRef}
@@ -495,7 +498,7 @@ export function AppShell() {
         <div
           onMouseDown={sidebarOpen ? startSidebarResize : undefined}
           aria-hidden={!sidebarOpen}
-          className={`shrink-0 transition-[width,opacity,background-color] duration-200 ${
+          className={`gp-resizer shrink-0 transition-[width,opacity,background-color] duration-200 ${
             sidebarOpen
               ? "w-1 cursor-col-resize bg-transparent opacity-100 hover:bg-border-strong"
               : "pointer-events-none w-0 opacity-0"
@@ -505,11 +508,11 @@ export function AppShell() {
         {/* Main Split Workspace: Virtual Flow Table + Inspector */}
         <main
           ref={workspaceRef}
-          className={`flex flex-1 min-w-0 min-h-0 overflow-hidden ${
+          className={`gp-shell-main flex flex-1 min-w-0 min-h-0 overflow-hidden ${
             splitDirection === "vertical" ? "flex-col" : "flex-row"
           }`}
         >
-          <div className="flex-1 min-w-0 min-h-0 overflow-hidden">
+          <div className="gp-shell-pane gp-shell-table-pane flex-1 min-w-0 min-h-0 overflow-hidden">
             <FlowTable />
           </div>
 
@@ -517,7 +520,7 @@ export function AppShell() {
             <>
               <div
                 onMouseDown={startSplitResize}
-                className={`shrink-0 bg-border hover:bg-border-strong transition-colors ${
+                className={`gp-resizer shrink-0 bg-border hover:bg-border-strong transition-colors ${
                   splitDirection === "vertical"
                     ? "h-1 w-full cursor-row-resize"
                     : "w-1 h-full cursor-col-resize"
@@ -529,7 +532,7 @@ export function AppShell() {
                     ? { height: inspectorPercent }
                     : { width: inspectorPercent }
                 }
-                className="gp-panel-enter shrink-0 min-w-0 min-h-0 overflow-hidden"
+                className="gp-panel-enter gp-shell-pane gp-shell-inspector-pane shrink-0 min-w-0 min-h-0 overflow-hidden"
               >
                 <FlowInspector />
               </div>

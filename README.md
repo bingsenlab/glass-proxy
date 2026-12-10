@@ -58,7 +58,7 @@ Download the latest installer from [GitHub Releases](https://github.com/bingsenl
 - **macOS (Intel)**: `GlassProxy_<version>_x64.dmg`
 - **Windows (x64)**: `.msi` or `.exe` installer *(Windows builds are currently unsigned; click **More info → Run anyway** if Windows SmartScreen prompts).*
 
-Verify download integrity against `SHA256SUMS.txt` attached to each release.
+Verify download integrity against `SHA256SUMS.txt` attached to each release. Once installed, you can also update directly inside the app via **Settings → General → Software Updates** (Minisign-verified).
 
 ---
 
@@ -84,7 +84,8 @@ Verify download integrity against `SHA256SUMS.txt` attached to each release.
   - **Attach-First Human + Coding Agent Workflow**: `glassproxy` automatically attaches to your running desktop GUI over a `0600` / user-ACL `runtime.json` with a default-deny 3-tier token model (`off` / `read` / `debug`), redaction-by-default, in-memory ephemeral mocks & SSL overrides, and `--allow-mutating` guardrails.
   - **Headless Daemon & Offline SQLite**: Run `glassproxy daemon start` (with optional `--system-proxy` backed by the 5-layer `ProxyGuard`) or inspect saved SQLite + FTS5 sessions via `--offline`.
   - **Bundled Agent SKILL**: Run `glassproxy skill install` (offline, version-locked to your installed CLI) or `npx skills add bingsenlab/glass-proxy` to install the official `glass-proxy` skill for `~/.agents/skills`, Claude Code, Cursor, and Codex; use `glassproxy skill status` / `glassproxy skill update` (and `glassproxy doctor`) to keep installed skills in sync across upgrades without overwriting local edits.
-- **Native Desktop UX**: Frosted Grid warm-graphite aesthetic, macOS overlay titlebar, bilingual UI (English / 简体中文), tri-state theme (`System` / `Light` / `Dark`) with zero FOUC, virtualized flow table, and native macOS monochrome menu bar tray.
+- **In-App Auto-Updater**: Non-intrusive background and manual update checks with Minisign-verified installers (`macOS` `arm64`/`x64` & `Windows` `x64`), deadlock-free proxy routing (using `Upstream Proxy` when set or explicitly bypassing GlassProxy's local proxy), and crash-safe OS proxy, ADB, and sidecar teardown prior to restart.
+- **Native Desktop UX & Multi-Theme Engine**: Switch between **Frosted Grid** (warm-graphite default) and **Prism Glass** (floating frosted-glass workbench with four paired atmospheres), each supporting `System` / `Light` / `Dark` modes with zero FOUC and semantic CodeMirror syntax highlighting; macOS overlay titlebar, bilingual UI (English / 简体中文), virtualized flow table, and native macOS monochrome menu bar tray.
 
 ---
 

@@ -1,9 +1,11 @@
 use std::sync::Arc;
 use tauri::State;
 
+use crate::commands::updater::UpdaterState;
 use crate::error::AppError;
 use crate::proxy_guard::{ProxyGuard, SystemProxyStatus};
 use crate::sidecar::EngineManager;
+use crate::ManagedInstanceLock;
 
 #[tauri::command]
 pub async fn get_system_proxy_status(
@@ -21,6 +23,18 @@ pub async fn get_system_proxy_status(
 pub async fn toggle_system_proxy(
     enabled: bool,
     engine: State<'_, EngineManager>,
+    updater: State<'_, UpdaterState>,
+    instance_lock: State<'_, ManagedInstanceLock>,
 ) -> Result<SystemProxyStatus, AppError> {
+    if enabled {
+        if updater.is_installing() {
+            return Err(AppError::coded(
+                "UPDATER_BUSY",
+                "Cannot enable System Proxy while an update is being installed.".to_string(),
+                None,
+            ));
+        }
+        instance_lock.ensure_held()?;
+    }
     engine.toggle_system_proxy(enabled).await
 }

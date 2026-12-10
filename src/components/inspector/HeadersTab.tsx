@@ -1,5 +1,6 @@
 import { Check, Copy, Search } from "lucide-react";
 import { useMemo, useState } from "react";
+import { Input } from "@/components/ui";
 import { useT } from "@/i18n";
 
 interface KeyValueTableProps {
@@ -44,17 +45,15 @@ export function KeyValueTable({ entries, emptyLabel }: KeyValueTableProps) {
         <div className="relative flex w-64 items-center">
           <Search
             aria-hidden="true"
-            className="pointer-events-none absolute start-2 h-3 w-3 text-fg-muted"
+            className="pointer-events-none absolute start-2.5 h-3 w-3 text-fg-muted"
           />
-          <input
+          <Input
             type="search"
+            technical
             value={filter}
             onChange={(e) => setFilter(e.target.value)}
             placeholder={t("headers.filterPlaceholder")}
-            autoCorrect="off"
-            autoCapitalize="none"
-            spellCheck={false}
-            className="h-6 w-full rounded-[6px] border border-field-border bg-field ps-6 pe-2 text-[11px] text-fg placeholder:text-fg-muted focus:border-accent focus:outline-none"
+            className="h-6 font-sans ps-7 pe-2 text-[11px]"
           />
         </div>
         <span className="ms-auto text-[11px] text-fg-muted font-mono-code">
@@ -78,7 +77,7 @@ export function KeyValueTable({ entries, emptyLabel }: KeyValueTableProps) {
                   <button
                     type="button"
                     onClick={() => void copyRow(idx, k, v)}
-                    className="opacity-0 group-hover:opacity-100 focus-visible:opacity-100 cursor-pointer rounded-[5px] p-1 text-fg-muted hover:bg-surface-hover hover:text-fg transition-opacity"
+                    className="opacity-0 group-hover:opacity-100 focus-visible:opacity-100 cursor-pointer rounded-[var(--gp-radius-control)] p-1 text-fg-muted hover:bg-surface-hover hover:text-fg transition-opacity"
                     title={t("headers.copyHeader")}
                   >
                     {copiedIdx === idx ? (

@@ -127,9 +127,11 @@ pub fn get_app_settings(
 pub async fn update_app_settings(
     engine: State<'_, EngineManager>,
     paths: State<'_, AppPaths>,
+    instance_lock: State<'_, crate::ManagedInstanceLock>,
     adb_guard: State<'_, Arc<AdbProxyGuard>>,
     args: UpdateAppSettingsArgs,
 ) -> Result<UpdateAppSettingsResult, AppError> {
+    instance_lock.ensure_held()?;
     let adb_g = adb_guard.inner().clone();
     let (saved, restarted, connection) = engine
         .apply_settings_update(
@@ -242,8 +244,10 @@ pub async fn update_app_settings(
 pub async fn update_agent_access(
     engine: State<'_, EngineManager>,
     paths: State<'_, AppPaths>,
+    instance_lock: State<'_, crate::ManagedInstanceLock>,
     args: UpdateAgentAccessArgs,
 ) -> Result<UpdateAgentAccessResponse, AppError> {
+    instance_lock.ensure_held()?;
     let result = engine
         .update_agent_access(args.agent_access_mode, args.allow_cli_unredacted, false)
         .await?;
@@ -257,7 +261,9 @@ pub async fn update_agent_access(
 pub async fn rotate_cli_token(
     engine: State<'_, EngineManager>,
     paths: State<'_, AppPaths>,
+    instance_lock: State<'_, crate::ManagedInstanceLock>,
 ) -> Result<UpdateAgentAccessResponse, AppError> {
+    instance_lock.ensure_held()?;
     let result = engine.update_agent_access(None, None, true).await?;
     Ok(UpdateAgentAccessResponse {
         settings: AppSettingsView::from_opts(&engine.current_options(), &paths),
@@ -427,16 +433,23 @@ pub fn install_cli_to_path() -> Result<InstallCliResult, AppError> {
 #[tauri::command]
 pub async fn get_engine_connection(
     engine: State<'_, EngineManager>,
+    instance_lock: State<'_, crate::ManagedInstanceLock>,
 ) -> Result<EngineConnectionInfo, AppError> {
+    instance_lock.ensure_held()?;
     engine.start_or_get(None).await
 }
 
 #[tauri::command]
 pub async fn restart_engine(
     engine: State<'_, EngineManager>,
+    paths: State<'_, AppPaths>,
+    instance_lock: State<'_, crate::ManagedInstanceLock>,
     adb_guard: State<'_, Arc<AdbProxyGuard>>,
     args: RestartEngineArgs,
 ) -> Result<EngineConnectionInfo, AppError> {
+    // Ensure this GUI still owns the data-directory instance lock (e.g., recovering after a
+    // failed Windows update installer launch that temporarily released the lock).
+    instance_lock.reacquire(&paths.root_dir)?;
     let adb_g = adb_guard.inner().clone();
     let (_, _, conn) = engine
         .apply_settings_update(

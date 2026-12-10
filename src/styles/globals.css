@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@import "./themes/prism-glass.css";
 
 @theme inline {
   --color-canvas: var(--gp-canvas);
@@ -50,6 +51,11 @@
   --gp-radius-md: 10px;
   --gp-radius-lg: 14px;
   --gp-radius-xl: 18px;
+  --gp-radius-control: 6px;
+  --gp-radius-badge: 5px;
+  --gp-radius-tab-track: 10px;
+  --gp-radius-tab-item: 6px;
+  --gp-radius-dialog: 18px;
   --gp-grid-size: 10px;
   --gp-glass-filter: blur(16px) saturate(1.2);
   --gp-motion-state: 180ms cubic-bezier(0.22, 1, 0.36, 1);
@@ -76,6 +82,9 @@
 
   --gp-glass-soft-light: rgba(235, 235, 229, 0.68);
   --gp-glass-soft-dark: rgba(34, 35, 31, 0.68);
+
+  --gp-glass-edge-light: rgba(28, 29, 26, 0.12);
+  --gp-glass-edge-dark: rgba(255, 255, 255, 0.10);
 
   /* Frosted Grid ink-wash interaction fills: 4.5% hover, 8.5% active/selected */
   --gp-surface-hover-light: rgba(29, 30, 27, 0.05);
@@ -184,6 +193,32 @@
   --gp-scrollbar-thumb-light: rgba(28, 29, 26, 0.24);
   --gp-scrollbar-thumb-dark: rgba(236, 235, 229, 0.22);
 
+  /* Focus tokens (Frosted Grid default: crisp ink ring) */
+  --gp-focus-ring-light: var(--gp-accent-light);
+  --gp-focus-ring-dark: var(--gp-accent-dark);
+  --gp-focus-glow-light: transparent;
+  --gp-focus-glow-dark: transparent;
+
+  /* CodeMirror semantic syntax palette (Frosted Grid warm-graphite mineral tones, WCAG AA) */
+  --gp-syntax-keyword-light: #6941a8;
+  --gp-syntax-keyword-dark: #c4a7f2;
+  --gp-syntax-string-light: #2f6934;
+  --gp-syntax-string-dark: #98c379;
+  --gp-syntax-number-light: #994d18;
+  --gp-syntax-number-dark: #d9a066;
+  --gp-syntax-property-light: #2c5282;
+  --gp-syntax-property-dark: #89b4e0;
+  --gp-syntax-comment-light: #74756e;
+  --gp-syntax-comment-dark: #7f848e;
+  --gp-syntax-bool-light: #8a4319;
+  --gp-syntax-bool-dark: #e0916c;
+  --gp-syntax-tag-light: #9e352b;
+  --gp-syntax-tag-dark: #e58379;
+  --gp-syntax-operator-light: #4e4f4a;
+  --gp-syntax-operator-dark: #b3b4ad;
+  --gp-syntax-selection-light: rgba(29, 30, 27, 0.14);
+  --gp-syntax-selection-dark: rgba(233, 232, 225, 0.18);
+
   /* Tier 2: Semantic tokens (light defaults) */
   --gp-canvas: var(--gp-canvas-light);
   --gp-surface: var(--gp-surface-light);
@@ -192,6 +227,7 @@
   --gp-field: var(--gp-field-light);
   --gp-glass: var(--gp-glass-light);
   --gp-glass-soft: var(--gp-glass-soft-light);
+  --gp-glass-edge: var(--gp-glass-edge-light);
   --gp-surface-hover: var(--gp-surface-hover-light);
   --gp-surface-active: var(--gp-surface-active-light);
   --gp-border: var(--gp-border-light);
@@ -224,6 +260,17 @@
   --gp-highlight: var(--gp-highlight-light);
   --gp-backdrop: var(--gp-backdrop-light);
   --gp-scrollbar-thumb: var(--gp-scrollbar-thumb-light);
+  --gp-focus-ring: var(--gp-focus-ring-light);
+  --gp-focus-glow: var(--gp-focus-glow-light);
+  --gp-syntax-keyword: var(--gp-syntax-keyword-light);
+  --gp-syntax-string: var(--gp-syntax-string-light);
+  --gp-syntax-number: var(--gp-syntax-number-light);
+  --gp-syntax-property: var(--gp-syntax-property-light);
+  --gp-syntax-comment: var(--gp-syntax-comment-light);
+  --gp-syntax-bool: var(--gp-syntax-bool-light);
+  --gp-syntax-tag: var(--gp-syntax-tag-light);
+  --gp-syntax-operator: var(--gp-syntax-operator-light);
+  --gp-syntax-selection: var(--gp-syntax-selection-light);
 
   /* System dark fallback (also updates non-color shadow/highlight tokens) */
   @media (prefers-color-scheme: dark) {
@@ -234,6 +281,7 @@
     --gp-field: var(--gp-field-dark);
     --gp-glass: var(--gp-glass-dark);
     --gp-glass-soft: var(--gp-glass-soft-dark);
+    --gp-glass-edge: var(--gp-glass-edge-dark);
     --gp-surface-hover: var(--gp-surface-hover-dark);
     --gp-surface-active: var(--gp-surface-active-dark);
     --gp-border: var(--gp-border-dark);
@@ -266,6 +314,128 @@
     --gp-highlight: var(--gp-highlight-dark);
     --gp-backdrop: var(--gp-backdrop-dark);
     --gp-scrollbar-thumb: var(--gp-scrollbar-thumb-dark);
+    --gp-focus-ring: var(--gp-focus-ring-dark);
+    --gp-focus-glow: var(--gp-focus-glow-dark);
+    --gp-syntax-keyword: var(--gp-syntax-keyword-dark);
+    --gp-syntax-string: var(--gp-syntax-string-dark);
+    --gp-syntax-number: var(--gp-syntax-number-dark);
+    --gp-syntax-property: var(--gp-syntax-property-dark);
+    --gp-syntax-comment: var(--gp-syntax-comment-dark);
+    --gp-syntax-bool: var(--gp-syntax-bool-dark);
+    --gp-syntax-tag: var(--gp-syntax-tag-dark);
+    --gp-syntax-operator: var(--gp-syntax-operator-dark);
+    --gp-syntax-selection: var(--gp-syntax-selection-dark);
+  }
+
+  /* Explicit data-resolved-theme fallback for older WebViews lacking light-dark() or :has() */
+  &[data-resolved-theme="dark"] {
+    color-scheme: dark;
+    --gp-canvas: var(--gp-canvas-dark);
+    --gp-surface: var(--gp-surface-dark);
+    --gp-surface-subtle: var(--gp-surface-subtle-dark);
+    --gp-surface-elevated: var(--gp-surface-elevated-dark);
+    --gp-field: var(--gp-field-dark);
+    --gp-glass: var(--gp-glass-dark);
+    --gp-glass-soft: var(--gp-glass-soft-dark);
+    --gp-glass-edge: var(--gp-glass-edge-dark);
+    --gp-surface-hover: var(--gp-surface-hover-dark);
+    --gp-surface-active: var(--gp-surface-active-dark);
+    --gp-border: var(--gp-border-dark);
+    --gp-border-subtle: var(--gp-border-subtle-dark);
+    --gp-border-strong: var(--gp-border-strong-dark);
+    --gp-field-border: var(--gp-field-border-dark);
+    --gp-grid-line: var(--gp-grid-line-dark);
+    --gp-fg: var(--gp-fg-dark);
+    --gp-fg-secondary: var(--gp-fg-secondary-dark);
+    --gp-fg-muted: var(--gp-fg-muted-dark);
+    --gp-accent: var(--gp-accent-dark);
+    --gp-accent-hover: var(--gp-accent-hover-dark);
+    --gp-accent-fg: var(--gp-accent-fg-dark);
+    --gp-accent-soft: var(--gp-accent-soft-dark);
+    --gp-success: var(--gp-success-dark);
+    --gp-success-soft: var(--gp-success-soft-dark);
+    --gp-warning: var(--gp-warning-dark);
+    --gp-warning-soft: var(--gp-warning-soft-dark);
+    --gp-danger: var(--gp-danger-dark);
+    --gp-danger-soft: var(--gp-danger-soft-dark);
+    --gp-violet: var(--gp-violet-dark);
+    --gp-violet-soft: var(--gp-violet-soft-dark);
+    --gp-orange: var(--gp-orange-dark);
+    --gp-orange-soft: var(--gp-orange-soft-dark);
+    --gp-cyan: var(--gp-cyan-dark);
+    --gp-cyan-soft: var(--gp-cyan-soft-dark);
+    --gp-shadow: var(--gp-shadow-dark);
+    --gp-shadow-chrome: var(--gp-shadow-chrome-dark);
+    --gp-shadow-high: var(--gp-shadow-high-dark);
+    --gp-highlight: var(--gp-highlight-dark);
+    --gp-backdrop: var(--gp-backdrop-dark);
+    --gp-scrollbar-thumb: var(--gp-scrollbar-thumb-dark);
+    --gp-focus-ring: var(--gp-focus-ring-dark);
+    --gp-focus-glow: var(--gp-focus-glow-dark);
+    --gp-syntax-keyword: var(--gp-syntax-keyword-dark);
+    --gp-syntax-string: var(--gp-syntax-string-dark);
+    --gp-syntax-number: var(--gp-syntax-number-dark);
+    --gp-syntax-property: var(--gp-syntax-property-dark);
+    --gp-syntax-comment: var(--gp-syntax-comment-dark);
+    --gp-syntax-bool: var(--gp-syntax-bool-dark);
+    --gp-syntax-tag: var(--gp-syntax-tag-dark);
+    --gp-syntax-operator: var(--gp-syntax-operator-dark);
+    --gp-syntax-selection: var(--gp-syntax-selection-dark);
+  }
+
+  &[data-resolved-theme="light"] {
+    color-scheme: light;
+    --gp-canvas: var(--gp-canvas-light);
+    --gp-surface: var(--gp-surface-light);
+    --gp-surface-subtle: var(--gp-surface-subtle-light);
+    --gp-surface-elevated: var(--gp-surface-elevated-light);
+    --gp-field: var(--gp-field-light);
+    --gp-glass: var(--gp-glass-light);
+    --gp-glass-soft: var(--gp-glass-soft-light);
+    --gp-glass-edge: var(--gp-glass-edge-light);
+    --gp-surface-hover: var(--gp-surface-hover-light);
+    --gp-surface-active: var(--gp-surface-active-light);
+    --gp-border: var(--gp-border-light);
+    --gp-border-subtle: var(--gp-border-subtle-light);
+    --gp-border-strong: var(--gp-border-strong-light);
+    --gp-field-border: var(--gp-field-border-light);
+    --gp-grid-line: var(--gp-grid-line-light);
+    --gp-fg: var(--gp-fg-light);
+    --gp-fg-secondary: var(--gp-fg-secondary-light);
+    --gp-fg-muted: var(--gp-fg-muted-light);
+    --gp-accent: var(--gp-accent-light);
+    --gp-accent-hover: var(--gp-accent-hover-light);
+    --gp-accent-fg: var(--gp-accent-fg-light);
+    --gp-accent-soft: var(--gp-accent-soft-light);
+    --gp-success: var(--gp-success-light);
+    --gp-success-soft: var(--gp-success-soft-light);
+    --gp-warning: var(--gp-warning-light);
+    --gp-warning-soft: var(--gp-warning-soft-light);
+    --gp-danger: var(--gp-danger-light);
+    --gp-danger-soft: var(--gp-danger-soft-light);
+    --gp-violet: var(--gp-violet-light);
+    --gp-violet-soft: var(--gp-violet-soft-light);
+    --gp-orange: var(--gp-orange-light);
+    --gp-orange-soft: var(--gp-orange-soft-light);
+    --gp-cyan: var(--gp-cyan-light);
+    --gp-cyan-soft: var(--gp-cyan-soft-light);
+    --gp-shadow: var(--gp-shadow-light);
+    --gp-shadow-chrome: var(--gp-shadow-chrome-light);
+    --gp-shadow-high: var(--gp-shadow-high-light);
+    --gp-highlight: var(--gp-highlight-light);
+    --gp-backdrop: var(--gp-backdrop-light);
+    --gp-scrollbar-thumb: var(--gp-scrollbar-thumb-light);
+    --gp-focus-ring: var(--gp-focus-ring-light);
+    --gp-focus-glow: var(--gp-focus-glow-light);
+    --gp-syntax-keyword: var(--gp-syntax-keyword-light);
+    --gp-syntax-string: var(--gp-syntax-string-light);
+    --gp-syntax-number: var(--gp-syntax-number-light);
+    --gp-syntax-property: var(--gp-syntax-property-light);
+    --gp-syntax-comment: var(--gp-syntax-comment-light);
+    --gp-syntax-bool: var(--gp-syntax-bool-light);
+    --gp-syntax-tag: var(--gp-syntax-tag-light);
+    --gp-syntax-operator: var(--gp-syntax-operator-light);
+    --gp-syntax-selection: var(--gp-syntax-selection-light);
   }
 
   /* Modern engines: light-dark() responds dynamically to computed color-scheme */
@@ -277,6 +447,7 @@
     --gp-field: light-dark(var(--gp-field-light), var(--gp-field-dark));
     --gp-glass: light-dark(var(--gp-glass-light), var(--gp-glass-dark));
     --gp-glass-soft: light-dark(var(--gp-glass-soft-light), var(--gp-glass-soft-dark));
+    --gp-glass-edge: light-dark(var(--gp-glass-edge-light), var(--gp-glass-edge-dark));
     --gp-surface-hover: light-dark(var(--gp-surface-hover-light), var(--gp-surface-hover-dark));
     --gp-surface-active: light-dark(var(--gp-surface-active-light), var(--gp-surface-active-dark));
     --gp-border: light-dark(var(--gp-border-light), var(--gp-border-dark));
@@ -305,6 +476,17 @@
     --gp-cyan-soft: light-dark(var(--gp-cyan-soft-light), var(--gp-cyan-soft-dark));
     --gp-backdrop: light-dark(var(--gp-backdrop-light), var(--gp-backdrop-dark));
     --gp-scrollbar-thumb: light-dark(var(--gp-scrollbar-thumb-light), var(--gp-scrollbar-thumb-dark));
+    --gp-focus-ring: light-dark(var(--gp-focus-ring-light), var(--gp-focus-ring-dark));
+    --gp-focus-glow: light-dark(var(--gp-focus-glow-light), var(--gp-focus-glow-dark));
+    --gp-syntax-keyword: light-dark(var(--gp-syntax-keyword-light), var(--gp-syntax-keyword-dark));
+    --gp-syntax-string: light-dark(var(--gp-syntax-string-light), var(--gp-syntax-string-dark));
+    --gp-syntax-number: light-dark(var(--gp-syntax-number-light), var(--gp-syntax-number-dark));
+    --gp-syntax-property: light-dark(var(--gp-syntax-property-light), var(--gp-syntax-property-dark));
+    --gp-syntax-comment: light-dark(var(--gp-syntax-comment-light), var(--gp-syntax-comment-dark));
+    --gp-syntax-bool: light-dark(var(--gp-syntax-bool-light), var(--gp-syntax-bool-dark));
+    --gp-syntax-tag: light-dark(var(--gp-syntax-tag-light), var(--gp-syntax-tag-dark));
+    --gp-syntax-operator: light-dark(var(--gp-syntax-operator-light), var(--gp-syntax-operator-dark));
+    --gp-syntax-selection: light-dark(var(--gp-syntax-selection-light), var(--gp-syntax-selection-dark));
   }
 
   /* Map <meta name="color-scheme"> back to CSS color-scheme & non-color shadows/highlights */
@@ -338,7 +520,8 @@
 }
 
 @media (prefers-reduced-transparency: reduce) {
-  :root {
+  :root,
+  :root[data-theme] {
     --gp-glass: var(--gp-surface-elevated);
     --gp-glass-soft: var(--gp-surface);
     --gp-glass-filter: none;
@@ -346,7 +529,8 @@
 }
 
 @media (forced-colors: active) {
-  :root {
+  :root,
+  :root[data-theme] {
     --gp-canvas: Canvas;
     --gp-surface: Canvas;
     --gp-surface-subtle: Canvas;
@@ -499,7 +683,7 @@
     margin: auto;
     padding: 0;
     border: 1px solid var(--gp-border);
-    border-radius: var(--gp-radius-xl);
+    border-radius: var(--gp-radius-dialog);
     background-color: var(--gp-surface-elevated);
     color: var(--gp-fg);
     box-shadow: var(--gp-shadow-high), var(--gp-highlight);

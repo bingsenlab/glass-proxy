@@ -13,7 +13,7 @@ import {
   WrapText,
 } from "lucide-react";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import { Button, getTabElementId, getTabPanelId, TabPanel, Tabs, type TabOption } from "@/components/ui";
+import { Badge, Button, getTabElementId, getTabPanelId, Select, TabPanel, Tabs, type TabOption } from "@/components/ui";
 import { useT } from "@/i18n";
 import { isTauriRuntime, saveFlowAttachment } from "@/services/tauriBridge";
 import { useAppStore } from "@/store/useAppStore";
@@ -480,7 +480,7 @@ export function BodyViewer({ flowId, side, meta, headers, isStreamed }: BodyView
               aria-pressed={wrapLines}
               onClick={() => setWrapLines(!wrapLines)}
               title={t("inspector.wrapLines")}
-              className="cursor-pointer rounded-[6px] p-1 text-fg-muted transition-colors hover:bg-surface-hover hover:text-fg aria-pressed:bg-accent-soft aria-pressed:text-fg"
+              className="cursor-pointer rounded-[var(--gp-radius-control)] p-1 text-fg-muted transition-colors hover:bg-surface-hover hover:text-fg aria-pressed:bg-accent-soft aria-pressed:text-fg"
             >
               <WrapText className="h-3.5 w-3.5" aria-hidden="true" />
             </button>
@@ -507,9 +507,9 @@ export function BodyViewer({ flowId, side, meta, headers, isStreamed }: BodyView
         <div className="gp-panel-enter flex h-8 shrink-0 items-center justify-between gap-2 border-b border-border bg-cyan-soft/45 px-3 text-[11px]">
           <div className="flex items-center gap-2 min-w-0">
             {protoResult?.is_grpc && (
-              <span className="rounded-[5px] bg-cyan-soft px-1.5 py-0.5 font-mono-code text-[10px] font-medium text-cyan">
+              <Badge tone="cyan">
                 {t("body.grpcFrames", { count: protoResult.frame_count })}
-              </span>
+              </Badge>
             )}
             <span className="truncate font-mono-code text-[10px] text-fg-secondary">
               {protoResult?.schema_applied
@@ -518,10 +518,10 @@ export function BodyViewer({ flowId, side, meta, headers, isStreamed }: BodyView
             </span>
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
-            <select
+            <Select
               value={protoSelection}
               onChange={(e) => setProtoSelection(e.target.value)}
-              className="h-6 max-w-52 rounded-[6px] border border-field-border bg-field px-1.5 font-mono-code text-[10px] text-fg focus:border-accent focus:outline-none"
+              className="h-6 w-auto max-w-52 font-mono-code text-[10px]"
             >
               <option value="__auto__">{t("body.protoAutoMatch")}</option>
               <option value="__blind__">{t("body.protoBlindOption")}</option>
@@ -530,7 +530,7 @@ export function BodyViewer({ flowId, side, meta, headers, isStreamed }: BodyView
                   {msg}
                 </option>
               ))}
-            </select>
+            </Select>
             <Button variant="secondary" size="xs" onClick={() => setProtoModalOpen(true)}>
               <Settings2 className="h-3 w-3 text-cyan" aria-hidden="true" />
               <span>{t("body.protoSchemasBtn", { count: protoSchemas?.schemas.length ?? 0 })}</span>
@@ -551,10 +551,10 @@ export function BodyViewer({ flowId, side, meta, headers, isStreamed }: BodyView
             )}
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
-            <select
+            <Select
               value={hookSelection}
               onChange={(e) => setHookSelection(e.target.value)}
-              className="h-6 max-w-52 rounded-[6px] border border-field-border bg-field px-1.5 text-[10px] text-fg focus:border-accent focus:outline-none"
+              className="h-6 w-auto max-w-52 text-[10px]"
             >
               <option value="__auto__">{t("body.hookAutoMatch")}</option>
               {allHooks.map((h) => (
@@ -562,7 +562,7 @@ export function BodyViewer({ flowId, side, meta, headers, isStreamed }: BodyView
                   {h.name}
                 </option>
               ))}
-            </select>
+            </Select>
             <Button variant="secondary" size="xs" onClick={runDecryptHook} title={t("body.hookRerun")}>
               <RefreshCw className={`h-3 w-3 ${hookLoading ? "animate-spin" : ""}`} aria-hidden="true" />
             </Button>

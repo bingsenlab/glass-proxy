@@ -12,7 +12,7 @@ import {
 } from "lucide-react";
 import { useEffect, useId, useState } from "react";
 import { CodeEditorView, type CodeLanguage } from "@/components/inspector/CodeEditorView";
-import { Badge, Button, ModalDialog, TabPanel, Tabs } from "@/components/ui";
+import { Badge, Button, Input, ModalDialog, Select, TabPanel, Tabs } from "@/components/ui";
 import { useT } from "@/i18n";
 import { useAppStore } from "@/store/useAppStore";
 import { useLayoutStore } from "@/store/useLayoutStore";
@@ -261,8 +261,9 @@ export function BreakpointEditorModal() {
               <button
                 key={item.pause_id ?? item.flow_id}
                 type="button"
+                aria-pressed={item.flow_id === activeFlowId}
                 onClick={() => setActivePausedFlowId(item.flow_id)}
-                className={`flex shrink-0 cursor-pointer items-center gap-1.5 rounded-[6px] border px-2 py-0.5 font-mono-code transition-colors ${
+                className={`flex shrink-0 cursor-pointer items-center gap-1.5 rounded-[var(--gp-radius-control)] border px-2.5 py-0.5 font-mono-code transition-colors ${
                   item.flow_id === activeFlowId
                     ? "border-warning/35 bg-warning-soft text-warning font-medium"
                     : "border-field-border bg-field text-fg-muted hover:text-fg"
@@ -292,14 +293,14 @@ export function BreakpointEditorModal() {
                 {loadError ?? t("bpEditor.unavailableFallback")}
               </p>
             </div>
-            <button
-              type="button"
+            <Button
+              variant="secondary"
+              size="sm"
               onClick={() => setReloadNonce((n) => n + 1)}
-              className="flex cursor-pointer items-center gap-1.5 rounded-[6px] border border-field-border bg-field px-3 py-1.5 font-medium text-fg shadow-[var(--gp-shadow-low)] hover:bg-surface-hover"
             >
-              <RefreshCw className="h-3.5 w-3.5" />
+              <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
               <span>{t("bpEditor.retry")}</span>
-            </button>
+            </Button>
           </div>
         ) : (
           <div className="flex flex-1 flex-col min-h-0 overflow-hidden">
@@ -307,22 +308,23 @@ export function BreakpointEditorModal() {
             <div className="flex shrink-0 items-center gap-2 border-b border-border bg-surface-subtle px-4 py-2.5 text-xs">
               {detail.phase === "request" ? (
                 <>
-                  <select
+                  <Select
                     value={method}
                     onChange={(e) => setMethod(e.target.value)}
-                    className="h-8 rounded-[6px] border border-field-border bg-field px-2.5 font-mono-code text-xs font-medium text-cyan focus:border-accent focus:outline-none"
+                    className="w-auto font-mono-code font-medium text-cyan"
                   >
                     {METHODS.map((m) => (
                       <option key={m} value={m}>
                         {m}
                       </option>
                     ))}
-                  </select>
-                  <input
+                  </Select>
+                  <Input
                     type="text"
+                    technical
                     value={url}
                     onChange={(e) => setUrl(e.target.value)}
-                    className="h-8 flex-1 rounded-[6px] border border-field-border bg-field px-2.5 font-mono-code text-xs text-fg focus:border-accent focus:outline-none"
+                    className="flex-1"
                   />
                 </>
               ) : (
@@ -332,20 +334,22 @@ export function BreakpointEditorModal() {
                   </span>
                   <div className="ml-auto flex shrink-0 items-center gap-2">
                     <label className="text-[11px] text-fg-muted">{t("bpEditor.statusLabel")}</label>
-                    <input
+                    <Input
                       type="number"
+                      technical
                       min={100}
                       max={599}
                       value={statusCode}
                       onChange={(e) => setStatusCode(Number(e.target.value) || 200)}
-                      className="h-7 w-20 rounded-[6px] border border-field-border bg-field px-2 font-mono-code text-xs font-medium text-success focus:border-accent focus:outline-none"
+                      className="h-7 w-20 font-medium text-success"
                     />
-                    <input
+                    <Input
                       type="text"
+                      technical
                       value={reason}
                       onChange={(e) => setReason(e.target.value)}
                       placeholder="OK"
-                      className="h-7 w-28 rounded-[6px] border border-field-border bg-field px-2 font-mono-code text-xs text-fg focus:border-accent focus:outline-none"
+                      className="h-7 w-28"
                     />
                   </div>
                 </>
@@ -371,14 +375,10 @@ export function BreakpointEditorModal() {
                 ]}
               />
               {tab === "body" && !detail.body_is_binary && !detail.body_is_truncated && (
-                <button
-                  type="button"
-                  onClick={formatJson}
-                  className="flex cursor-pointer items-center gap-1 rounded-[6px] border border-field-border bg-field px-2 py-0.5 text-[11px] font-medium text-fg-secondary hover:bg-surface-hover hover:text-fg"
-                >
-                  <Wand2 className="h-3 w-3 text-cyan" />
+                <Button variant="secondary" size="xs" onClick={formatJson}>
+                  <Wand2 className="h-3 w-3 text-cyan" aria-hidden="true" />
                   <span>{t("sse.formatJson")}</span>
-                </button>
+                </Button>
               )}
             </div>
 
@@ -424,8 +424,9 @@ export function BreakpointEditorModal() {
                 <div className="h-full overflow-y-auto p-4 space-y-2 text-xs">
                   {headers.map(([k, v], idx) => (
                     <div key={idx} className="flex items-center gap-2">
-                      <input
+                      <Input
                         type="text"
+                        technical
                         value={k}
                         onChange={(e) =>
                           setHeaders((prev) =>
@@ -433,10 +434,11 @@ export function BreakpointEditorModal() {
                           )
                         }
                         placeholder={t("bpEditor.headerNamePlaceholder")}
-                        className="h-7 w-56 rounded-[6px] border border-field-border bg-field px-2.5 font-mono-code text-[11px] text-cyan focus:border-accent focus:outline-none"
+                        className="h-7 w-56 text-[11px] text-cyan"
                       />
-                      <input
+                      <Input
                         type="text"
+                        technical
                         value={v}
                         onChange={(e) =>
                           setHeaders((prev) =>
@@ -444,25 +446,26 @@ export function BreakpointEditorModal() {
                           )
                         }
                         placeholder={t("bpEditor.headerValuePlaceholder")}
-                        className="h-7 flex-1 rounded-[6px] border border-field-border bg-field px-2.5 font-mono-code text-[11px] text-fg focus:border-accent focus:outline-none"
+                        className="h-7 flex-1 text-[11px]"
                       />
                       <button
                         type="button"
                         onClick={() => setHeaders((prev) => prev.filter((_, i) => i !== idx))}
-                        className="rounded-[6px] p-1 text-fg-muted hover:bg-danger-soft hover:text-danger"
+                        className="cursor-pointer rounded-[var(--gp-radius-control)] p-1 text-fg-muted hover:bg-danger-soft hover:text-danger"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>
                     </div>
                   ))}
-                  <button
-                    type="button"
+                  <Button
+                    variant="secondary"
+                    size="xs"
                     onClick={() => setHeaders((prev) => [...prev, ["", ""]])}
-                    className="mt-2 flex cursor-pointer items-center gap-1 rounded-[6px] border border-field-border bg-field px-2.5 py-1 text-[11px] font-medium text-fg-secondary hover:bg-surface-hover hover:text-fg"
+                    className="mt-2"
                   >
-                    <Plus className="h-3 w-3" />
+                    <Plus className="h-3 w-3" aria-hidden="true" />
                     <span>{t("bpEditor.addHeader")}</span>
-                  </button>
+                  </Button>
                 </div>
               )}
               </TabPanel>

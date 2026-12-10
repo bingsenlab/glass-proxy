@@ -8,7 +8,7 @@ import {
 } from "lucide-react";
 import { useEffect, useId, useState } from "react";
 import { CodeEditorView, type CodeLanguage } from "@/components/inspector/CodeEditorView";
-import { Button, ModalDialog, Switch, TabPanel, Tabs } from "@/components/ui";
+import { Badge, Button, Input, ModalDialog, Switch, TabPanel, Tabs, Textarea } from "@/components/ui";
 import { useT } from "@/i18n";
 import { useAppStore } from "@/store/useAppStore";
 import { useLayoutStore } from "@/store/useLayoutStore";
@@ -349,14 +349,10 @@ export function RulesModal() {
               <span className="text-[11px] font-medium text-fg-muted">
                 {tab === "local" ? t("rules.localListHeader") : t("rules.remoteListHeader")}
               </span>
-              <button
-                type="button"
-                onClick={handleAddRule}
-                className="flex cursor-pointer items-center gap-1 rounded-[6px] border border-field-border bg-field px-2.5 py-1 text-[11px] font-medium text-fg shadow-[var(--gp-shadow-low)] hover:bg-surface-hover"
-              >
-                <Plus className="h-3 w-3" />
+              <Button variant="secondary" size="xs" onClick={handleAddRule}>
+                <Plus className="h-3 w-3" aria-hidden="true" />
                 <span>{t("common.add")}</span>
-              </button>
+              </Button>
             </div>
 
             <div className="flex-1 overflow-y-auto divide-y divide-border-subtle">
@@ -394,18 +390,14 @@ export function RulesModal() {
                           </div>
                           <div className="mt-1 flex flex-wrap items-center gap-1 text-[10px] font-mono-code">
                             {rule.ephemeral && (
-                              <span className="rounded-[4px] bg-warning-soft px-1.5 py-0.5 text-warning">
-                                {t("rules.ephemeralBadge")}
-                              </span>
+                              <Badge tone="warning">{t("rules.ephemeralBadge")}</Badge>
                             )}
-                            <span className="rounded-[4px] bg-success-soft px-1.5 py-0.5 text-success">
-                              {rule.status_code}
-                            </span>
-                            <span className="rounded-[4px] border border-border-subtle bg-field px-1.5 py-0.5 text-fg-muted">
+                            <Badge tone="success">{rule.status_code}</Badge>
+                            <Badge tone="neutral">
                               {rule.source_type === "file"
                                 ? t("rules.sourceFileBadge")
                                 : t("rules.sourceInlineBadge")}
-                            </span>
+                            </Badge>
                           </div>
                         </div>
                       </div>
@@ -415,7 +407,7 @@ export function RulesModal() {
                           e.stopPropagation();
                           handleDeleteRule(rule.id);
                         }}
-                        className="rounded-[6px] p-1 text-fg-muted hover:bg-danger-soft hover:text-danger"
+                        className="cursor-pointer rounded-[var(--gp-radius-control)] p-1 text-fg-muted hover:bg-danger-soft hover:text-danger"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>
@@ -458,9 +450,7 @@ export function RulesModal() {
                         </div>
                         {rule.ephemeral && (
                           <div className="mt-1 flex items-center gap-1 text-[10px] font-mono-code">
-                            <span className="rounded-[4px] bg-warning-soft px-1.5 py-0.5 text-warning">
-                              {t("rules.ephemeralBadge")}
-                            </span>
+                            <Badge tone="warning">{t("rules.ephemeralBadge")}</Badge>
                           </div>
                         )}
                       </div>
@@ -471,7 +461,7 @@ export function RulesModal() {
                         e.stopPropagation();
                         handleDeleteRule(rule.id);
                       }}
-                      className="rounded-[6px] p-1 text-fg-muted hover:bg-danger-soft hover:text-danger"
+                      className="cursor-pointer rounded-[var(--gp-radius-control)] p-1 text-fg-muted hover:bg-danger-soft hover:text-danger"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                     </button>
@@ -493,11 +483,10 @@ export function RulesModal() {
                     <label className="mb-1 block text-[11px] font-medium text-fg-muted">
                       {t("rules.ruleNameLabel")}
                     </label>
-                    <input
+                    <Input
                       type="text"
                       value={selectedLocal.name}
                       onChange={(e) => patchLocal(selectedLocal.id, { name: e.target.value })}
-                      className="h-8 w-full rounded-[6px] border border-field-border bg-field px-2.5 text-fg focus:border-accent focus:outline-none"
                     />
                   </div>
                   <div>
@@ -517,12 +506,12 @@ export function RulesModal() {
                         <span>{t("rules.regexLabel")}</span>
                       </label>
                     </div>
-                    <input
+                    <Input
                       type="text"
+                      technical
                       value={selectedLocal.url_pattern}
                       onChange={(e) => patchLocal(selectedLocal.id, { url_pattern: e.target.value })}
                       placeholder="api.example.com/v1/profile*"
-                      className="h-8 w-full rounded-[6px] border border-field-border bg-field px-2.5 font-mono-code text-fg focus:border-accent focus:outline-none"
                     />
                   </div>
                 </div>
@@ -532,8 +521,9 @@ export function RulesModal() {
                   <span className="mr-1 text-[11px] text-fg-muted">{t("rules.methodsLabel")}</span>
                   <button
                     type="button"
+                    aria-pressed={selectedLocal.methods.length === 0}
                     onClick={() => patchLocal(selectedLocal.id, { methods: [] })}
-                    className={`cursor-pointer rounded-[5px] border px-2 py-0.5 text-[10px] font-medium transition-colors ${
+                    className={`cursor-pointer rounded-[var(--gp-radius-control)] border px-2.5 py-0.5 text-[10px] font-medium transition-colors ${
                       selectedLocal.methods.length === 0
                         ? "border-violet/30 bg-violet-soft text-violet"
                         : "border-field-border bg-field text-fg-muted hover:text-fg"
@@ -547,12 +537,13 @@ export function RulesModal() {
                       <button
                         key={m}
                         type="button"
+                        aria-pressed={active}
                         onClick={() =>
                           patchLocal(selectedLocal.id, {
                             methods: toggleMethod(selectedLocal.methods, m),
                           })
                         }
-                        className={`cursor-pointer rounded-[5px] border px-2 py-0.5 font-mono-code text-[10px] font-medium transition-colors ${
+                        className={`cursor-pointer rounded-[var(--gp-radius-control)] border px-2.5 py-0.5 font-mono-code text-[10px] font-medium transition-colors ${
                           active
                             ? "border-violet/30 bg-violet-soft text-violet"
                             : "border-field-border bg-field text-fg-muted hover:text-fg"
@@ -570,8 +561,9 @@ export function RulesModal() {
                     <label className="mb-1 block text-[11px] font-medium text-fg-muted">
                       {t("rules.statusCodeLabel")}
                     </label>
-                    <input
+                    <Input
                       type="number"
+                      technical
                       min={100}
                       max={599}
                       value={selectedLocal.status_code}
@@ -580,18 +572,17 @@ export function RulesModal() {
                           status_code: Math.max(100, Math.min(599, Number(e.target.value) || 200)),
                         })
                       }
-                      className="h-8 w-full rounded-[6px] border border-field-border bg-field px-2.5 font-mono-code text-fg focus:border-accent focus:outline-none"
                     />
                   </div>
                   <div className="col-span-2">
                     <label className="mb-1 block text-[11px] font-medium text-fg-muted">
                       {t("rules.contentTypeLabel")}
                     </label>
-                    <input
+                    <Input
                       type="text"
+                      technical
                       value={selectedLocal.content_type}
                       onChange={(e) => patchLocal(selectedLocal.id, { content_type: e.target.value })}
-                      className="h-8 w-full rounded-[6px] border border-field-border bg-field px-2.5 font-mono-code text-fg focus:border-accent focus:outline-none"
                     />
                   </div>
                 </div>
@@ -600,7 +591,8 @@ export function RulesModal() {
                   <label className="mb-1 block text-[11px] font-medium text-fg-muted">
                     {t("rules.extraHeadersLabel")}
                   </label>
-                  <textarea
+                  <Textarea
+                    technical
                     rows={2}
                     value={currentHeadersDraft}
                     onChange={(e) => {
@@ -609,7 +601,7 @@ export function RulesModal() {
                       patchLocal(selectedLocal.id, { headers: textToHeaders(nextText) });
                     }}
                     placeholder="X-Mock-Env: staging&#10;Cache-Control: no-store"
-                    className="w-full rounded-[6px] border border-field-border bg-field p-2.5 font-mono-code text-[11px] text-fg placeholder:text-fg-muted focus:border-accent focus:outline-none"
+                    className="text-[11px]"
                   />
                 </div>
 
@@ -638,12 +630,12 @@ export function RulesModal() {
                     <label className="mb-1 block text-[11px] font-medium text-fg-muted">
                       {t("rules.filePathLabel")}
                     </label>
-                    <input
+                    <Input
                       type="text"
+                      technical
                       value={selectedLocal.file_path}
                       onChange={(e) => patchLocal(selectedLocal.id, { file_path: e.target.value })}
                       placeholder="/Users/you/mocks/response.json"
-                      className="h-8 w-full rounded-[6px] border border-field-border bg-field px-2.5 font-mono-code text-fg focus:border-accent focus:outline-none"
                     />
                   </div>
                 ) : (
@@ -676,11 +668,10 @@ export function RulesModal() {
                     <label className="mb-1 block text-[11px] font-medium text-fg-muted">
                       {t("rules.ruleNameLabel")}
                     </label>
-                    <input
+                    <Input
                       type="text"
                       value={selectedRemote.name}
                       onChange={(e) => patchRemote(selectedRemote.id, { name: e.target.value })}
-                      className="h-8 w-full rounded-[6px] border border-field-border bg-field px-2.5 text-fg focus:border-accent focus:outline-none"
                     />
                   </div>
                   <div>
@@ -700,14 +691,14 @@ export function RulesModal() {
                         <span>{t("rules.regexLabel")}</span>
                       </label>
                     </div>
-                    <input
+                    <Input
                       type="text"
+                      technical
                       value={selectedRemote.url_pattern}
                       onChange={(e) =>
                         patchRemote(selectedRemote.id, { url_pattern: e.target.value })
                       }
                       placeholder="api.prod.com/v1/*"
-                      className="h-8 w-full rounded-[6px] border border-field-border bg-field px-2.5 font-mono-code text-fg focus:border-accent focus:outline-none"
                     />
                   </div>
                 </div>
@@ -716,12 +707,13 @@ export function RulesModal() {
                   <label className="mb-1 block text-[11px] font-medium text-fg-muted">
                     {t("rules.targetUrlLabel")}
                   </label>
-                  <input
+                  <Input
                     type="text"
+                    technical
                     value={selectedRemote.target_url}
                     onChange={(e) => patchRemote(selectedRemote.id, { target_url: e.target.value })}
                     placeholder="http://127.0.0.1:8080/v1"
-                    className="h-8 w-full rounded-[6px] border border-field-border bg-field px-2.5 font-mono-code text-cyan focus:border-accent focus:outline-none"
+                    className="text-cyan"
                   />
                 </div>
 
@@ -729,8 +721,9 @@ export function RulesModal() {
                   <span className="mr-1 text-[11px] text-fg-muted">{t("rules.methodsLabel")}</span>
                   <button
                     type="button"
+                    aria-pressed={selectedRemote.methods.length === 0}
                     onClick={() => patchRemote(selectedRemote.id, { methods: [] })}
-                    className={`cursor-pointer rounded-[5px] border px-2 py-0.5 text-[10px] font-medium transition-colors ${
+                    className={`cursor-pointer rounded-[var(--gp-radius-control)] border px-2.5 py-0.5 text-[10px] font-medium transition-colors ${
                       selectedRemote.methods.length === 0
                         ? "border-cyan/30 bg-cyan-soft text-cyan"
                         : "border-field-border bg-field text-fg-muted hover:text-fg"
@@ -744,12 +737,13 @@ export function RulesModal() {
                       <button
                         key={m}
                         type="button"
+                        aria-pressed={active}
                         onClick={() =>
                           patchRemote(selectedRemote.id, {
                             methods: toggleMethod(selectedRemote.methods, m),
                           })
                         }
-                        className={`cursor-pointer rounded-[5px] border px-2 py-0.5 font-mono-code text-[10px] font-medium transition-colors ${
+                        className={`cursor-pointer rounded-[var(--gp-radius-control)] border px-2.5 py-0.5 font-mono-code text-[10px] font-medium transition-colors ${
                           active
                             ? "border-cyan/30 bg-cyan-soft text-cyan"
                             : "border-field-border bg-field text-fg-muted hover:text-fg"

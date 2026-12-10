@@ -4,14 +4,16 @@ import type { AppVersionInfo, UpdateCheckResult, UpdaterProgressEvent } from "@/
 const mocks = vi.hoisted(() => ({
   getAppVersion: vi.fn<() => Promise<AppVersionInfo>>(),
   checkForUpdate: vi.fn<() => Promise<UpdateCheckResult>>(),
-  downloadAndInstallUpdate: vi.fn<() => Promise<void>>(),
+  downloadAndInstallUpdate: vi.fn<(expectedVersion?: string | null) => Promise<void>>(),
   openReleasePage: vi.fn<(url?: string) => Promise<void>>(),
   tauriRuntime: true,
+  listenedEventName: null as string | null,
   progressHandler: null as ((event: { payload: UpdaterProgressEvent }) => void) | null,
 }));
 
 vi.mock("@tauri-apps/api/event", () => ({
-  listen: vi.fn(async (_name: string, cb: (event: { payload: UpdaterProgressEvent }) => void) => {
+  listen: vi.fn(async (name: string, cb: (event: { payload: UpdaterProgressEvent }) => void) => {
+    mocks.listenedEventName = name;
     mocks.progressHandler = cb;
     return () => {
       mocks.progressHandler = null;
@@ -26,7 +28,8 @@ vi.mock("@/services/tauriBridge", async (importOriginal) => {
     isTauriRuntime: () => mocks.tauriRuntime,
     getAppVersion: () => mocks.getAppVersion(),
     checkForUpdate: () => mocks.checkForUpdate(),
-    downloadAndInstallUpdate: () => mocks.downloadAndInstallUpdate(),
+    downloadAndInstallUpdate: (expectedVersion?: string | null) =>
+      mocks.downloadAndInstallUpdate(expectedVersion),
     openReleasePage: (url?: string) => mocks.openReleasePage(url),
   };
 });
@@ -44,6 +47,7 @@ describe("useUpdaterStore", () => {
     vi.clearAllMocks();
     localStorage.clear();
     mocks.tauriRuntime = true;
+    mocks.listenedEventName = null;
     mocks.progressHandler = null;
     __resetUpdaterStoreInternalsForTest();
 
@@ -68,7 +72,7 @@ describe("useUpdaterStore", () => {
     });
   });
 
-  it("loads version info and tracks progress events on initUpdater", async () => {
+  it("loads version info and tracks full progress lifecycle on updater-progress channel", async () => {
     mocks.getAppVersion.mockResolvedValue({
       version: "0.3.1",
       platform: "macos",
@@ -80,13 +84,35 @@ describe("useUpdaterStore", () => {
     await useUpdaterStore.getState().initUpdater();
     expect(useUpdaterStore.getState().currentVersion).toBe("0.3.1");
     expect(useUpdaterStore.getState().updaterConfigured).toBe(true);
+    expect(mocks.listenedEventName).toBe("updater-progress");
     expect(mocks.progressHandler).not.toBeNull();
 
     mocks.progressHandler?.({
       payload: { phase: "downloading", downloadedBytes: 500, totalBytes: 1000 },
     });
     expect(useUpdaterStore.getState().status).toBe("downloading");
-    expect(useUpdaterStore.getState().progress.percent).toBe(50);
+    expect(useUpdaterStore.getState().progress).toEqual({
+      downloadedBytes: 500,
+      totalBytes: 1000,
+      percent: 50,
+    });
+
+    mocks.progressHandler?.({
+      payload: { phase: "verifying", downloadedBytes: 1000, totalBytes: 1000 },
+    });
+    expect(useUpdaterStore.getState().status).toBe("verifying");
+    expect(useUpdaterStore.getState().progress.downloadedBytes).toBe(1000);
+    expect(useUpdaterStore.getState().progress.percent).toBe(100);
+
+    mocks.progressHandler?.({
+      payload: { phase: "installing", downloadedBytes: 1000, totalBytes: 1000 },
+    });
+    expect(useUpdaterStore.getState().status).toBe("installing");
+
+    mocks.progressHandler?.({
+      payload: { phase: "restarting", downloadedBytes: 1, totalBytes: 1 },
+    });
+    expect(useUpdaterStore.getState().status).toBe("restarting");
   });
 
   it("handles silent vs manual update availability and skip version", async () => {
@@ -148,7 +174,69 @@ describe("useUpdaterStore", () => {
     expect(useAppStore.getState().toast?.tone).toBe("info");
   });
 
-  it("swallows toast on silent failure and flags engine stop on UPDATER_INSTALL_FAILED", async () => {
+  it("blocks install while checking and prevents stale check results from overwriting an active download", async () => {
+    let resolveCheck!: (val: UpdateCheckResult) => void;
+    mocks.checkForUpdate.mockReturnValueOnce(
+      new Promise<UpdateCheckResult>((resolve) => {
+        resolveCheck = resolve;
+      }),
+    );
+
+    useUpdaterStore.setState({
+      status: "available",
+      updateInfo: {
+        currentVersion: "0.3.1",
+        available: true,
+        configured: true,
+        version: "0.3.2",
+        date: null,
+        body: null,
+        releaseUrl: "https://github.com/bingsenlab/glass-proxy/releases/tag/v0.3.2",
+      },
+    });
+
+    // Start delayed check while previous updateInfo is still present
+    const pendingCheck = useUpdaterStore.getState().checkForUpdates({ silent: true });
+    expect(useUpdaterStore.getState().status).toBe("checking");
+
+    // Attempting install during an in-flight check MUST be ignored
+    await useUpdaterStore.getState().installUpdate();
+    expect(mocks.downloadAndInstallUpdate).not.toHaveBeenCalled();
+
+    // Finish the check cleanly -> now install is permitted and passes expectedVersion
+    resolveCheck({
+      currentVersion: "0.3.1",
+      available: true,
+      configured: true,
+      version: "0.3.2",
+      date: null,
+      body: null,
+      releaseUrl: "https://github.com/bingsenlab/glass-proxy/releases/tag/v0.3.2",
+    });
+    await pendingCheck;
+    expect(useUpdaterStore.getState().status).toBe("available");
+
+    let resolveInstall!: () => void;
+    mocks.downloadAndInstallUpdate.mockReturnValueOnce(
+      new Promise<void>((resolve) => {
+        resolveInstall = resolve;
+      }),
+    );
+
+    const pendingInstall = useUpdaterStore.getState().installUpdate();
+    expect(useUpdaterStore.getState().status).toBe("downloading");
+    expect(mocks.downloadAndInstallUpdate).toHaveBeenCalledWith("0.3.2");
+
+    // A check requested during active download MUST be ignored
+    await useUpdaterStore.getState().checkForUpdates({ silent: true });
+    expect(mocks.checkForUpdate).toHaveBeenCalledTimes(1);
+    expect(useUpdaterStore.getState().status).toBe("downloading");
+
+    resolveInstall();
+    await pendingInstall;
+  });
+
+  it("distinguishes pre-shutdown proxy restore failures from post-shutdown UPDATER_INSTALL_FAILED", async () => {
     mocks.checkForUpdate.mockRejectedValueOnce({
       code: "UPDATER_TIMEOUT",
       message: "Timed out after 20s",
@@ -170,6 +258,17 @@ describe("useUpdaterStore", () => {
         releaseUrl: "https://github.com/bingsenlab/glass-proxy/releases/tag/v0.3.2",
       },
     });
+
+    // Proxy restore failure aborts BEFORE stopping sidecar -> engineStoppedOnInstallError stays false
+    mocks.downloadAndInstallUpdate.mockRejectedValueOnce({
+      code: "UPDATER_PROXY_RESTORE_FAILED",
+      message: "Failed to restore OS System Proxy before updating",
+    });
+    await useUpdaterStore.getState().installUpdate();
+    expect(useUpdaterStore.getState().status).toBe("error");
+    expect(useUpdaterStore.getState().engineStoppedOnInstallError).toBe(false);
+
+    // Post-shutdown installer failure sets engineStoppedOnInstallError = true
     mocks.downloadAndInstallUpdate.mockRejectedValueOnce({
       code: "UPDATER_INSTALL_FAILED",
       message: "Permission denied writing /Applications/GlassProxy.app",

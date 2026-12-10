@@ -1,6 +1,6 @@
 import { HelpCircle, Search, X } from "lucide-react";
 import { useRef } from "react";
-import { PopoverPanel } from "@/components/ui";
+import { Button, PopoverPanel } from "@/components/ui";
 import { useT } from "@/i18n";
 import { useFlowStore } from "@/store/useFlowStore";
 
@@ -46,7 +46,7 @@ export function SearchBar() {
         autoCapitalize="none"
         spellCheck={false}
         aria-label={t("common.search")}
-        className="h-7.5 w-full rounded-[6px] border border-field-border bg-field ps-8 pe-14 text-xs text-fg placeholder:text-fg-muted shadow-[var(--gp-highlight)] transition-colors focus:border-accent focus:outline-none font-mono-code"
+        className="gp-search-input h-7.5 w-full rounded-[var(--gp-radius-control)] border border-field-border bg-field ps-8 pe-14 text-xs text-fg placeholder:text-fg-muted shadow-[var(--gp-highlight)] transition-colors focus:border-accent focus:outline-none font-mono-code"
       />
 
       <div className="absolute end-1.5 flex items-center gap-1">
@@ -62,7 +62,7 @@ export function SearchBar() {
             onClick={() => setQuery("")}
             aria-label={t("search.clear")}
             title={t("search.clear")}
-            className="flex h-5 w-5 cursor-pointer items-center justify-center rounded-[5px] text-fg-muted hover:bg-surface-hover hover:text-fg"
+            className="flex h-5 w-5 cursor-pointer items-center justify-center rounded-[var(--gp-radius-control)] text-fg-muted hover:bg-surface-hover hover:text-fg"
           >
             <X className="h-3.5 w-3.5" aria-hidden="true" />
           </button>
@@ -82,7 +82,7 @@ export function SearchBar() {
               popoverTarget={popoverId}
               aria-label={t("search.syntaxTip")}
               title={t("search.syntaxTip")}
-              className="flex h-5 w-5 cursor-pointer items-center justify-center rounded-[5px] text-fg-muted hover:bg-surface-hover hover:text-fg"
+              className="flex h-5 w-5 cursor-pointer items-center justify-center rounded-[var(--gp-radius-control)] text-fg-muted hover:bg-surface-hover hover:text-fg"
             >
               <HelpCircle className="h-3.5 w-3.5" aria-hidden="true" />
             </button>
@@ -99,14 +99,15 @@ export function SearchBar() {
               <div className="h-px bg-border-subtle" />
               <div className="flex flex-wrap gap-1.5">
                 {QUICK_PREFIXES.map((item) => (
-                  <button
+                  <Button
                     key={item.prefix}
-                    type="button"
+                    variant="secondary"
+                    size="xs"
                     onClick={() => insertPrefix(item.prefix, close)}
-                    className="cursor-pointer rounded-[5px] border border-border bg-field px-2 py-1 font-mono-code text-[11px] text-fg transition-colors hover:border-border-strong hover:bg-accent-soft"
+                    className="font-mono-code font-normal"
                   >
                     {item.sample}
-                  </button>
+                  </Button>
                 ))}
               </div>
             </div>

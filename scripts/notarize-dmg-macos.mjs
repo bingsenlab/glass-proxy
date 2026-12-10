@@ -139,30 +139,46 @@ function main() {
   checksumLines.push(`${dmgHash}  ${normalizedName}`);
   console.log(`[notarize-dmg] SHA-256: ${dmgHash}  ${normalizedName}`);
 
-  // Stage & normalize Tauri updater archive (`*.app.tar.gz` + `.sig`) with architecture suffix
-  // so macOS arm64 and x64 artifacts never collide when uploaded to a single GitHub Release.
+  // Stage & normalize Tauri updater archive (`*.app.tar.gz` + matching `.sig`) with architecture
+  // suffix so macOS arm64 and x64 artifacts never collide when uploaded to a single GitHub Release.
   const macosBundleDir = path.join(targetBase, "macos");
   if (fs.existsSync(macosBundleDir)) {
     const macosFiles = fs.readdirSync(macosBundleDir);
-    const updaterTar = macosFiles.find((f) => f.endsWith(".app.tar.gz"));
-    const updaterSig = macosFiles.find((f) => f.endsWith(".app.tar.gz.sig"));
-    if (updaterTar && !updaterSig) {
+    const updaterTars = macosFiles.filter((f) => f.endsWith(".app.tar.gz"));
+    const expectedDefaultTar = `${productName}.app.tar.gz`;
+    let updaterTar = null;
+    if (updaterTars.includes(expectedDefaultTar)) {
+      updaterTar = expectedDefaultTar;
+    } else if (updaterTars.length === 1) {
+      updaterTar = updaterTars[0];
+    } else if (updaterTars.length > 1) {
       throw new Error(
-        `Found updater archive ${updaterTar} in ${macosBundleDir} without matching .sig file.`,
+        `Multiple .app.tar.gz updater archives found in ${macosBundleDir}: ${updaterTars.join(", ")}`,
       );
     }
-    if (!updaterTar && updaterSig) {
+
+    const orphanSigs = macosFiles.filter(
+      (f) => f.endsWith(".app.tar.gz.sig") && f !== (updaterTar ? `${updaterTar}.sig` : ""),
+    );
+    if (!updaterTar && orphanSigs.length > 0) {
       throw new Error(
-        `Found updater signature ${updaterSig} in ${macosBundleDir} without matching .app.tar.gz archive.`,
+        `Found updater signature ${orphanSigs[0]} in ${macosBundleDir} without matching .app.tar.gz archive.`,
       );
     }
-    if (updaterTar && updaterSig) {
+    if (updaterTar) {
+      const updaterSig = `${updaterTar}.sig`;
+      const sigFullPath = path.join(macosBundleDir, updaterSig);
+      if (!fs.existsSync(sigFullPath)) {
+        throw new Error(
+          `Found updater archive ${updaterTar} in ${macosBundleDir} without matching ${updaterSig} file.`,
+        );
+      }
       const normalizedTarName = `${productName}_${version}_${archArg}.app.tar.gz`;
       const normalizedSigName = `${normalizedTarName}.sig`;
       const targetTar = path.join(outDir, normalizedTarName);
       const targetSig = path.join(outDir, normalizedSigName);
       fs.copyFileSync(path.join(macosBundleDir, updaterTar), targetTar);
-      fs.copyFileSync(path.join(macosBundleDir, updaterSig), targetSig);
+      fs.copyFileSync(sigFullPath, targetSig);
       console.log(
         `[notarize-dmg] Staged updater bundle -> ${path.relative(rootDir, targetTar)} (+ .sig)`,
       );

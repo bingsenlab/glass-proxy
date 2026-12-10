@@ -1,6 +1,6 @@
-import { ArrowDownLeft, ArrowUpRight, Copy, Download, Loader2, Send, Wifi } from "lucide-react";
+import { ArrowDownLeft, ArrowUpRight, Copy, Download, Send, Wifi } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
-import { Button, Select } from "@/components/ui";
+import { Badge, Button, Select, Textarea } from "@/components/ui";
 import { useT } from "@/i18n";
 import { useAppStore } from "@/store/useAppStore";
 import type { FlowEvent } from "@/types/flow";
@@ -117,19 +117,20 @@ export function WsMessagesTab({ flowId: explicitFlowId, events, isStreaming }: W
         </div>
         <div className="flex items-center gap-1">
           {(["all", "out", "in"] as const).map((d) => (
-            <button
+            <Button
               key={d}
-              type="button"
-              aria-pressed={dirFilter === d}
+              variant="ghost"
+              size="xs"
+              pressed={dirFilter === d}
               onClick={() => setDirFilter(d)}
-              className="cursor-pointer rounded-[6px] px-2 py-0.5 text-fg-muted hover:bg-surface-hover aria-pressed:bg-accent-soft aria-pressed:text-fg aria-pressed:font-medium"
+              className="min-h-0 px-2 py-0.5 text-[11px]"
             >
               {d === "all"
                 ? t("ws.filterAll")
                 : d === "out"
                   ? t("ws.filterOut")
                   : t("ws.filterIn")}
-            </button>
+            </Button>
           ))}
         </div>
       </div>
@@ -187,24 +188,21 @@ export function WsMessagesTab({ flowId: explicitFlowId, events, isStreaming }: W
                   </span>
                   <div className="flex shrink-0 items-center gap-2">
                     {activeEvent.is_truncated && (
-                      <span className="rounded-[5px] bg-warning-soft px-1.5 py-0.5 text-warning">
-                        {t("sse.truncated")}
-                      </span>
+                      <Badge tone="warning">{t("sse.truncated")}</Badge>
                     )}
                     {canLoadFull && activeEvent.id != null && (
-                      <button
-                        type="button"
-                        disabled={loadingEventId === activeEvent.id}
+                      <Button
+                        variant="secondary"
+                        size="xs"
+                        loading={loadingEventId === activeEvent.id}
                         onClick={() => void handleLoadFull(activeEvent.id!)}
-                        className="flex cursor-pointer items-center gap-1 rounded-[5px] border border-field-border bg-field px-1.5 py-0.5 text-fg hover:bg-surface-hover disabled:opacity-50"
+                        className="min-h-0 px-2 py-0.5 text-[10px]"
                       >
-                        {loadingEventId === activeEvent.id ? (
-                          <Loader2 className="h-2.5 w-2.5 animate-spin" aria-hidden="true" />
-                        ) : (
+                        {loadingEventId !== activeEvent.id && (
                           <Download className="h-2.5 w-2.5" aria-hidden="true" />
                         )}
                         <span>{t("sse.loadFull")}</span>
-                      </button>
+                      </Button>
                     )}
                     <span>{formatBytes(activeEvent.size_bytes)}</span>
                   </div>
@@ -274,7 +272,8 @@ export function WsMessagesTab({ flowId: explicitFlowId, events, isStreaming }: W
               <span>{t("ws.sendFrame")}</span>
             </Button>
           </div>
-          <textarea
+          <Textarea
+            technical
             rows={2}
             value={sendText}
             onChange={(e) => setSendText(e.target.value)}
@@ -287,8 +286,7 @@ export function WsMessagesTab({ flowId: explicitFlowId, events, isStreaming }: W
             placeholder={
               sendOpcode === "binary" ? t("ws.placeholderBinary") : t("ws.placeholderText")
             }
-            spellCheck={false}
-            className="w-full resize-none rounded-[6px] border border-field-border bg-field px-2.5 py-1.5 font-mono-code text-xs text-fg placeholder:text-fg-muted focus:border-accent focus:outline-none"
+            className="resize-none py-1.5"
           />
         </div>
       )}

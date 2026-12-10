@@ -232,7 +232,7 @@ export function SslRulesModal() {
                 <button
                   type="button"
                   onClick={() => void handleDeleteItem(isAllowlist ? "include" : "exclude", idx)}
-                  className="cursor-pointer rounded-[6px] p-1 text-fg-muted hover:bg-danger-soft hover:text-danger"
+                  className="cursor-pointer rounded-[var(--gp-radius-control)] p-1 text-fg-muted hover:bg-danger-soft hover:text-danger"
                   title={t("common.remove")}
                 >
                   <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
@@ -258,7 +258,7 @@ export function SslRulesModal() {
               {ephemeralSslRules.map((item) => (
                 <span
                   key={item.pattern}
-                  className="inline-flex items-center gap-1.5 rounded-[5px] border border-warning/30 bg-field px-2 py-0.5 font-mono-code text-[11px] text-fg"
+                  className="inline-flex items-center gap-1.5 rounded-[var(--gp-radius-badge)] border border-warning/30 bg-field px-2 py-0.5 font-mono-code text-[11px] text-fg"
                 >
                   <span>{item.pattern}</span>
                   <span className="text-[10px] text-warning">
@@ -279,7 +279,7 @@ export function SslRulesModal() {
               {excludeRules.map((r, idx) => (
                 <span
                   key={r.pattern}
-                  className="inline-flex items-center gap-1 rounded-[5px] border border-border bg-field px-2 py-0.5 font-mono-code text-[11px] text-fg-secondary"
+                  className="inline-flex items-center gap-1 rounded-[var(--gp-radius-badge)] border border-border bg-field px-2 py-0.5 font-mono-code text-[11px] text-fg-secondary"
                 >
                   <Lock className="h-2.5 w-2.5 text-fg-muted" aria-hidden="true" />
                   {r.pattern}

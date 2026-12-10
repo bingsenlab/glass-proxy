@@ -158,10 +158,10 @@ export function FlowInspector() {
   return (
     <div className="gp-inspector-container flex h-full flex-col bg-canvas overflow-hidden">
       {/* Inspector header */}
-      <div className="flex h-9.5 shrink-0 items-center justify-between gap-2 border-b border-border bg-surface px-3">
+      <div className="gp-inspector-header flex h-9.5 shrink-0 items-center justify-between gap-2 border-b border-border bg-surface px-3">
         <div className="flex min-w-0 items-center gap-2 font-mono-code text-xs">
           <span
-            className={`shrink-0 rounded border px-1.5 py-0.2 text-[10px] font-semibold ${methodBadgeClass(detail.method)}`}
+            className={`shrink-0 rounded-[var(--gp-radius-badge)] border px-1.5 py-0.2 text-[10px] font-semibold ${methodBadgeClass(detail.method)}`}
           >
             {detail.method}
           </span>
@@ -266,7 +266,7 @@ export function FlowInspector() {
             onClick={() => selectFlow(null)}
             aria-label={t("inspector.close")}
             title={t("inspector.close")}
-            className="flex h-6.5 w-6.5 cursor-pointer items-center justify-center rounded-[6px] text-fg-muted hover:bg-surface-hover hover:text-fg"
+            className="flex h-6.5 w-6.5 cursor-pointer items-center justify-center rounded-[var(--gp-radius-control)] text-fg-muted hover:bg-surface-hover hover:text-fg"
           >
             <X className="h-3.5 w-3.5" aria-hidden="true" />
           </button>

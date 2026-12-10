@@ -94,6 +94,10 @@ impl AdbProxyGuard {
         }
     }
 
+    pub fn mark_exiting(&self) {
+        self.exiting.store(true, Ordering::SeqCst);
+    }
+
     pub fn has_pending_restore(&self) -> bool {
         self.devices
             .lock()

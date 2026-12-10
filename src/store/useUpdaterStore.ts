@@ -83,6 +83,16 @@ interface UpdaterStoreState {
 
 let progressUnlisten: UnlistenFn | null = null;
 let initPromise: Promise<void> | null = null;
+let activeCheckSeq = 0;
+
+function isInstallLifecycleStatus(status: UpdaterStatus): boolean {
+  return (
+    status === "downloading" ||
+    status === "verifying" ||
+    status === "installing" ||
+    status === "restarting"
+  );
+}
 
 export function __resetUpdaterStoreInternalsForTest(): void {
   if (progressUnlisten) {
@@ -90,6 +100,7 @@ export function __resetUpdaterStoreInternalsForTest(): void {
     progressUnlisten = null;
   }
   initPromise = null;
+  activeCheckSeq = 0;
 }
 
 export const useUpdaterStore = create<UpdaterStoreState>((set, get) => ({
@@ -160,13 +171,7 @@ export const useUpdaterStore = create<UpdaterStoreState>((set, get) => ({
   checkForUpdates: async (opts = {}) => {
     const { silent = false, openModalIfAvailable = true } = opts;
     const currentStatus = get().status;
-    if (
-      currentStatus === "checking" ||
-      currentStatus === "downloading" ||
-      currentStatus === "verifying" ||
-      currentStatus === "installing" ||
-      currentStatus === "restarting"
-    ) {
+    if (currentStatus === "checking" || isInstallLifecycleStatus(currentStatus)) {
       return;
     }
 
@@ -177,6 +182,7 @@ export const useUpdaterStore = create<UpdaterStoreState>((set, get) => ({
       return;
     }
 
+    const reqSeq = ++activeCheckSeq;
     set({
       status: "checking",
       error: null,
@@ -185,6 +191,10 @@ export const useUpdaterStore = create<UpdaterStoreState>((set, get) => ({
 
     try {
       const res = await ipcCheckForUpdate();
+      // Discard stale check response if superseded or if an install has already started.
+      if (reqSeq !== activeCheckSeq || isInstallLifecycleStatus(get().status)) {
+        return;
+      }
       const now = Date.now();
 
       if (!res.configured) {
@@ -242,6 +252,9 @@ export const useUpdaterStore = create<UpdaterStoreState>((set, get) => ({
         }
       }
     } catch (err) {
+      if (reqSeq !== activeCheckSeq || isInstallLifecycleStatus(get().status)) {
+        return;
+      }
       const parsed = parseInvokeError(err);
       const msg = formatErrorDisplay(parsed);
       set({
@@ -257,18 +270,16 @@ export const useUpdaterStore = create<UpdaterStoreState>((set, get) => ({
 
   installUpdate: async () => {
     const state = get();
-    if (
-      state.status === "downloading" ||
-      state.status === "verifying" ||
-      state.status === "installing" ||
-      state.status === "restarting"
-    ) {
+    if (state.status === "checking" || isInstallLifecycleStatus(state.status)) {
       return;
     }
-    if (!state.updateInfo?.available) {
+    if (!state.updateInfo?.available || !state.updateInfo.version) {
       return;
     }
 
+    // Invalidate any previous check sequence so nothing can overwrite active install status.
+    activeCheckSeq += 1;
+    const expectedVersion = state.updateInfo.version;
     set({
       status: "downloading",
       error: null,
@@ -277,7 +288,7 @@ export const useUpdaterStore = create<UpdaterStoreState>((set, get) => ({
     });
 
     try {
-      await ipcDownloadAndInstallUpdate();
+      await ipcDownloadAndInstallUpdate(expectedVersion);
     } catch (err) {
       const parsed = parseInvokeError(err);
       const msg = formatErrorDisplay(parsed);

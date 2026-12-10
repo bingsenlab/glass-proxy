@@ -58,7 +58,7 @@ brew install --cask bingsenlab/tap/glass-proxy
 - **macOS（Intel）**：`GlassProxy_<version>_x64.dmg`
 - **Windows（x64）**：`.msi` 或 `.exe` 安装包 *（Windows 安装包当前暂未签名，若遇 SmartScreen 提示请点击「更多信息 → 仍要运行」）*。
 
-每个版本均附带 `SHA256SUMS.txt` 供校验安装包完整性。
+每个版本均附带 `SHA256SUMS.txt` 供校验安装包完整性。安装完成后，后续版本也可直接在应用内通过 **偏好设置 → 常规 → 版本与更新** 完成 Minisign 签名校验与一键升级。
 
 ---
 
@@ -84,7 +84,8 @@ brew install --cask bingsenlab/tap/glass-proxy
   - **Attach-First 人机协同联调**：`glassproxy` CLI 通过 `0600` / 当前用户 ACL 权限的 `runtime.json` 自动附着到运行中的桌面端；内置三级令牌（`off` / `read` / `debug`）、默认严格脱敏、纯内存临时 Mock 与单域名 SSL 覆盖，以及非幂等重放 `--allow-mutating` 护栏。
   - **无头模式与离线历史查询**：支持 `glassproxy daemon start`（可选 `--system-proxy` 接入五重防断网守护）以及 `--offline` 只读直查本地 SQLite + FTS5 历史会话。
   - **内置官方 SKILL**：支持 `glassproxy skill install` 离线安装（与本机 CLI 版本严格一致）或通过 `npx skills add bingsenlab/glass-proxy` 安装至 `~/.agents/skills`、Claude Code、Cursor、Codex 等 Coding Agent；后续升级可用 `glassproxy skill status` / `glassproxy skill update`（及 `glassproxy doctor` 漂移检测）无痛同步，同时保护本地自定义修改。
-- **原生桌面体验**：Frosted Grid 暖石墨磨砂美学、macOS 沉浸式标题栏、中英双语即时切换、浅/深/跟随系统三态零闪烁主题、高密度虚拟滚动列表以及 macOS 原生单色菜单栏托盘。
+- **应用内安全更新**：支持无打扰自动检查与手动检查更新，基于 Minisign 签名校验安装包（支持 macOS `arm64`/`x64` 与 Windows `x64`）；更新请求自动走已配置的上游代理或显式绕过本机代理避免自环死锁，并在重启安装前安全还原系统代理、ADB 代理与抓包引擎。
+- **原生桌面体验与多主题体系**：内置 **Frosted Grid（默认暖石墨磨砂）** 与 **Prism Glass（棱镜玻璃，悬浮毛玻璃岛屿 + 4 套背景与光谱氛围）** 两套主题，每套均支持「浅色 / 深色 / 跟随系统」零闪烁切换与语义化代码高亮；配备 macOS 沉浸式标题栏、中英双语即时切换、高密度虚拟滚动列表以及 macOS 原生单色菜单栏托盘。
 
 ---
 

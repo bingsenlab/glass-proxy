@@ -17,10 +17,10 @@ const VARIANT_CLASSES: Record<ButtonVariant, string> = {
     "border border-danger/30 bg-danger-soft text-danger font-medium hover:border-danger/55",
 };
 
-const SIZE_CLASSES: Record<ButtonSize, string> = {
-  xs: "min-h-[26px] px-2.5 text-[11px] gap-1.5 rounded-[6px]",
-  sm: "min-h-[28px] px-3 text-xs gap-1.5 rounded-[6px]",
-  md: "min-h-[32px] px-4 text-xs gap-1.5 rounded-[6px]",
+const SIZE_BASE: Record<ButtonSize, { minH: string; px: string; rest: string }> = {
+  xs: { minH: "min-h-[26px]", px: "px-2.5", rest: "text-[11px] gap-1.5 rounded-[var(--gp-radius-control)]" },
+  sm: { minH: "min-h-[28px]", px: "px-3", rest: "text-xs gap-1.5 rounded-[var(--gp-radius-control)]" },
+  md: { minH: "min-h-[32px]", px: "px-4", rest: "text-xs gap-1.5 rounded-[var(--gp-radius-control)]" },
 };
 
 export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
@@ -49,6 +49,9 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button
   ref,
 ) {
   const effectivelyDisabled = Boolean(disabled || loading || toolbarDisabled);
+  const sizeSpec = SIZE_BASE[size];
+  const hasMinH = /(?:^|\s)(?:[a-z0-9-]+:)?(?:min-h-|h-)/.test(className);
+  const hasPx = /(?:^|\s)(?:[a-z0-9-]+:)?(?:px-|p-)/.test(className);
 
   return (
     <button
@@ -64,7 +67,8 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button
         }
         onClick?.(e);
       }}
-      className={`inline-flex cursor-pointer items-center justify-center whitespace-nowrap font-medium transition-colors select-none disabled:cursor-not-allowed disabled:opacity-45 aria-disabled:cursor-not-allowed aria-disabled:opacity-45 ${VARIANT_CLASSES[variant]} ${SIZE_CLASSES[size]} ${className}`}
+      data-variant={variant}
+      className={`gp-btn inline-flex cursor-pointer items-center justify-center whitespace-nowrap font-medium transition-colors select-none disabled:cursor-not-allowed disabled:opacity-45 aria-disabled:cursor-not-allowed aria-disabled:opacity-45 ${VARIANT_CLASSES[variant]} ${hasMinH ? "" : sizeSpec.minH} ${hasPx ? "" : sizeSpec.px} ${sizeSpec.rest} ${className}`}
       {...rest}
     >
       {loading && <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" aria-hidden="true" />}

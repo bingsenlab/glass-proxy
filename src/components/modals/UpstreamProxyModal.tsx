@@ -150,9 +150,11 @@ export function UpstreamProxyModal() {
             </label>
             <div className="flex items-center gap-1">
               {PRESETS.map((p) => (
-                <button
+                <Button
                   key={p.url}
-                  type="button"
+                  variant="secondary"
+                  size="xs"
+                  pressed={urlInput === p.url && enabled}
                   onClick={() => {
                     testSeqRef.current += 1;
                     setTesting(false);
@@ -161,14 +163,10 @@ export function UpstreamProxyModal() {
                     setTestResult(null);
                     setTestError(null);
                   }}
-                  className={`cursor-pointer rounded-[5px] border px-2 py-0.5 text-[10px] font-mono-code transition-colors ${
-                    urlInput === p.url && enabled
-                      ? "border-border-strong bg-accent-soft text-fg font-medium"
-                      : "border-field-border bg-field text-fg-secondary hover:bg-surface-hover hover:text-fg"
-                  }`}
+                  className="min-h-0 px-2 py-0.5 text-[10px] font-mono-code"
                 >
                   {p.label}
-                </button>
+                </Button>
               ))}
             </div>
           </div>

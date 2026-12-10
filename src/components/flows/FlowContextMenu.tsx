@@ -15,6 +15,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { useT } from "@/i18n";
 import type { CodeExportLang } from "@/services/engineApi";
 import type { FlowSummary } from "@/types/flow";
@@ -110,13 +111,13 @@ export function FlowContextMenu({
   const allowWildcard = canUseWildcardForHost(flow.host);
   const wildcard = wildcardForHost(flow.host);
   const wildcardLabel = targetPort !== 443 ? `${wildcard}:${targetPort}` : wildcard;
-  const left = Math.min(x, window.innerWidth - 270);
-  const top = Math.min(y, window.innerHeight - 430);
+  const left = Math.max(8, Math.min(x, window.innerWidth - 270));
+  const top = Math.max(8, Math.min(y, window.innerHeight - 430));
 
-  return (
+  const menuNode = (
     <div
       ref={menuRef}
-      style={{ left, top: Math.max(8, top) }}
+      style={{ left, top }}
       className="gp-glass-floating fixed z-50 w-64 rounded-[12px] p-1.5 text-xs text-fg"
     >
       {flow.state === "paused" && (
@@ -361,4 +362,8 @@ export function FlowContextMenu({
       </button>
     </div>
   );
+
+  // Portal to `document.body` so viewport-based `position: fixed` coordinates are never offset
+  // or clipped by ancestors with `backdrop-filter` + `overflow: hidden` (e.g. Prism Glass panes).
+  return typeof document !== "undefined" ? createPortal(menuNode, document.body) : menuNode;
 }

@@ -175,6 +175,7 @@ export function FlowTable() {
 
   return (
     <div
+      data-empty={items.length === 0}
       className="gp-table-container flex h-full w-full flex-col bg-canvas overflow-hidden outline-none"
       tabIndex={0}
       onKeyDown={handleKeyDown}
@@ -182,7 +183,7 @@ export function FlowTable() {
       {items.length === 0 ? (
         <div className="flex flex-1 flex-col overflow-auto">
           {/* Header row stays visible and aligned */}
-          <div className="gp-flow-grid h-7 shrink-0 items-center border-b border-border bg-surface/95 px-2.5 text-[11px] font-medium text-fg-muted select-none">
+          <div className="gp-flow-grid gp-table-header h-7 shrink-0 items-center border-b border-border bg-surface/95 px-2.5 text-[11px] font-medium text-fg-muted select-none">
             <span>#</span>
             <span>{t("table.colMethod")}</span>
             <span>{t("table.colStatus")}</span>
@@ -196,14 +197,14 @@ export function FlowTable() {
           </div>
 
           {/* Frosted Grid Empty State: 10px hairline grid paper + frosted glass task panes */}
-          <div className="gp-grid-paper flex flex-1 flex-col items-center justify-center p-8 select-none">
+          <div className="gp-grid-paper gp-empty-stage flex flex-1 flex-col items-center justify-center p-8 select-none">
             {totalAll > 0 ? (
-              <div className="gp-glass-panel flex max-w-sm flex-col items-center gap-3 p-6 text-center">
-                <div className="flex h-10 w-10 items-center justify-center rounded-[10px] border border-border bg-field text-fg-muted">
+              <div className="gp-glass-panel gp-empty-card flex max-w-sm flex-col items-center gap-3 p-6 text-center">
+                <div className="gp-empty-icon flex h-10 w-10 items-center justify-center rounded-[10px] border border-border bg-field text-fg-muted">
                   <FilterX className="h-4.5 w-4.5" aria-hidden="true" />
                 </div>
                 <div className="space-y-1">
-                  <h2 className="text-[14px] font-medium text-fg">{t("table.emptyFilteredTitle")}</h2>
+                  <h2 className="gp-empty-title text-[14px] font-medium text-fg">{t("table.emptyFilteredTitle")}</h2>
                   <p className="text-xs text-fg-muted leading-relaxed">
                     {t("table.emptyFilteredSubtitle")}
                   </p>
@@ -215,10 +216,10 @@ export function FlowTable() {
             ) : (
               <div className="flex w-full max-w-[660px] flex-col items-center gap-6">
                 <div className="flex flex-col items-center gap-2 text-center">
-                  <div className="flex h-10 w-10 items-center justify-center rounded-[10px] border border-border bg-field text-fg shadow-[var(--gp-shadow-low)]">
+                  <div className="gp-empty-icon flex h-10 w-10 items-center justify-center rounded-[10px] border border-border bg-field text-fg shadow-[var(--gp-shadow-low)]">
                     <Radio className={`h-4.5 w-4.5 ${captureRunning ? "text-success animate-pulse" : ""}`} aria-hidden="true" />
                   </div>
-                  <h2 className="gp-paper-halo text-[16px] font-medium tracking-[-0.01em] text-fg">
+                  <h2 className="gp-paper-halo gp-empty-title text-[16px] font-medium tracking-[-0.01em] text-fg">
                     {t("table.emptyTitle")}
                   </h2>
                   <p className="gp-paper-halo max-w-md text-xs text-fg-muted leading-relaxed">
@@ -228,7 +229,7 @@ export function FlowTable() {
 
                 {/* Frosted Grid task panes separated by a 16px grid gap */}
                 <div className="grid w-full grid-cols-1 gap-4 sm:grid-cols-2">
-                  <div className="gp-glass-panel flex flex-col justify-between gap-4 p-5">
+                  <div className="gp-glass-panel gp-empty-card flex flex-col justify-between gap-4 p-5">
                     <div className="space-y-1.5">
                       <div className="flex items-center gap-2 text-[13px] font-medium text-fg">
                         {certTrusted ? (
@@ -271,7 +272,7 @@ export function FlowTable() {
                     </div>
                   </div>
 
-                  <div className="gp-glass-panel flex flex-col justify-between gap-4 p-5">
+                  <div className="gp-glass-panel gp-empty-card flex flex-col justify-between gap-4 p-5">
                     <div className="space-y-1.5">
                       <div className="flex items-center gap-2 text-[13px] font-medium text-fg">
                         <Globe
@@ -331,7 +332,7 @@ export function FlowTable() {
           className="relative flex-1 overflow-auto"
         >
           <div className="flex min-h-full w-full flex-col">
-            <div className="gp-flow-grid sticky top-0 z-10 h-7 shrink-0 items-center border-b border-border bg-surface/95 px-2.5 text-[11px] font-medium text-fg-muted select-none backdrop-blur-xs">
+            <div className="gp-flow-grid gp-table-header sticky top-0 z-10 h-7 shrink-0 items-center border-b border-border bg-surface/95 px-2.5 text-[11px] font-medium text-fg-muted select-none backdrop-blur-xs">
               <span>#</span>
               <span>{t("table.colMethod")}</span>
               <span>{t("table.colStatus")}</span>

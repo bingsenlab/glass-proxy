@@ -7,11 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-10
+
+### Added
+- **Multi-Theme System & `Prism Glass` Visual Theme**:
+  - Added theme preset registry (`src/styles/themes.ts`) supporting **Frosted Grid** (default warm-graphite studio aesthetic, preserved pixel-identically) and **Prism Glass** (full-window ambient backdrop, floating thick frosted-glass islands, pill controls, atmosphere-linked dialogs/popovers, neutral raised white-glass active states, and breathing spectrum recording indicator), each supporting independent `System` / `Light` / `Dark` modes with zero-FOUC bootstrap (`public/theme-init.js`).
+  - Added four curated **Prism Glass** Backdrop × Spectrum atmospheres (`Sage × Coral`, `Neutral × Aurora`, `Frost × Olive`, `Rose × Mint`), interactive visual theme/atmosphere previews in **Settings → Appearance**, semantic CSS-variable CodeMirror 6 syntax highlighting (`@lezer/highlight`), and `prefers-reduced-transparency` / `prefers-reduced-motion` / `forced-colors` accessibility fallbacks — strictly offline with zero external font or CDN requests.
+- **Unified UI Primitives Across Modals, Popovers & Inspector**:
+  - Migrated legacy hand-written buttons, inputs, selects, textareas, and badges across feature modals (`MobileConnectModal`, `RulesModal`, `BreakpointsModal`, `BreakpointEditorModal`, `ComposeModal`, `DiffModal`, `ProtoSchemasModal`, `DecryptHooksModal`, `SslRulesModal`, `LocalCaptureModal`, `UpstreamProxyModal`), toolbar popovers (`TopToolbar`, `SearchBar`), `FilterSidebar`, and Inspector tabs (`BodyViewer`, `HeadersTab`, `SseStreamTab`, `WsMessagesTab`) onto `@/components/ui` primitives so every theme preset stays visually consistent across the entire workbench.
+
+### Fixed
+- **In-App Updater & Proxy/Lock Hardening**:
+  - Guarded macOS in-app installation against unpackaged binaries (`UPDATER_UNPACKAGED_BINARY`), enforced verified OS proxy restoration before stopping the sidecar (`UPDATER_PROXY_RESTORE_FAILED`), preserved `AppInstanceLock` across recoverable macOS install failures, released the Windows instance lock cleanly in `on_before_exit` without hiding the desktop window on install error, and serialized update checks/installations against `expectedVersion` and concurrent proxy/engine commands.
+  - Hardened update downloads with live proxy re-resolution (`Proxy::custom_http_auth`), OS root CAs (`rustls-tls-native-roots`), connect/read timeouts, a 512 MiB payload cap, accurate `verifying` progress reporting, and `windows-x86_64-msi` target support alongside pure-Node Ed25519 + BLAKE2b-512 Minisign signature and `version:` verification in `scripts/render-updater-manifest.mjs`.
+- **Floating Context Menu & UI Primitive Cascade**:
+  - Portaled `FlowContextMenu` to `document.body` so ancestor `backdrop-filter` containing blocks never offset or clip right-click menus, aligned absent-`matchMedia` dark-mode fallback with `public/theme-init.js`, and guarded default width/height/padding utility classes in `Input`, `Select`, and `Button` against Tailwind v4 cascade overrides.
+
 ## [0.3.1] - 2026-12-10
 
 ### Added
 - **In-App Auto-Updater (Tauri v2 + Minisign)**:
-  - Added signed in-app update checks, release notes preview, live download progress, signature verification, and automatic installation/restart for macOS (`aarch64` / `x64`) and Windows (`x64` NSIS passive mode), while keeping WebView CSP strictly local.
+  - Added in-app update checks with Minisign-verified installers, release notes preview, live download progress, and automatic installation/restart for macOS (`aarch64` / `x64`) and Windows (`x64` NSIS passive mode), while keeping WebView CSP strictly local.
   - Added **Deadlock-Free Proxy Routing** for updater requests: automatically uses the configured `upstream_proxy` when present, or explicitly bypasses GlassProxy's own local System Proxy (`no_proxy`) to avoid self-interception loops during capture or network chaos.
   - Added **Crash-Safe Update Teardown**: downloads and verifies the Minisign signature before touching active capture, then restores OS System Proxy and managed Android ADB proxies, stops the Python sidecar, and explicitly releases `AppInstanceLock` prior to binary replacement and relaunch.
   - Added non-intrusive desktop update UX: delayed background check after startup (toggleable in **Settings → General → Software Updates**), manual check button, version/update pill in StatusBar, toolbar settings indicator dot, and `UpdateModal` with skip-this-version and official GitHub Releases fallback download.
