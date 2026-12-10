@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import ipaddress
+import socket
 import time
 import uuid
 from typing import Any, Callable
@@ -50,6 +53,42 @@ def _origin_tuple(url: str) -> tuple[str, str, int]:
     host = (p.hostname or "").lower()
     port = p.port or (443 if scheme == "https" else 80)
     return scheme, host, port
+
+
+def _is_loopback_or_unspecified_ip(raw_ip: str) -> bool:
+    cleaned = raw_ip.strip().strip("[]").split("%", 1)[0]
+    if not cleaned:
+        return False
+    try:
+        addr = ipaddress.ip_address(cleaned)
+    except ValueError:
+        try:
+            addr = ipaddress.IPv4Address(socket.inet_aton(cleaned))
+        except OSError:
+            return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return addr.is_loopback or addr.is_unspecified
+
+
+async def _assert_not_control_plane(host: str, port: int, control_port: int) -> None:
+    if control_port <= 0 or port != control_port:
+        return
+    low = host.strip().lower().strip("[]").rstrip(".")
+    if (
+        low in ("localhost", "localhost.localdomain", "0.0.0.0", "::")
+        or low.endswith(".localhost")
+        or _is_loopback_or_unspecified_ip(low)
+    ):
+        raise ValueError("Refusing to send request to GlassProxy's own control plane.")
+    try:
+        loop = asyncio.get_running_loop()
+        infos = await loop.getaddrinfo(low, port, type=socket.SOCK_STREAM)
+        for _family, _type, _proto, _canon, sockaddr in infos:
+            if sockaddr and _is_loopback_or_unspecified_ip(str(sockaddr[0])):
+                raise ValueError("Refusing to send request to GlassProxy's own control plane.")
+    except OSError:
+        pass
 
 
 def _parse_upstream_auth(auth_str: str | None) -> aiohttp.BasicAuth | None:
@@ -104,6 +143,7 @@ async def execute_composed_request(
     upstream_proxy: str | None = None,
     upstream_auth: str | None = None,
     tags: list[str] | None = None,
+    control_port: int = 0,
     get_active_session_id: Callable[[], str] | None = None,
 ) -> dict[str, Any]:
     """Send an HTTP/HTTPS request via aiohttp and record it cleanly in the active capture session."""
@@ -119,6 +159,7 @@ async def execute_composed_request(
     if not host:
         raise ValueError("URL must include a valid host")
     port = parsed.port or (443 if scheme == "https" else 80)
+    await _assert_not_control_plane(host, port, control_port)
     path = parsed.path or "/"
     if parsed.query:
         path = f"{path}?{parsed.query}"
@@ -253,6 +294,8 @@ async def execute_composed_request(
                         next_parsed = urlsplit(next_url)
                         if next_parsed.scheme.lower() not in ("http", "https") or not next_parsed.hostname:
                             raise ValueError(f"Unsupported redirect target URL: {next_url}")
+                        next_port = next_parsed.port or (443 if next_parsed.scheme.lower() == "https" else 80)
+                        await _assert_not_control_plane(next_parsed.hostname, next_port, control_port)
                         if _origin_tuple(next_url) != orig_origin:
                             cur_headers = [
                                 (k, v) for k, v in cur_headers if k.lower() not in _CROSS_ORIGIN_STRIP_HEADERS
@@ -386,6 +429,8 @@ async def repeat_existing_flow(
     ws_hub: WsHub,
     upstream_proxy: str | None = None,
     upstream_auth: str | None = None,
+    extra_tags: list[str] | None = None,
+    control_port: int = 0,
     get_active_session_id: Callable[[], str] | None = None,
 ) -> dict[str, Any]:
     """Repeat a previously captured flow verbatim through the composer."""
@@ -422,6 +467,7 @@ async def repeat_existing_flow(
         follow_redirects=False,
         upstream_proxy=upstream_proxy,
         upstream_auth=upstream_auth,
-        tags=["replay"],
+        tags=["replay", *(extra_tags or [])],
+        control_port=control_port,
         get_active_session_id=get_active_session_id,
     )

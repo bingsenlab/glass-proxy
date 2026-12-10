@@ -1,6 +1,7 @@
 import {
   FolderOpen,
   HardDrive,
+  KeyRound,
   Keyboard,
   Languages,
   Monitor,
@@ -9,6 +10,7 @@ import {
   Settings,
   Sliders,
   Sun,
+  Terminal,
 } from "lucide-react";
 import { useEffect, useId, useState } from "react";
 import {
@@ -32,6 +34,7 @@ import {
   type UiDensity,
   usePreferencesStore,
 } from "@/store/usePreferencesStore";
+import type { AgentAccessMode } from "@/types/ipc";
 import { formatBytes } from "@/utils/format";
 
 type SettingsTab = "general" | "appearance" | "capture" | "shortcuts";
@@ -57,6 +60,9 @@ export function SettingsModal() {
   const refreshAppSettings = useAppStore((s) => s.refreshAppSettings);
   const refreshSessions = useAppStore((s) => s.refreshSessions);
   const saveAppSettings = useAppStore((s) => s.saveAppSettings);
+  const updateAgentAccess = useAppStore((s) => s.updateAgentAccess);
+  const rotateCliToken = useAppStore((s) => s.rotateCliToken);
+  const installCliToPath = useAppStore((s) => s.installCliToPath);
   const pruneStorage = useAppStore((s) => s.pruneStorage);
   const showToast = useAppStore((s) => s.showToast);
 
@@ -78,6 +84,37 @@ export function SettingsModal() {
   const [streamLargeBodies, setStreamLargeBodies] = useState("5m");
   const [maxSessions, setMaxSessions] = useState("20");
   const [maxStorageMb, setMaxStorageMb] = useState("1024");
+  const [busyAgentAccess, setBusyAgentAccess] = useState(false);
+
+  const agentAccessMode: AgentAccessMode = appSettings?.agentAccessMode ?? "debug";
+  const allowCliUnredacted = appSettings?.allowCliUnredacted ?? true;
+
+  const handleSetAgentMode = async (mode: AgentAccessMode) => {
+    setBusyAgentAccess(true);
+    try {
+      await updateAgentAccess({ agentAccessMode: mode });
+    } finally {
+      setBusyAgentAccess(false);
+    }
+  };
+
+  const handleToggleAllowUnredacted = async (checked: boolean) => {
+    setBusyAgentAccess(true);
+    try {
+      await updateAgentAccess({ allowCliUnredacted: checked });
+    } finally {
+      setBusyAgentAccess(false);
+    }
+  };
+
+  const handleRotateCliToken = async () => {
+    setBusyAgentAccess(true);
+    try {
+      await rotateCliToken();
+    } finally {
+      setBusyAgentAccess(false);
+    }
+  };
 
   useEffect(() => {
     if (open) {
@@ -86,15 +123,32 @@ export function SettingsModal() {
     }
   }, [open, refreshAppSettings, refreshSessions]);
 
+  const backendProxyPort = appSettings?.proxyPort;
+  const backendListenLan = appSettings?.listenLan;
+  const backendCloseToTray = appSettings?.closeToTray;
+  const backendStreamLargeBodies = appSettings?.streamLargeBodies;
+  const backendMaxSessions = appSettings?.maxSessions;
+  const backendMaxStorageMb = appSettings?.maxStorageMb;
+
+  // Depend ONLY on backend capture/general primitives (not the full `appSettings` reference)
+  // so immediate-apply CLI/Agent access clicks never clobber unsaved edits in other tabs.
   useEffect(() => {
-    if (!appSettings) return;
-    setProxyPort(String(appSettings.proxyPort));
-    setListenLan(appSettings.listenLan);
-    setCloseToTray(appSettings.closeToTray);
-    setStreamLargeBodies(appSettings.streamLargeBodies);
-    setMaxSessions(String(appSettings.maxSessions));
-    setMaxStorageMb(String(appSettings.maxStorageMb));
-  }, [appSettings, open]);
+    if (backendProxyPort === undefined) return;
+    setProxyPort(String(backendProxyPort));
+    setListenLan(Boolean(backendListenLan));
+    setCloseToTray(Boolean(backendCloseToTray));
+    setStreamLargeBodies(backendStreamLargeBodies ?? "5m");
+    setMaxSessions(String(backendMaxSessions ?? 20));
+    setMaxStorageMb(String(backendMaxStorageMb ?? 1024));
+  }, [
+    open,
+    backendProxyPort,
+    backendListenLan,
+    backendCloseToTray,
+    backendStreamLargeBodies,
+    backendMaxSessions,
+    backendMaxStorageMb,
+  ]);
 
   const parsedPort = Number(proxyPort);
   const parsedMaxSessions = Number(maxSessions);
@@ -288,6 +342,77 @@ export function SettingsModal() {
                   onChange={setCloseToTray}
                   ariaLabel={t("settings.closeToTray")}
                 />
+              </div>
+            </div>
+
+            <div className="space-y-3.5 rounded-[10px] border border-border bg-surface-subtle p-4">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="space-y-0.5 max-w-md">
+                  <p className="flex items-center gap-1.5 text-xs font-medium text-fg">
+                    <Terminal className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
+                    <span>{t("settings.agentAccessTitle")}</span>
+                  </p>
+                  <p className="text-[11px] text-fg-muted">{t("settings.agentAccessHelp")}</p>
+                </div>
+                <div className="inline-flex rounded-[10px] border border-border bg-field p-0.5">
+                  {(
+                    [
+                      { value: "off", label: t("settings.agentModeOff") },
+                      { value: "read", label: t("settings.agentModeRead") },
+                      { value: "debug", label: t("settings.agentModeDebug") },
+                    ] as { value: AgentAccessMode; label: string }[]
+                  ).map((item) => (
+                    <Button
+                      key={item.value}
+                      variant={agentAccessMode === item.value ? "primary" : "ghost"}
+                      size="xs"
+                      disabled={busyAgentAccess}
+                      pressed={agentAccessMode === item.value}
+                      onClick={() => void handleSetAgentMode(item.value)}
+                    >
+                      {item.label}
+                    </Button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="h-px bg-border-subtle" />
+
+              <div className="flex items-start justify-between gap-4">
+                <div className="space-y-0.5">
+                  <p className="text-xs font-medium text-fg">
+                    {t("settings.allowCliUnredacted")}
+                  </p>
+                  <p className="text-[11px] text-fg-muted">
+                    {t("settings.allowCliUnredactedHelp")}
+                  </p>
+                </div>
+                <Switch
+                  checked={allowCliUnredacted}
+                  disabled={busyAgentAccess || agentAccessMode === "off"}
+                  onChange={(val) => void handleToggleAllowUnredacted(val)}
+                  ariaLabel={t("settings.allowCliUnredacted")}
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                <Button
+                  variant="secondary"
+                  size="xs"
+                  disabled={busyAgentAccess || agentAccessMode === "off"}
+                  onClick={() => void handleRotateCliToken()}
+                >
+                  <KeyRound className="h-3 w-3" aria-hidden="true" />
+                  <span>{t("settings.rotateCliToken")}</span>
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="xs"
+                  onClick={() => void installCliToPath()}
+                >
+                  <Terminal className="h-3 w-3" aria-hidden="true" />
+                  <span>{t("settings.installCli")}</span>
+                </Button>
               </div>
             </div>
           </div>

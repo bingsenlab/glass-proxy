@@ -293,6 +293,7 @@ class EngineRunner:
         self.wireguard_restore_state: str = "restoring" if config.wireguard_enabled else "idle"
         self._wg_user_touched: bool = False
         self._wg_restore_task: asyncio.Task[None] | None = None
+        self._ephemeral_prune_task: asyncio.Task[None] | None = None
         self.control_port: int = 0
         self.max_sessions: int = max(1, int(config.max_sessions))
         self.max_storage_mb: int = max(50, int(config.max_storage_mb))
@@ -304,7 +305,15 @@ class EngineRunner:
         self._session_lock = asyncio.Lock()
         self._cert_lock = asyncio.Lock()
         self.ssl_rules = SslRuleStore(config.ssl_rules_path)
-        self.rewrite_rules = RewriteRuleStore(config.rewrite_rules_path)
+        root_dir = config.data_dir.parent
+        self.rewrite_rules = RewriteRuleStore(
+            config.rewrite_rules_path,
+            protected_paths=[
+                config.certs_dir,
+                root_dir / "runtime.json",
+                root_dir / "settings.json",
+            ],
+        )
         self.breakpoints = BreakpointManager(config.breakpoints_path)
         self.proto_schemas = ProtoSchemaStore(config.proto_schemas_dir)
         self.decrypt_hooks = DecryptHookStore(config.hooks_path)
@@ -938,6 +947,7 @@ class EngineRunner:
         protocol: str | None = None,
         status_group: str | None = None,
         sanitize: bool = False,
+        reveal_headers: set[str] | None = None,
     ) -> tuple[dict[str, Any], int]:
         if self._writer is None or self._reader is None:
             raise RuntimeError("Engine storage is not initialized yet")
@@ -956,6 +966,7 @@ class EngineRunner:
             protocol=protocol,
             status_group=status_group,
             sanitize=sanitize,
+            reveal_headers=reveal_headers,
         )
 
     async def prune_storage(self) -> dict[str, Any]:
@@ -984,7 +995,12 @@ class EngineRunner:
             self.max_storage_mb = max_storage_mb
         return await self.prune_storage()
 
-    async def compose_request(self, payload: dict[str, Any]) -> dict[str, Any]:
+    async def compose_request(
+        self,
+        payload: dict[str, Any],
+        *,
+        extra_tags: list[str] | None = None,
+    ) -> dict[str, Any]:
         if self._writer is None or self._ws_hub is None:
             raise RuntimeError("Engine storage is not initialized yet")
         return await execute_composed_request(
@@ -1001,10 +1017,17 @@ class EngineRunner:
             timeout_s=float(payload.get("timeout_s", 30.0)),
             upstream_proxy=self.upstream_proxy,
             upstream_auth=self.config.upstream_auth,
+            tags=extra_tags,
+            control_port=self.control_port,
             get_active_session_id=lambda: self.session_id,
         )
 
-    async def repeat_flow(self, flow_id: str) -> dict[str, Any]:
+    async def repeat_flow(
+        self,
+        flow_id: str,
+        *,
+        extra_tags: list[str] | None = None,
+    ) -> dict[str, Any]:
         if self._reader is None or self._writer is None or self._ws_hub is None:
             raise RuntimeError("Engine storage is not initialized yet")
         return await repeat_existing_flow(
@@ -1015,6 +1038,8 @@ class EngineRunner:
             ws_hub=self._ws_hub,
             upstream_proxy=self.upstream_proxy,
             upstream_auth=self.config.upstream_auth,
+            extra_tags=extra_tags,
+            control_port=self.control_port,
             get_active_session_id=lambda: self.session_id,
         )
 
@@ -1168,6 +1193,8 @@ class EngineRunner:
 
         self._ws_hub = WsHub(
             session_token=self.config.session_token,
+            cli_token=self.config.cli_token,
+            agent_access_mode=self.config.agent_access_mode,
             get_state=lambda: {
                 "session_id": self.session_id,
                 "recording": self.recording,
@@ -1299,12 +1326,35 @@ class EngineRunner:
                     name="glass-wireguard-restore",
                 )
 
+            async def _ephemeral_prune_loop() -> None:
+                while not self._shutdown_requested.is_set():
+                    await asyncio.sleep(15.0)
+                    if self.rewrite_rules.prune_expired() and self._ws_hub is not None:
+                        await self._ws_hub.broadcast_immediate(
+                            {
+                                "type": "rewrite_rules.changed",
+                                "rewrite_rules": self.rewrite_rules.snapshot(),
+                            }
+                        )
+
+            self._ephemeral_prune_task = asyncio.create_task(
+                _ephemeral_prune_loop(),
+                name="glass-ephemeral-prune",
+            )
+
             try:
                 await master_task
             except asyncio.CancelledError:
                 if not self._shutdown_requested.is_set():
                     raise
         finally:
+            if self._ephemeral_prune_task is not None and not self._ephemeral_prune_task.done():
+                self._ephemeral_prune_task.cancel()
+                try:
+                    await self._ephemeral_prune_task
+                except asyncio.CancelledError:
+                    pass
+            self._ephemeral_prune_task = None
             if self._wg_restore_task is not None and not self._wg_restore_task.done():
                 self._wg_restore_task.cancel()
                 try:

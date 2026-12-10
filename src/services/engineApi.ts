@@ -190,6 +190,12 @@ export class EngineApiClient {
     });
   }
 
+  clearEphemeralSslRules(): Promise<{ cleared: number; ssl_rules: SslRulesConfig }> {
+    return this.request<{ cleared: number; ssl_rules: SslRulesConfig }>("/ssl-rules/ephemeral", {
+      method: "DELETE",
+    });
+  }
+
   listFlows(params: FlowsQueryParams = {}): Promise<FlowsPageResponse> {
     const qs = new URLSearchParams();
     if (params.sessionId) qs.set("session_id", params.sessionId);
@@ -423,6 +429,20 @@ export class EngineApiClient {
     return this.request<RewriteRulesConfig>("/rewrite-rules", {
       method: "PUT",
       body: JSON.stringify(config),
+    });
+  }
+
+  deleteEphemeralRewriteRule(
+    ruleId: string,
+  ): Promise<{ deleted: boolean; rule_id: string; rewrite_rules: RewriteRulesConfig }> {
+    return this.request(`/rewrite-rules/ephemeral/${encodeURIComponent(ruleId)}`, {
+      method: "DELETE",
+    });
+  }
+
+  clearEphemeralRewriteRules(): Promise<{ cleared: number; rewrite_rules: RewriteRulesConfig }> {
+    return this.request("/rewrite-rules/ephemeral", {
+      method: "DELETE",
     });
   }
 

@@ -20,16 +20,20 @@ import {
   importCaBundle as ipcImportCaBundle,
   importWireGuardKeys as ipcImportWireGuardKeys,
   installCaCert,
+  installCliToPath as ipcInstallCliToPath,
   isTauriRuntime,
   listAdbDevices as ipcListAdbDevices,
   restartEngine,
   revealCaCert,
+  rotateCliToken as ipcRotateCliToken,
   setWireGuardState as ipcSetWireGuardState,
   toggleSystemProxy,
+  updateAgentAccess as ipcUpdateAgentAccess,
   updateAppSettings as ipcUpdateAppSettings,
 } from "@/services/tauriBridge";
 import type {
   AdbDeviceList,
+  AgentAccessMode,
   AppSettings,
   BreakpointModifications,
   BreakpointsConfig,
@@ -136,8 +140,11 @@ interface AppStoreState {
   setCertPortal: (enabled: boolean, targetApi?: EngineApiClient | null) => Promise<number>;
   switchToLocalCaptureFromConflict: () => Promise<void>;
   updateSslRules: (config: SslRulesConfig) => Promise<boolean>;
+  clearEphemeralSslRules: () => Promise<void>;
   toggleSslDomain: (host: string, enable: boolean, wildcard?: boolean, port?: number) => Promise<void>;
   updateRewriteRules: (config: RewriteRulesConfig) => Promise<boolean>;
+  deleteEphemeralRewriteRule: (ruleId: string) => Promise<void>;
+  clearEphemeralRewriteRules: () => Promise<void>;
   updateBreakpoints: (config: { enabled: boolean; rules: BreakpointsConfig["rules"] }) => Promise<boolean>;
   addQuickBreakpoint: (opts: { urlPattern: string; name?: string; breakRequest?: boolean; breakResponse?: boolean }) => Promise<void>;
   resolvePausedBreakpoint: (
@@ -174,6 +181,9 @@ interface AppStoreState {
   updateStorageQuotas: (opts: { maxSessions?: number; maxStorageMb?: number }) => Promise<boolean>;
   refreshAppSettings: () => Promise<void>;
   saveAppSettings: (args: UpdateAppSettingsArgs) => Promise<boolean>;
+  updateAgentAccess: (args: { agentAccessMode?: AgentAccessMode; allowCliUnredacted?: boolean }) => Promise<boolean>;
+  rotateCliToken: () => Promise<boolean>;
+  installCliToPath: () => Promise<void>;
   toggleProxy: () => Promise<void>;
   installCert: () => Promise<void>;
   revealCert: () => Promise<void>;
@@ -1322,6 +1332,18 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       }
     },
 
+    clearEphemeralSslRules: async () => {
+      const { api } = get();
+      if (!api) return;
+      try {
+        const res = await api.clearEphemeralSslRules();
+        set({ sslRules: res.ssl_rules });
+        get().showToast("success", tr("toast.ephemeralSslCleared", { count: res.cleared }));
+      } catch (err) {
+        get().showToast("error", extractErrorMessage(err));
+      }
+    },
+
     toggleSslDomain: async (host, enable, wildcard = false, port) => {
       const { api } = get();
       if (!api) return;
@@ -1356,6 +1378,29 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       } catch (err) {
         get().showToast("error", extractErrorMessage(err));
         return false;
+      }
+    },
+
+    deleteEphemeralRewriteRule: async (ruleId) => {
+      const { api } = get();
+      if (!api) return;
+      try {
+        const res = await api.deleteEphemeralRewriteRule(ruleId);
+        set({ rewriteRules: res.rewrite_rules });
+      } catch (err) {
+        get().showToast("error", extractErrorMessage(err));
+      }
+    },
+
+    clearEphemeralRewriteRules: async () => {
+      const { api } = get();
+      if (!api) return;
+      try {
+        const res = await api.clearEphemeralRewriteRules();
+        set({ rewriteRules: res.rewrite_rules });
+        get().showToast("success", tr("toast.ephemeralMocksCleared", { count: res.cleared }));
+      } catch (err) {
+        get().showToast("error", extractErrorMessage(err));
       }
     },
 
@@ -1861,6 +1906,51 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         set({ busyEngine: false });
         get().showToast("error", extractErrorMessage(err));
         return false;
+      }
+    },
+
+    updateAgentAccess: async (args) => {
+      if (!isTauriRuntime()) return false;
+      const seq = ++appSettingsSeq;
+      try {
+        const res = await ipcUpdateAgentAccess(args);
+        if (seq === appSettingsSeq) {
+          set({ appSettings: res.settings });
+        }
+        get().showToast(
+          "success",
+          tr("toast.agentAccessUpdated", { mode: res.result.agentAccessMode }),
+        );
+        return true;
+      } catch (err) {
+        get().showToast("error", extractErrorMessage(err));
+        return false;
+      }
+    },
+
+    rotateCliToken: async () => {
+      if (!isTauriRuntime()) return false;
+      const seq = ++appSettingsSeq;
+      try {
+        const res = await ipcRotateCliToken();
+        if (seq === appSettingsSeq) {
+          set({ appSettings: res.settings });
+        }
+        get().showToast("success", tr("toast.cliTokenRotated"));
+        return true;
+      } catch (err) {
+        get().showToast("error", extractErrorMessage(err));
+        return false;
+      }
+    },
+
+    installCliToPath: async () => {
+      if (!isTauriRuntime()) return;
+      try {
+        const res = await ipcInstallCliToPath();
+        get().showToast(res.installed ? "success" : "info", res.message);
+      } catch (err) {
+        get().showToast("error", extractErrorMessage(err));
       }
     },
 

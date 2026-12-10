@@ -90,6 +90,8 @@ export function RulesModal() {
 
   const rewriteRules = useAppStore((s) => s.rewriteRules);
   const updateRewriteRules = useAppStore((s) => s.updateRewriteRules);
+  const deleteEphemeralRewriteRule = useAppStore((s) => s.deleteEphemeralRewriteRule);
+  const clearEphemeralRewriteRules = useAppStore((s) => s.clearEphemeralRewriteRules);
 
   const [tab, setTab] = useState<"local" | "remote">("local");
   const [localEnabled, setLocalEnabled] = useState(true);
@@ -100,17 +102,28 @@ export function RulesModal() {
   const [headersDrafts, setHeadersDrafts] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
 
+  // Persisted draft state is completely decoupled from live in-memory ephemeral rules
+  // so WS updates or TTL expirations never overwrite unsaved user edits.
+  const ephemeralLocal = (rewriteRules?.map_local_rules ?? []).filter((r) => r.ephemeral);
+  const ephemeralRemote = (rewriteRules?.map_remote_rules ?? []).filter((r) => r.ephemeral);
+  const visibleLocalRules = [...ephemeralLocal, ...localRules];
+  const visibleRemoteRules = [...ephemeralRemote, ...remoteRules];
+
   useEffect(() => {
     if (!open) return;
-    const baseLocal = (rewriteRules?.map_local_rules ?? []).map((r) => ({
-      ...r,
-      methods: [...r.methods],
-      headers: r.headers.map(([k, v]) => [k, v] as [string, string]),
-    }));
-    const baseRemote = (rewriteRules?.map_remote_rules ?? []).map((r) => ({
-      ...r,
-      methods: [...r.methods],
-    }));
+    const baseLocal = (rewriteRules?.map_local_rules ?? [])
+      .filter((r) => !r.ephemeral)
+      .map((r) => ({
+        ...r,
+        methods: [...r.methods],
+        headers: r.headers.map(([k, v]) => [k, v] as [string, string]),
+      }));
+    const baseRemote = (rewriteRules?.map_remote_rules ?? [])
+      .filter((r) => !r.ephemeral)
+      .map((r) => ({
+        ...r,
+        methods: [...r.methods],
+      }));
     const initialDrafts: Record<string, string> = {};
     for (const r of baseLocal) {
       initialDrafts[r.id] = headersToText(r.headers);
@@ -138,27 +151,35 @@ export function RulesModal() {
       setLocalRules(baseLocal);
       setRemoteRules(baseRemote);
       setHeadersDrafts(initialDrafts);
-      if (tab === "local") {
-        setSelectedId(baseLocal[0]?.id ?? null);
-      } else {
-        setSelectedId(baseRemote[0]?.id ?? null);
-      }
+      const firstLocal =
+        (rewriteRules?.map_local_rules ?? []).find((r) => r.ephemeral)?.id ??
+        baseLocal[0]?.id ??
+        null;
+      const firstRemote =
+        (rewriteRules?.map_remote_rules ?? []).find((r) => r.ephemeral)?.id ??
+        baseRemote[0]?.id ??
+        null;
+      setSelectedId(tab === "local" ? firstLocal : firstRemote);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, prefill]);
 
-  const selectedLocal = tab === "local" ? localRules.find((r) => r.id === selectedId) ?? null : null;
-  const selectedRemote = tab === "remote" ? remoteRules.find((r) => r.id === selectedId) ?? null : null;
+  const selectedLocal =
+    tab === "local" ? visibleLocalRules.find((r) => r.id === selectedId) ?? null : null;
+  const selectedRemote =
+    tab === "remote" ? visibleRemoteRules.find((r) => r.id === selectedId) ?? null : null;
   const currentHeadersDraft = selectedLocal
-    ? (headersDrafts[selectedLocal.id] ?? headersToText(selectedLocal.headers))
+    ? selectedLocal.ephemeral
+      ? headersToText(selectedLocal.headers)
+      : (headersDrafts[selectedLocal.id] ?? headersToText(selectedLocal.headers))
     : "";
 
   const switchTab = (next: "local" | "remote") => {
     setTab(next);
     if (next === "local") {
-      setSelectedId(localRules[0]?.id ?? null);
+      setSelectedId(visibleLocalRules[0]?.id ?? null);
     } else {
-      setSelectedId(remoteRules[0]?.id ?? null);
+      setSelectedId(visibleRemoteRules[0]?.id ?? null);
     }
   };
 
@@ -191,7 +212,22 @@ export function RulesModal() {
     }
   };
 
+  const ephemeralCount = ephemeralLocal.length + ephemeralRemote.length;
+
   const handleDeleteRule = (id: string) => {
+    const isEphLocal = ephemeralLocal.some((r) => r.id === id);
+    const isEphRemote = ephemeralRemote.some((r) => r.id === id);
+    if (isEphLocal || isEphRemote) {
+      void deleteEphemeralRewriteRule(id);
+      if (selectedId === id) {
+        const fallback =
+          tab === "local"
+            ? visibleLocalRules.find((r) => r.id !== id)?.id ?? null
+            : visibleRemoteRules.find((r) => r.id !== id)?.id ?? null;
+        setSelectedId(fallback);
+      }
+      return;
+    }
     if (tab === "local") {
       const next = localRules.filter((r) => r.id !== id);
       setLocalRules(next);
@@ -201,13 +237,13 @@ export function RulesModal() {
         return copy;
       });
       if (selectedId === id) {
-        setSelectedId(next[0]?.id ?? null);
+        setSelectedId(ephemeralLocal[0]?.id ?? next[0]?.id ?? null);
       }
     } else {
       const next = remoteRules.filter((r) => r.id !== id);
       setRemoteRules(next);
       if (selectedId === id) {
-        setSelectedId(next[0]?.id ?? null);
+        setSelectedId(ephemeralRemote[0]?.id ?? next[0]?.id ?? null);
       }
     }
   };
@@ -247,12 +283,12 @@ export function RulesModal() {
             items={[
               {
                 id: "local",
-                label: `Map Local (${localRules.filter((r) => r.enabled).length})`,
+                label: `Map Local (${visibleLocalRules.filter((r) => r.enabled).length})`,
                 icon: <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />,
               },
               {
                 id: "remote",
-                label: `Map Remote (${remoteRules.filter((r) => r.enabled).length})`,
+                label: `Map Remote (${visibleRemoteRules.filter((r) => r.enabled).length})`,
                 icon: <ArrowRightLeft className="h-3.5 w-3.5" aria-hidden="true" />,
               },
             ]}
@@ -287,6 +323,18 @@ export function RulesModal() {
       }
     >
       <div className="flex flex-1 min-h-0 flex-col overflow-hidden">
+        {ephemeralCount > 0 && (
+          <div className="flex items-center justify-between gap-3 border-b border-warning/25 bg-warning-soft/60 px-4 py-2 text-[11px] text-warning">
+            <span>{t("rules.ephemeralBanner", { count: ephemeralCount })}</span>
+            <Button
+              variant="secondary"
+              size="xs"
+              onClick={() => void clearEphemeralRewriteRules()}
+            >
+              {t("rules.clearEphemeral")}
+            </Button>
+          </div>
+        )}
 
         {/* Body split: list + editor */}
         <TabPanel
@@ -313,12 +361,12 @@ export function RulesModal() {
 
             <div className="flex-1 overflow-y-auto divide-y divide-border-subtle">
               {tab === "local" ? (
-                localRules.length === 0 ? (
+                visibleLocalRules.length === 0 ? (
                   <div className="p-5 text-center text-[11px] text-fg-muted">
                     {t("rules.emptyLocal")}
                   </div>
                 ) : (
-                  localRules.map((rule) => (
+                  visibleLocalRules.map((rule) => (
                     <div
                       key={rule.id}
                       onClick={() => selectLocal(rule)}
@@ -332,16 +380,24 @@ export function RulesModal() {
                         <input
                           type="checkbox"
                           checked={rule.enabled}
+                          disabled={Boolean(rule.ephemeral)}
                           onClick={(e) => e.stopPropagation()}
-                          onChange={(e) => patchLocal(rule.id, { enabled: e.target.checked })}
-                          className="mt-0.5 h-3.5 w-3.5 accent-accent"
+                          onChange={(e) => {
+                            if (!rule.ephemeral) patchLocal(rule.id, { enabled: e.target.checked });
+                          }}
+                          className="mt-0.5 h-3.5 w-3.5 accent-accent disabled:opacity-50"
                         />
                         <div className="min-w-0">
                           <div className="truncate font-medium">{rule.name}</div>
                           <div className="truncate font-mono-code text-[10px] text-fg-muted">
                             {rule.url_pattern}
                           </div>
-                          <div className="mt-1 flex items-center gap-1 text-[10px] font-mono-code">
+                          <div className="mt-1 flex flex-wrap items-center gap-1 text-[10px] font-mono-code">
+                            {rule.ephemeral && (
+                              <span className="rounded-[4px] bg-warning-soft px-1.5 py-0.5 text-warning">
+                                {t("rules.ephemeralBadge")}
+                              </span>
+                            )}
                             <span className="rounded-[4px] bg-success-soft px-1.5 py-0.5 text-success">
                               {rule.status_code}
                             </span>
@@ -366,12 +422,12 @@ export function RulesModal() {
                     </div>
                   ))
                 )
-              ) : remoteRules.length === 0 ? (
+              ) : visibleRemoteRules.length === 0 ? (
                 <div className="p-5 text-center text-[11px] text-fg-muted">
                   {t("rules.emptyRemote")}
                 </div>
               ) : (
-                remoteRules.map((rule) => (
+                visibleRemoteRules.map((rule) => (
                   <div
                     key={rule.id}
                     onClick={() => setSelectedId(rule.id)}
@@ -385,9 +441,12 @@ export function RulesModal() {
                       <input
                         type="checkbox"
                         checked={rule.enabled}
+                        disabled={Boolean(rule.ephemeral)}
                         onClick={(e) => e.stopPropagation()}
-                        onChange={(e) => patchRemote(rule.id, { enabled: e.target.checked })}
-                        className="mt-0.5 h-3.5 w-3.5 accent-accent"
+                        onChange={(e) => {
+                          if (!rule.ephemeral) patchRemote(rule.id, { enabled: e.target.checked });
+                        }}
+                        className="mt-0.5 h-3.5 w-3.5 accent-accent disabled:opacity-50"
                       />
                       <div className="min-w-0">
                         <div className="truncate font-medium">{rule.name}</div>
@@ -397,6 +456,13 @@ export function RulesModal() {
                         <div className="truncate font-mono-code text-[10px] text-cyan">
                           → {rule.target_url}
                         </div>
+                        {rule.ephemeral && (
+                          <div className="mt-1 flex items-center gap-1 text-[10px] font-mono-code">
+                            <span className="rounded-[4px] bg-warning-soft px-1.5 py-0.5 text-warning">
+                              {t("rules.ephemeralBadge")}
+                            </span>
+                          </div>
+                        )}
                       </div>
                     </div>
                     <button
@@ -418,7 +484,10 @@ export function RulesModal() {
           {/* Right editor pane */}
           <div className="flex flex-1 flex-col min-w-0 overflow-y-auto p-5 text-xs">
             {tab === "local" && selectedLocal ? (
-              <div className="flex flex-1 flex-col gap-3.5">
+              <fieldset
+                disabled={Boolean(selectedLocal.ephemeral)}
+                className="flex flex-1 flex-col gap-3.5 min-w-0 disabled:opacity-80"
+              >
                 <div className="grid grid-cols-2 gap-3">
                   <div>
                     <label className="mb-1 block text-[11px] font-medium text-fg-muted">
@@ -586,15 +655,22 @@ export function RulesModal() {
                       <CodeEditorView
                         value={selectedLocal.body_text}
                         language={langFromContentType(selectedLocal.content_type)}
-                        readOnly={false}
-                        onChange={(val) => patchLocal(selectedLocal.id, { body_text: val })}
+                        readOnly={Boolean(selectedLocal.ephemeral)}
+                        onChange={(val) => {
+                          if (!selectedLocal.ephemeral) {
+                            patchLocal(selectedLocal.id, { body_text: val });
+                          }
+                        }}
                       />
                     </div>
                   </div>
                 )}
-              </div>
+              </fieldset>
             ) : tab === "remote" && selectedRemote ? (
-              <div className="space-y-4">
+              <fieldset
+                disabled={Boolean(selectedRemote.ephemeral)}
+                className="space-y-4 min-w-0 disabled:opacity-80"
+              >
                 <div className="grid grid-cols-2 gap-3">
                   <div>
                     <label className="mb-1 block text-[11px] font-medium text-fg-muted">
@@ -709,7 +785,7 @@ export function RulesModal() {
                     <span>{t("rules.preserveHostLabel")}</span>
                   </label>
                 </div>
-              </div>
+              </fieldset>
             ) : (
               <div className="flex h-full items-center justify-center text-fg-muted">
                 {tab === "local" ? t("rules.emptyEditorLocal") : t("rules.emptyEditorRemote")}

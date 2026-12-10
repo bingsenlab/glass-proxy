@@ -8,6 +8,91 @@ use url::Url;
 
 use crate::error::AppError;
 
+pub const APP_IDENTIFIER: &str = "com.bingsenlab.glassproxy";
+
+/// Resolve the default platform application data root matching Tauri's `app_data_dir()`
+/// (`com.bingsenlab.glassproxy`), with optional `GLASSPROXY_DATA_DIR` override.
+pub fn default_app_root() -> PathBuf {
+    if let Ok(override_dir) = std::env::var("GLASSPROXY_DATA_DIR") {
+        let trimmed = override_dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            let trimmed = home.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed)
+                    .join("Library")
+                    .join("Application Support")
+                    .join(APP_IDENTIFIER);
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            let trimmed = appdata.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join(APP_IDENTIFIER);
+            }
+        }
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            let trimmed = profile.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed)
+                    .join("AppData")
+                    .join("Roaming")
+                    .join(APP_IDENTIFIER);
+            }
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+            let trimmed = xdg.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join(APP_IDENTIFIER);
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            let trimmed = home.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed)
+                    .join(".local")
+                    .join("share")
+                    .join(APP_IDENTIFIER);
+            }
+        }
+    }
+
+    std::env::temp_dir().join("glass-proxy")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentAccessMode {
+    Off,
+    Read,
+    #[default]
+    Debug,
+}
+
+impl AgentAccessMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Read => "read",
+            Self::Debug => "debug",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AppPaths {
     pub root_dir: PathBuf,
@@ -16,25 +101,39 @@ pub struct AppPaths {
     pub proxy_guard_state_path: PathBuf,
     pub adb_guard_state_path: PathBuf,
     pub settings_path: PathBuf,
+    pub runtime_path: PathBuf,
 }
 
 impl AppPaths {
-    pub fn from_root(root_dir: PathBuf) -> Result<Self, AppError> {
+    /// Construct standard `AppPaths` without creating directories on disk (for read-only CLI commands).
+    pub fn from_root_readonly(root_dir: PathBuf) -> Self {
         let data_dir = root_dir.join("data");
         let certs_dir = root_dir.join("certs");
         let proxy_guard_state_path = root_dir.join("proxy_guard_state.json");
         let adb_guard_state_path = root_dir.join("adb_guard_state.json");
         let settings_path = root_dir.join("settings.json");
-        fs::create_dir_all(&data_dir)?;
-        fs::create_dir_all(&certs_dir)?;
-        Ok(Self {
+        let runtime_path = root_dir.join("runtime.json");
+        Self {
             root_dir,
             data_dir,
             certs_dir,
             proxy_guard_state_path,
             adb_guard_state_path,
             settings_path,
-        })
+            runtime_path,
+        }
+    }
+
+    pub fn ensure_dirs(&self) -> Result<(), AppError> {
+        fs::create_dir_all(&self.data_dir)?;
+        fs::create_dir_all(&self.certs_dir)?;
+        Ok(())
+    }
+
+    pub fn from_root(root_dir: PathBuf) -> Result<Self, AppError> {
+        let paths = Self::from_root_readonly(root_dir);
+        paths.ensure_dirs()?;
+        Ok(paths)
     }
 
     pub fn ca_cert_pem_path(&self) -> PathBuf {
@@ -58,8 +157,12 @@ fn default_wireguard_port() -> u16 {
     51820
 }
 
+fn default_allow_cli_unredacted() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct EngineLaunchOptions {
     pub proxy_port: u16,
     pub listen_lan: bool,
@@ -81,6 +184,10 @@ pub struct EngineLaunchOptions {
     pub wireguard_port: u16,
     #[serde(default)]
     pub adb_auto_reverse: bool,
+    #[serde(default)]
+    pub agent_access_mode: AgentAccessMode,
+    #[serde(default = "default_allow_cli_unredacted")]
+    pub allow_cli_unredacted: bool,
 }
 
 impl Default for EngineLaunchOptions {
@@ -98,6 +205,8 @@ impl Default for EngineLaunchOptions {
             wireguard_enabled: false,
             wireguard_port: default_wireguard_port(),
             adb_auto_reverse: false,
+            agent_access_mode: AgentAccessMode::Debug,
+            allow_cli_unredacted: default_allow_cli_unredacted(),
         }
     }
 }
@@ -252,17 +361,17 @@ pub fn resolve_dev_engine_dir() -> Option<PathBuf> {
     }
 
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    if let Some(workspace_root) = manifest_dir.parent() {
-        let candidate = workspace_root.join("engine");
-        if candidate.exists() {
+    for ancestor in manifest_dir.ancestors().take(4) {
+        let candidate = ancestor.join("engine");
+        if candidate.join("pyproject.toml").exists() {
             return Some(candidate);
         }
     }
 
     if let Ok(cwd) = std::env::current_dir() {
-        for base in [cwd.as_path(), cwd.parent().unwrap_or(cwd.as_path())] {
+        for base in cwd.ancestors().take(4) {
             let candidate = base.join("engine");
-            if candidate.exists() {
+            if candidate.join("pyproject.toml").exists() {
                 return Some(candidate);
             }
         }
@@ -299,5 +408,19 @@ mod tests {
         assert_eq!(normalize_upstream_proxy(Some("   "), 8888).unwrap(), None);
         assert!(normalize_upstream_proxy(Some("socks5://127.0.0.1:6153"), 8888).is_err());
         assert!(normalize_upstream_proxy(Some("http://127.0.0.1:8888"), 8888).is_err());
+    }
+
+    #[test]
+    fn resolves_workspace_dev_engine_dir() {
+        let dir = resolve_dev_engine_dir().expect("dev engine dir should be resolved from workspace");
+        assert!(dir.join("pyproject.toml").exists());
+    }
+
+    #[test]
+    fn legacy_settings_json_defaults_agent_access_to_debug_and_unredacted_allowed() {
+        let legacy = r#"{"proxyPort":8888,"listenLan":false,"streamLargeBodies":"5m","blobThresholdBytes":262144}"#;
+        let parsed: EngineLaunchOptions = serde_json::from_str(legacy).expect("valid legacy json");
+        assert_eq!(parsed.agent_access_mode, AgentAccessMode::Debug);
+        assert!(parsed.allow_cli_unredacted);
     }
 }

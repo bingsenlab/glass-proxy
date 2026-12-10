@@ -7,6 +7,7 @@ import json
 import shlex
 from typing import Any
 
+from .redaction import redact_body_text, redact_header_value, redact_url
 from .storage.reader import StorageReader
 
 SUPPORTED_CODE_LANGUAGES = (
@@ -225,14 +226,21 @@ def _export_httpie(method: str, url: str, headers: list[tuple[str, str]], body: 
     return cmd
 
 
-def export_flow_code(reader: StorageReader, flow_id: str, lang: str) -> str | None:
+def export_flow_code(
+    reader: StorageReader,
+    flow_id: str,
+    lang: str,
+    *,
+    sanitize: bool = False,
+    reveal_headers: set[str] | None = None,
+) -> str | None:
     normalized = lang.strip().lower()
     if normalized not in SUPPORTED_CODE_LANGUAGES:
         raise ValueError(
             f"Unsupported export language '{lang}'. Supported: {', '.join(SUPPORTED_CODE_LANGUAGES)}."
         )
     if normalized == "curl":
-        return reader.export_curl(flow_id)
+        return reader.export_curl(flow_id, sanitize=sanitize, reveal_headers=reveal_headers)
 
     detail = reader.get_flow_detail(flow_id)
     if detail is None:
@@ -248,9 +256,16 @@ def export_flow_code(reader: StorageReader, flow_id: str, lang: str) -> str | No
     body_bytes = raw_body["data"] if raw_body else b""
     is_binary = bool(raw_body["is_binary"]) if raw_body else False
     ct = (raw_body.get("content_type") if raw_body else None) or detail.get("req_content_type")
-    headers = _filtered_headers(detail.get("req_headers", []))
+    if sanitize and body_bytes and not is_binary:
+        redacted_text = redact_body_text(body_bytes.decode("utf-8", errors="replace"), ct)
+        body_bytes = redacted_text.encode("utf-8")
+    revealed = {h.strip().lower() for h in reveal_headers} if reveal_headers else None
+    headers = [
+        (k, redact_header_value(k, v, reveal_headers=revealed) if sanitize else v)
+        for k, v in _filtered_headers(detail.get("req_headers", []))
+    ]
     method = str(detail.get("method") or "GET")
-    url = str(detail.get("url") or "")
+    url = redact_url(str(detail.get("url") or "")) if sanitize else str(detail.get("url") or "")
 
     if normalized == "fetch":
         return _export_fetch(method, url, headers, body_bytes, is_binary, ct)

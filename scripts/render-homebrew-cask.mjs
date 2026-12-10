@@ -42,6 +42,7 @@ function renderCask({ version, arm64Sha, x64Sha }) {
   depends_on macos: ">= :monterey"
 
   app "GlassProxy.app"
+  binary "#{appdir}/GlassProxy.app/Contents/MacOS/glassproxy"
 
   zap trash: [
     "~/Library/Application Support/com.bingsenlab.glassproxy",

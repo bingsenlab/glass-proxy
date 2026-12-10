@@ -15,6 +15,13 @@ pub enum AppError {
     #[error("Engine startup error ({code}): {message}")]
     Engine { code: String, message: String },
 
+    #[error("{message}")]
+    Coded {
+        code: String,
+        message: String,
+        hint: Option<String>,
+    },
+
     #[error("System proxy error: {0}")]
     Proxy(String),
 
@@ -35,6 +42,8 @@ pub enum AppError {
 struct SerializedError {
     code: String,
     message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hint: Option<String>,
 }
 
 impl AppError {
@@ -42,6 +51,18 @@ impl AppError {
         Self::Engine {
             code: code.into(),
             message: message.into(),
+        }
+    }
+
+    pub fn coded(
+        code: impl Into<String>,
+        message: impl Into<String>,
+        hint: Option<String>,
+    ) -> Self {
+        Self::Coded {
+            code: code.into(),
+            message: message.into(),
+            hint,
         }
     }
 
@@ -58,11 +79,19 @@ impl AppError {
             Self::Serde(_) => "SERDE_ERROR",
             Self::Http(_) => "HTTP_ERROR",
             Self::Engine { code, .. } => code.as_str(),
+            Self::Coded { code, .. } => code.as_str(),
             Self::Proxy(_) => "PROXY_ERROR",
             Self::Cert(_) => "CERT_ERROR",
             Self::CertCoded { code, .. } => code.as_str(),
             Self::Platform(_) => "PLATFORM_ERROR",
             Self::Config(_) => "CONFIG_ERROR",
+        }
+    }
+
+    pub fn hint(&self) -> Option<&str> {
+        match self {
+            Self::Coded { hint, .. } => hint.as_deref(),
+            _ => None,
         }
     }
 }
@@ -75,6 +104,7 @@ impl Serialize for AppError {
         SerializedError {
             code: self.code().to_string(),
             message: self.to_string(),
+            hint: self.hint().map(str::to_string),
         }
         .serialize(serializer)
     }

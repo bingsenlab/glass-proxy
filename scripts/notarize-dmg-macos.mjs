@@ -54,9 +54,21 @@ function main() {
   const version = tauriConf.version;
   const productName = tauriConf.productName || "GlassProxy";
 
-  const targetBase = targetTriple
-    ? path.join(rootDir, "src-tauri", "target", targetTriple, "release", "bundle")
-    : path.join(rootDir, "src-tauri", "target", "release", "bundle");
+  const candidateTargetRoots = [
+    path.join(rootDir, "target"),
+    path.join(rootDir, "src-tauri", "target"),
+  ];
+  const targetBase =
+    candidateTargetRoots
+      .map((root) =>
+        targetTriple
+          ? path.join(root, targetTriple, "release", "bundle")
+          : path.join(root, "release", "bundle"),
+      )
+      .find((dir) => fs.existsSync(path.join(dir, "dmg"))) ||
+    (targetTriple
+      ? path.join(rootDir, "target", targetTriple, "release", "bundle")
+      : path.join(rootDir, "target", "release", "bundle"));
   const dmgDir = path.join(targetBase, "dmg");
   const appPath = path.join(targetBase, "macos", `${productName}.app`);
 

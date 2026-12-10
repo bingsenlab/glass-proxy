@@ -3,7 +3,7 @@
  * Verify that GlassProxy version numbers stay strictly synchronized across:
  *   - package.json
  *   - src-tauri/tauri.conf.json
- *   - src-tauri/Cargo.toml
+ *   - Cargo.toml ([workspace.package]) & member crates inheriting `version.workspace = true`
  *   - engine/pyproject.toml
  * Optionally validates against a release tag via `--tag vX.Y.Z`.
  */
@@ -38,6 +38,9 @@ function readTomlSectionVersion(filePath, sectionName) {
       if (m) {
         return m[1];
       }
+      if (/^version\.workspace\s*=\s*true\b/.test(trimmed)) {
+        return "__WORKSPACE__";
+      }
     }
   }
   throw new Error(`Could not find version under [${sectionName}] in ${filePath}`);
@@ -50,21 +53,31 @@ function main() {
   const tauriVersion = JSON.parse(
     fs.readFileSync(path.join(rootDir, "src-tauri", "tauri.conf.json"), "utf8"),
   ).version;
-  const cargoVersion = readTomlSectionVersion(
-    path.join(rootDir, "src-tauri", "Cargo.toml"),
-    "package",
+  const workspaceCargoVersion = readTomlSectionVersion(
+    path.join(rootDir, "Cargo.toml"),
+    "workspace.package",
   );
   const pyVersion = readTomlSectionVersion(
     path.join(rootDir, "engine", "pyproject.toml"),
     "project",
   );
 
+  const memberManifests = [
+    "crates/glass-core/Cargo.toml",
+    "crates/glass-cli/Cargo.toml",
+    "src-tauri/Cargo.toml",
+  ];
   const versions = {
     "package.json": pkgVersion,
     "src-tauri/tauri.conf.json": tauriVersion,
-    "src-tauri/Cargo.toml": cargoVersion,
+    "Cargo.toml [workspace.package]": workspaceCargoVersion,
     "engine/pyproject.toml": pyVersion,
   };
+
+  for (const relPath of memberManifests) {
+    const raw = readTomlSectionVersion(path.join(rootDir, relPath), "package");
+    versions[relPath] = raw === "__WORKSPACE__" ? workspaceCargoVersion : raw;
+  }
 
   const unique = new Set(Object.values(versions));
   if (unique.size !== 1) {
@@ -89,7 +102,9 @@ function main() {
     return;
   }
 
-  console.log(`[check-version] OK: all 4 manifests synchronized at v${unified}`);
+  console.log(
+    `[check-version] OK: all ${Object.keys(versions).length} manifests synchronized at v${unified}`,
+  );
 }
 
 main();

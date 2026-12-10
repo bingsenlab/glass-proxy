@@ -7,6 +7,7 @@ import ipaddress
 import json
 import os
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -114,6 +115,22 @@ def host_matches_pattern(host: str, port: int, pattern: str) -> bool:
     return fnmatch.fnmatchcase(h, pat)
 
 
+def is_blanket_wildcard_pattern(pattern: str) -> bool:
+    """Return True for match-all or non-concrete wildcard patterns (`*`, `*.*`, `?*`, `[! ]*`, etc.)."""
+    clean = normalize_pattern(pattern)
+    if not clean:
+        return True
+    bare_host, _ = _split_pattern_host_port(clean)
+    if not bare_host:
+        return True
+    # Reject fnmatch metacharacters (`?`, `[`, `]`) that are invalid in DNS hostnames and can match every host
+    if any(ch in bare_host for ch in ("?", "[", "]")):
+        return True
+    # Require at least one concrete alphanumeric label character after removing wildcards and dots
+    stripped = bare_host.replace("*", "").replace(".", "").strip()
+    return not stripped or not any(ch.isalnum() for ch in stripped)
+
+
 def wildcard_for_host(host: str) -> str:
     h = _strip_host_port(host)
     if not h:
@@ -153,7 +170,11 @@ class SslRule:
 
 
 class SslRuleStore:
-    """Thread-safe, hot-reloadable SSL Proxying rule manager persisted as JSON."""
+    """Thread-safe, hot-reloadable SSL Proxying rule manager persisted as JSON.
+
+    Supports an in-memory ephemeral domain override layer (never written to disk,
+    cleared on restart) that takes precedence over persisted rules.
+    """
 
     def __init__(self, path: Path) -> None:
         self._path = path
@@ -161,6 +182,8 @@ class SslRuleStore:
         self._mode: SslMode = "allowlist"
         self._include_rules: list[SslRule] = []
         self._exclude_rules: list[SslRule] = []
+        # pattern -> (enabled, source, created_at_ms)
+        self._ephemeral_overrides: dict[str, tuple[bool, str, int]] = {}
         self._load()
 
     def _load(self) -> None:
@@ -180,12 +203,23 @@ class SslRuleStore:
         self._include_rules = inc
         self._exclude_rules = exc
 
+    def _persisted_payload_locked(self) -> dict[str, Any]:
+        return {
+            "mode": self._mode,
+            "include_rules": [r.to_dict() for r in self._include_rules],
+            "exclude_rules": [r.to_dict() for r in self._exclude_rules],
+        }
+
     def _save_locked(self) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        payload = self.snapshot()
+        payload = self._persisted_payload_locked()
         tmp = self._path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
         os.replace(tmp, self._path)
+
+    def ephemeral_count(self) -> int:
+        with self._lock:
+            return len(self._ephemeral_overrides)
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
@@ -193,12 +227,31 @@ class SslRuleStore:
                 "mode": self._mode,
                 "include_rules": [r.to_dict() for r in self._include_rules],
                 "exclude_rules": [r.to_dict() for r in self._exclude_rules],
+                "ephemeral_rules": [
+                    {
+                        "pattern": pat,
+                        "enabled": enabled,
+                        "ephemeral": True,
+                        "source": source,
+                        "created_at_ms": created_at_ms,
+                    }
+                    for pat, (enabled, source, created_at_ms) in self._ephemeral_overrides.items()
+                ],
             }
 
     def should_decrypt(self, host: str, port: int = 443) -> bool:
         if not host:
             return False
         with self._lock:
+            # 0. In-memory ephemeral overrides take precedence (exact before wildcard)
+            if self._ephemeral_overrides:
+                for pat, (enabled, _, _) in self._ephemeral_overrides.items():
+                    if not _is_wildcard_pattern(pat) and host_matches_pattern(host, port, pat):
+                        return enabled
+                for pat, (enabled, _, _) in self._ephemeral_overrides.items():
+                    if _is_wildcard_pattern(pat) and host_matches_pattern(host, port, pat):
+                        return enabled
+
             # 1. Exact exclude rule always wins
             for rule in self._exclude_rules:
                 if rule.enabled and not _is_wildcard_pattern(rule.pattern) and host_matches_pattern(host, port, rule.pattern):
@@ -218,6 +271,18 @@ class SslRuleStore:
                 rule.enabled and _is_wildcard_pattern(rule.pattern) and host_matches_pattern(host, port, rule.pattern)
                 for rule in self._include_rules
             )
+
+    def clear_ephemeral(self) -> tuple[int, dict[str, Any]]:
+        with self._lock:
+            count = len(self._ephemeral_overrides)
+            self._ephemeral_overrides.clear()
+            return count, self.snapshot()
+
+    def remove_ephemeral(self, pattern: str) -> tuple[bool, dict[str, Any]]:
+        norm = normalize_pattern(pattern)
+        with self._lock:
+            removed = self._ephemeral_overrides.pop(norm, None) is not None
+            return removed, self.snapshot()
 
     def replace(
         self,
@@ -244,6 +309,9 @@ class SslRuleStore:
         enable: bool,
         wildcard: bool = False,
         port: int | None = None,
+        ephemeral: bool = False,
+        source: str = "user",
+        allow_blanket_wildcard: bool = True,
     ) -> dict[str, Any]:
         clean = normalize_pattern(host)
         if not clean:
@@ -253,8 +321,23 @@ class SslRuleStore:
         if not (1 <= effective_port <= 65535):
             raise ValueError("port must be between 1 and 65535")
         pattern = wildcard_for_host(bare_host) if wildcard else clean
+        if port is not None and inline_port is None and not wildcard:
+            pattern = f"[{bare_host}]:{effective_port}" if ":" in bare_host else f"{bare_host}:{effective_port}"
+        if not allow_blanket_wildcard and (
+            is_blanket_wildcard_pattern(clean) or is_blanket_wildcard_pattern(pattern)
+        ):
+            raise PermissionError(
+                "Blanket wildcard SSL decryption ('*') is forbidden for CLI callers; specify a concrete domain or subdomain wildcard like *.example.com."
+            )
 
         with self._lock:
+            if ephemeral:
+                norm_source = source if source in ("agent", "cli", "user") else "agent"
+                self._ephemeral_overrides[pattern] = (bool(enable), norm_source, int(time.time() * 1000))
+                return self.snapshot()
+
+            # Persisting a domain clears any ephemeral override on the same pattern.
+            self._ephemeral_overrides.pop(pattern, None)
             if enable:
                 # Only remove exact same exclude rule; preserve broader wildcard excludes
                 self._exclude_rules = [r for r in self._exclude_rules if r.pattern != pattern]

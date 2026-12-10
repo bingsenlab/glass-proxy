@@ -11,6 +11,7 @@ import type {
   ExportWireGuardKeysResult,
   ImportCaBundleResult,
   ImportWireGuardKeysResult,
+  InstallCliResult,
   IosSimulatorList,
   LanInterface,
   PlatformInfo,
@@ -18,6 +19,8 @@ import type {
   SetWireGuardResult,
   SyncTrayStateArgs,
   SystemProxyStatus,
+  UpdateAgentAccessArgs,
+  UpdateAgentAccessResponse,
   UpdateAppSettingsArgs,
   UpdateAppSettingsResult,
   UpstreamTestResult,
@@ -179,6 +182,20 @@ export async function updateAppSettings(
   args: UpdateAppSettingsArgs,
 ): Promise<UpdateAppSettingsResult> {
   return invoke<UpdateAppSettingsResult>("update_app_settings", { args });
+}
+
+export async function updateAgentAccess(
+  args: UpdateAgentAccessArgs,
+): Promise<UpdateAgentAccessResponse> {
+  return invoke<UpdateAgentAccessResponse>("update_agent_access", { args });
+}
+
+export async function rotateCliToken(): Promise<UpdateAgentAccessResponse> {
+  return invoke<UpdateAgentAccessResponse>("rotate_cli_token");
+}
+
+export async function installCliToPath(): Promise<InstallCliResult> {
+  return invoke<InstallCliResult>("install_cli_to_path");
 }
 
 export async function setWireGuardState(

@@ -10,23 +10,18 @@ from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
+from .redaction import (
+    ALWAYS_STRIP_HEADERS as _ALWAYS_STRIP_HEADERS,
+    is_sensitive_header,
+    redact_body_text,
+    redact_query_params,
+    redact_url,
+)
 from .storage.reader import StorageReader
 
 MAX_HAR_IMPORT_BYTES = 64 * 1024 * 1024  # 64 MiB hard cap
 MAX_HAR_EXPORT_ENTRIES = 5000
 MAX_HAR_ENTRY_BODY_BYTES = 10 * 1024 * 1024
-
-_ALWAYS_STRIP_HEADERS = frozenset({"proxy-authorization", "proxy-authenticate"})
-_SENSITIVE_HEADERS = frozenset(
-    {
-        "authorization",
-        "cookie",
-        "set-cookie",
-        "x-api-key",
-        "x-auth-token",
-        "x-csrf-token",
-    }
-)
 
 
 def _epoch_ms_to_iso(epoch_ms: int) -> str:
@@ -53,7 +48,9 @@ def _format_har_headers(
     pairs: list[list[str]],
     *,
     sanitize: bool,
+    reveal_headers: set[str] | None = None,
 ) -> list[dict[str, str]]:
+    reveal = {h.strip().lower() for h in (reveal_headers or set()) if h.strip()}
     out: list[dict[str, str]] = []
     for item in pairs:
         if len(item) < 2:
@@ -63,8 +60,11 @@ def _format_har_headers(
         kl = k.lower()
         if kl in _ALWAYS_STRIP_HEADERS or kl.startswith(":"):
             continue
-        if sanitize and kl in _SENSITIVE_HEADERS:
-            v = "[REDACTED]"
+        if sanitize:
+            if is_sensitive_header(k) and kl not in reveal:
+                v = "[REDACTED]"
+            elif kl in ("location", "referer") and "?" in v:
+                v = redact_url(v, include_length=False)
         out.append({"name": k, "value": v})
     return out
 
@@ -86,6 +86,7 @@ def export_session_to_har(
     protocol: str | None = None,
     status_group: str | None = None,
     sanitize: bool = False,
+    reveal_headers: set[str] | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Serialize selected or filtered flows from a session into a valid HAR 1.2 document."""
     target_ids: list[str] = []
@@ -125,9 +126,24 @@ def export_session_to_har(
         if detail.get("state") == "passthrough":
             continue
 
-        req_headers = _format_har_headers(detail.get("req_headers", []), sanitize=sanitize)
-        res_headers = _format_har_headers(detail.get("res_headers", []), sanitize=sanitize)
-        query_list = [{"name": k, "value": v} for k, v in detail.get("query_params", [])]
+        req_headers = _format_har_headers(
+            detail.get("req_headers", []),
+            sanitize=sanitize,
+            reveal_headers=reveal_headers,
+        )
+        res_headers = _format_har_headers(
+            detail.get("res_headers", []),
+            sanitize=sanitize,
+            reveal_headers=reveal_headers,
+        )
+        raw_query_params = detail.get("query_params", [])
+        if sanitize:
+            query_list = [
+                {"name": k, "value": v}
+                for k, v in redact_query_params(raw_query_params, include_length=False)
+            ]
+        else:
+            query_list = [{"name": k, "value": v} for k, v in raw_query_params]
         http_ver = str(detail.get("http_version") or "HTTP/1.1")
 
         # Request body
@@ -141,9 +157,12 @@ def export_session_to_har(
                     req_text = base64.b64encode(raw_req["data"]).decode("ascii")
                     req_post_data = {"mimeType": mime, "text": req_text, "comment": "base64-encoded binary"}
                 else:
+                    decoded_req = raw_req["data"].decode("utf-8", errors="replace")
+                    if sanitize:
+                        decoded_req = redact_body_text(decoded_req, mime, include_length=False)
                     req_post_data = {
                         "mimeType": mime,
-                        "text": raw_req["data"].decode("utf-8", errors="replace"),
+                        "text": decoded_req,
                     }
 
         # Response body
@@ -163,14 +182,20 @@ def export_session_to_har(
                     res_content["encoding"] = "base64"
                     res_content["text"] = base64.b64encode(raw_res["data"]).decode("ascii")
                 else:
-                    res_content["text"] = raw_res["data"].decode("utf-8", errors="replace")
+                    decoded_res = raw_res["data"].decode("utf-8", errors="replace")
+                    if sanitize:
+                        decoded_res = redact_body_text(decoded_res, res_content["mimeType"], include_length=False)
+                    res_content["text"] = decoded_res
                 if raw_res["is_truncated"]:
                     comments.append("Response body truncated at export cap")
 
         duration_ms = int(detail.get("duration_ms") or 0)
+        req_url = detail.get("url") or ""
+        if sanitize:
+            req_url = redact_url(req_url, include_length=False)
         req_obj: dict[str, Any] = {
             "method": detail.get("method") or "GET",
-            "url": detail.get("url") or "",
+            "url": req_url,
             "httpVersion": http_ver,
             "cookies": [],
             "headers": req_headers,
@@ -181,6 +206,13 @@ def export_session_to_har(
         if req_post_data is not None:
             req_obj["postData"] = req_post_data
 
+        redirect_url = next(
+            (h["value"] for h in res_headers if h["name"].lower() == "location"),
+            "",
+        )
+        if sanitize and redirect_url:
+            redirect_url = redact_url(redirect_url, include_length=False)
+
         res_obj: dict[str, Any] = {
             "status": int(detail.get("status_code") or 0),
             "statusText": str(detail.get("reason") or ""),
@@ -188,10 +220,7 @@ def export_session_to_har(
             "cookies": [],
             "headers": res_headers,
             "content": res_content,
-            "redirectURL": next(
-                (h["value"] for h in res_headers if h["name"].lower() == "location"),
-                "",
-            ),
+            "redirectURL": redirect_url,
             "headersSize": _headers_byte_size(res_headers),
             "bodySize": res_body_size,
         }

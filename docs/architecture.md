@@ -11,11 +11,10 @@ flowchart LR
         Mobile["iOS / Android Devices & Simulators"]
     end
 
-    subgraph Desktop["Tauri v2 Desktop Host (Rust / src-tauri)"]
-        Lifecycle["Sidecar Lifecycle Guard & Crash Watcher"]
-        ProxyGuard["OS Proxy Guard & TUN Conflict Detector"]
-        CertMgr["Root CA Manager"]
-        MobileTools["LAN Interfaces / simctl / ADB Helpers"]
+    subgraph Desktop["Desktop / Headless Host (Rust Cargo Workspace)"]
+        Core["glass-core (AppPaths / InstanceLock / RuntimeFile / ProxyGuard / EngineManager / EngineClient)"]
+        Tauri["src-tauri (Desktop Host / Tray / IPC Commands)"]
+        CLI["glass-cli (glassproxy CLI / Headless Daemon / --offline SQLite)"]
     end
 
     subgraph UI["Frontend Workbench (React 19 + TS / src)"]
@@ -43,11 +42,16 @@ flowchart LR
     Writer --> Blobs
     Addon -- "30ms Micro-Batched FlowSummary" --> Control
 
-    Lifecycle -- "stdin Token + Watchdog / stdout Ready & EOF" --> Engine
-    UI -- "Tauri invoke & engine-crashed Events" --> Desktop
+    Core -- "stdin 3-Tier Tokens + Watchdog / stdout Ready & EOF" --> Engine
+    Core -- "Atomic runtime.json (0600 / User ACL)" --> CLI
+    Tauri --> Core
+    CLI --> Core
+    UI -- "Tauri invoke & engine-crashed Events" --> Tauri
     Control -- "WebSocket Live Summaries (First-Frame Auth)" --> UI
+    Control -- "Scoped CLI REST & WS (Default Redacted)" --> CLI
     UI -- "REST API (Pagination / FTS5 / Body Detail / Hot Rules)" --> Control
     Control -- "Read-Only Connection Pool" --> DB
+    CLI -. "--offline Read-Only SQLite + FTS5" .-> DB
     Control -- "Streaming Blob Read" --> Blobs
 ```
 
@@ -64,7 +68,7 @@ Modifying system proxy settings carries the risk of leaving a workstation withou
 ## Local Control Plane & Sandboxing
 
 - **Loopback-Only Binding**: The `aiohttp` control API and WebSocket hub always bind to `127.0.0.1:0` (ephemeral OS-assigned port) and verify Tauri `Origin` allowlists.
-- **No Secrets in Process Arguments**: A 64-hex random `session_token` is injected exclusively on the first JSON line of `stdin`. HTTP requests require `Authorization: Bearer <token>`, and WebSockets authenticate via the first message frame.
+- **3-Tier Token Separation & Attach Discovery**: `host_token`, `session_token`, and `cli_token` are injected over `stdin`. Active GUI or headless hosts publish `<root_dir>/runtime.json` (`0600` on Unix / current-user DACL on Windows) so `glassproxy` attaches seamlessly to a running GUI without spawning conflicting instances, while enforcing a default-deny route allowlist (`off` / `read` / `debug`), default credential redaction, in-memory ephemeral mock/SSL overrides, and `--allow-mutating` guards for mutating replays.
 - **Loopback Proxy Protection**: Requests routed through the proxy port targeting GlassProxy's own control plane are rejected, even when Host / DNS Mapping rules rewrite hostnames.
 - **Isolated Mobile Certificate Onboarding**: When LAN access is enabled, the optional certificate portal serves only the onboarding HTML and public CA certificate downloads (`.pem`, `.cer`, `.mobileconfig`, `<hash>.0`), physically isolated from `/api/v1/*`.
 - **Sandboxed Python Decrypt Hooks**: Custom `decrypt(ctx)` scripts execute in a dedicated worker subprocess with strict timeouts, output size caps, and a restricted import allowlist (pure computation and crypto modules only; OS, subprocess, socket, and filesystem modules are blocked).

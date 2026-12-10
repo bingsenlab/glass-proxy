@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
 from typing import Any, Protocol
 
 from aiohttp import web
@@ -29,6 +30,15 @@ from ..host_mapping import HostMappingStore
 from ..network_profile import NetworkProfileStore
 from ..profile_bundle import export_rule_bundle, import_rule_bundle
 from ..protobuf_codec import ProtoSchemaStore
+from ..redaction import (
+    build_json_outline,
+    redact_attachments_analysis,
+    redact_body_text,
+    redact_event_record,
+    redact_flow_detail,
+    redact_flow_summary,
+    redact_headers,
+)
 from ..rewrite_rules import RewriteRuleStore
 from ..script_hooks import DecryptHookStore
 from ..ssl_rules import SslRuleStore
@@ -125,6 +135,7 @@ class EngineController(Protocol):
         protocol: str | None = None,
         status_group: str | None = None,
         sanitize: bool = False,
+        reveal_headers: set[str] | None = None,
     ) -> tuple[dict[str, Any], int]: ...
     async def prune_storage(self) -> dict[str, Any]: ...
     async def update_storage_quotas(
@@ -133,8 +144,8 @@ class EngineController(Protocol):
         max_sessions: int | None = None,
         max_storage_mb: int | None = None,
     ) -> dict[str, Any]: ...
-    async def compose_request(self, payload: dict[str, Any]) -> dict[str, Any]: ...
-    async def repeat_flow(self, flow_id: str) -> dict[str, Any]: ...
+    async def compose_request(self, payload: dict[str, Any], *, extra_tags: list[str] | None = None) -> dict[str, Any]: ...
+    async def repeat_flow(self, flow_id: str, *, extra_tags: list[str] | None = None) -> dict[str, Any]: ...
     async def send_ws_message(
         self,
         flow_id: str,
@@ -154,6 +165,65 @@ def _parse_int(value: str | None, default: int) -> int:
         return default
 
 
+AUTH_PRINCIPAL_KEY = web.RequestKey("auth_principal", str)
+AGENT_ACCESS_MODE_KEY = web.RequestKey("agent_access_mode", str)
+ALLOW_CLI_UNREDACTED_KEY = web.RequestKey("allow_cli_unredacted", bool)
+
+_SAFE_READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+
+def _parse_bool_flag(raw: str | None) -> bool | None:
+    if raw is None or raw == "":
+        return None
+    low = raw.strip().lower()
+    if low in ("1", "true", "yes"):
+        return True
+    if low in ("0", "false", "no"):
+        return False
+    return None
+
+
+def _resolve_redaction(
+    request: web.Request,
+    *,
+    default_for_session: bool = False,
+    query_key: str = "redact",
+) -> tuple[bool, set[str] | None, web.Response | None]:
+    principal = request.get(AUTH_PRINCIPAL_KEY, "session")
+    allow_unredacted = bool(request.get(ALLOW_CLI_UNREDACTED_KEY, True))
+    qs = request.rel_url.query
+
+    explicit = _parse_bool_flag(qs.get(query_key))
+    if explicit is None and query_key != "sanitize":
+        explicit = _parse_bool_flag(qs.get("sanitize"))
+
+    reveal_raw = (qs.get("reveal_headers") or "").strip()
+    reveal_set = (
+        {item.strip().lower() for item in reveal_raw.split(",") if item.strip()}
+        if reveal_raw
+        else None
+    )
+
+    if principal == "cli":
+        redact = True if explicit is None else explicit
+        if (not redact or reveal_set) and not allow_unredacted:
+            return (
+                True,
+                None,
+                web.json_response(
+                    {
+                        "error": "Unredacted CLI responses are disabled in GlassProxy settings (allow_cli_unredacted=false).",
+                        "code": "REDACTION_ENFORCED",
+                    },
+                    status=403,
+                ),
+            )
+        return redact, reveal_set, None
+
+    redact = default_for_session if explicit is None else explicit
+    return redact, reveal_set, None
+
+
 def register_routes(
     app: web.Application,
     *,
@@ -161,16 +231,21 @@ def register_routes(
     writer: StorageWriter,
     reader: StorageReader,
     ws_hub: WsHub,
+    control_server: Any = None,
 ) -> None:
     multipart_index_cache = MultipartIndexCache(max_entries=32)
 
     async def health(_request: web.Request) -> web.Response:
         flow_count = await asyncio.to_thread(reader.count_flows, controller.session_id)
+        ssl_store = getattr(controller, "ssl_rules", None)
+        rewrite_store = getattr(controller, "rewrite_rules", None)
+        ssl_snap = ssl_store.snapshot() if ssl_store is not None else {}
         return web.json_response(
             {
                 "status": "ok",
                 "protocol_version": 1,
                 "mitmproxy_version": MITMPROXY_VERSION,
+                "engine_pid": os.getpid(),
                 "session_id": controller.session_id,
                 "recording": controller.recording,
                 "proxy_host": controller.proxy_host,
@@ -183,8 +258,43 @@ def register_routes(
                 "wireguard_restore_state": getattr(controller, "wireguard_restore_state", "idle"),
                 "cert_portal_port": controller.cert_portal_port,
                 "flow_count": flow_count,
+                "ssl_mode": ssl_snap.get("mode", "allowlist"),
+                "ephemeral_ssl_count": ssl_store.ephemeral_count() if ssl_store is not None and hasattr(ssl_store, "ephemeral_count") else 0,
+                "ephemeral_rewrite_count": rewrite_store.ephemeral_count() if rewrite_store is not None and hasattr(rewrite_store, "ephemeral_count") else 0,
+                "agent_access_mode": getattr(control_server, "agent_access_mode", "debug"),
+                "allow_cli_unredacted": getattr(control_server, "allow_cli_unredacted", True),
             }
         )
+
+    async def update_host_agent_access(request: web.Request) -> web.Response:
+        if control_server is None:
+            return web.json_response({"error": "control server reference unavailable"}, status=500)
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            return web.json_response({"error": "invalid json body"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"error": "expected json object"}, status=400)
+
+        access_mode = body.get("access_mode")
+        if access_mode is not None and not isinstance(access_mode, str):
+            return web.json_response({"error": "field 'access_mode' must be a string"}, status=400)
+        allow_unredacted = body.get("allow_cli_unredacted")
+        if allow_unredacted is not None and not isinstance(allow_unredacted, bool):
+            return web.json_response({"error": "field 'allow_cli_unredacted' must be a boolean"}, status=400)
+        cli_token = body.get("cli_token")
+        if cli_token is not None and not isinstance(cli_token, str):
+            return web.json_response({"error": "field 'cli_token' must be a string"}, status=400)
+
+        try:
+            result = await control_server.update_agent_access(
+                access_mode=access_mode,
+                allow_cli_unredacted=allow_unredacted,
+                cli_token=cli_token,
+            )
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        return web.json_response(result)
 
     async def set_recording(request: web.Request) -> web.Response:
         try:
@@ -735,6 +845,11 @@ def register_routes(
         if not isinstance(body, dict) or not isinstance(body.get("host"), str) or not isinstance(body.get("enable"), bool):
             return web.json_response({"error": "fields 'host' (str) and 'enable' (bool) are required"}, status=400)
         wildcard = bool(body.get("wildcard", False))
+        principal = request.get(AUTH_PRINCIPAL_KEY, "session")
+        ephemeral_raw = body.get("ephemeral")
+        if ephemeral_raw is not None and not isinstance(ephemeral_raw, bool):
+            return web.json_response({"error": "field 'ephemeral' must be a boolean"}, status=400)
+        ephemeral = (principal == "cli") if ephemeral_raw is None else ephemeral_raw
         port_raw = body.get("port")
         port: int | None = None
         if port_raw is not None:
@@ -747,11 +862,21 @@ def register_routes(
                 enable=body["enable"],
                 wildcard=wildcard,
                 port=port,
+                ephemeral=ephemeral,
+                source="agent" if principal == "cli" else "user",
+                allow_blanket_wildcard=(principal != "cli"),
             )
+        except PermissionError as exc:
+            return web.json_response({"error": str(exc), "code": "CLI_FORBIDDEN"}, status=403)
         except ValueError as exc:
             return web.json_response({"error": str(exc)}, status=400)
         await ws_hub.broadcast_immediate({"type": "ssl_rules.changed", "ssl_rules": snap})
         return web.json_response(snap)
+
+    async def clear_ephemeral_ssl_rules(_request: web.Request) -> web.Response:
+        removed_count, snap = controller.ssl_rules.clear_ephemeral()
+        await ws_hub.broadcast_immediate({"type": "ssl_rules.changed", "ssl_rules": snap})
+        return web.json_response({"cleared": removed_count, "ssl_rules": snap})
 
     async def clear_session(_request: web.Request) -> web.Response:
         new_session_id = await controller.clear_session()
@@ -759,11 +884,20 @@ def register_routes(
         return web.json_response({"cleared": True, "session_id": new_session_id})
 
     async def list_flows(request: web.Request) -> web.Response:
+        redact, _reveal, err_resp = _resolve_redaction(request)
+        if err_resp is not None:
+            return err_resp
+
         qs = request.rel_url.query
         cursor_raw = qs.get("cursor_seq")
         cursor_seq = _parse_int(cursor_raw, -1) if cursor_raw else None
         if cursor_seq is not None and cursor_seq < 0:
             cursor_seq = None
+
+        since_raw = qs.get("since_ms")
+        since_ms = _parse_int(since_raw, -1) if since_raw else None
+        if since_ms is not None and since_ms <= 0:
+            since_ms = None
 
         target_session_id = (qs.get("session_id") or "").strip() or controller.session_id
         limit = _parse_int(qs.get("limit"), 200)
@@ -778,7 +912,14 @@ def register_routes(
             protocol=qs.get("protocol"),
             status_group=qs.get("status_group"),
             method=qs.get("method"),
+            since_ms=since_ms,
         )
+        if redact:
+            result = {
+                **result,
+                "items": [redact_flow_summary(item) for item in result["items"]],
+                "redacted": True,
+            }
         return web.json_response(result)
 
     async def get_facets(request: web.Request) -> web.Response:
@@ -856,11 +997,13 @@ def register_routes(
         return web.json_response({"deleted": True, "session_id": session_id})
 
     async def export_har(request: web.Request) -> web.Response:
+        sanitize, reveal_headers, err_resp = _resolve_redaction(request, default_for_session=False, query_key="sanitize")
+        if err_resp is not None:
+            return err_resp
         session_id = request.match_info["session_id"]
         qs = request.rel_url.query
         flow_ids_raw = qs.get("flow_ids")
         flow_ids = [fid.strip() for fid in flow_ids_raw.split(",") if fid.strip()] if flow_ids_raw else None
-        sanitize = qs.get("sanitize", "").lower() in ("1", "true", "yes")
         try:
             har_doc, count = await controller.export_har(
                 session_id,
@@ -871,6 +1014,7 @@ def register_routes(
                 protocol=qs.get("protocol"),
                 status_group=qs.get("status_group"),
                 sanitize=sanitize,
+                reveal_headers=reveal_headers,
             )
         except KeyError as exc:
             return web.json_response({"error": str(exc)}, status=404)
@@ -938,15 +1082,54 @@ def register_routes(
         return web.json_response(result)
 
     async def get_flow_detail(request: web.Request) -> web.Response:
+        redact, reveal_headers, err_resp = _resolve_redaction(request)
+        if err_resp is not None:
+            return err_resp
         flow_id = request.match_info["flow_id"]
         # Ensure recent writes for this flow are visible before detail read
         await writer.flush()
         detail = await asyncio.to_thread(reader.get_flow_detail, flow_id)
         if detail is None:
             return web.json_response({"error": "flow not found"}, status=404)
+        if redact:
+            detail = redact_flow_detail(detail, reveal_headers=reveal_headers)
+            detail["redacted"] = True
         return web.json_response(detail)
 
+    def _apply_paged_text_redaction(
+        base_payload: dict[str, Any],
+        *,
+        raw_bytes: bytes,
+        total_raw: int,
+        raw_truncated: bool,
+        content_type: str | None,
+        offset: int,
+        limit: int,
+    ) -> dict[str, Any]:
+        """Redact a bounded text payload from offset 0 before slicing so caller offsets never bypass redaction."""
+        full_text = raw_bytes.decode("utf-8", errors="replace")
+        redacted_full = redact_body_text(full_text, content_type)
+        redacted_bytes = redacted_full.encode("utf-8")
+        sliced = redacted_bytes[offset : offset + limit]
+        effective_total = int(total_raw) if raw_truncated else len(redacted_bytes)
+        effective_has_more = raw_truncated or ((offset + len(sliced)) < len(redacted_bytes))
+        out = {
+            **base_payload,
+            "offset": offset,
+            "content": sliced.decode("utf-8", errors="replace"),
+            "returned_bytes": len(sliced),
+            "total_bytes": effective_total,
+            "has_more": effective_has_more,
+            "redacted": True,
+        }
+        if "is_truncated" in base_payload or raw_truncated:
+            out["is_truncated"] = bool(base_payload.get("is_truncated")) or raw_truncated
+        return out
+
     async def get_flow_body(request: web.Request) -> web.Response:
+        redact, _reveal, err_resp = _resolve_redaction(request)
+        if err_resp is not None:
+            return err_resp
         flow_id = request.match_info["flow_id"]
         side = request.match_info["side"]
         if side not in ("request", "response"):
@@ -956,7 +1139,17 @@ def register_routes(
         if view not in ("text", "raw", "hex", "base64"):
             return web.json_response({"error": "invalid view parameter"}, status=400)
         offset = max(0, _parse_int(qs.get("offset"), 0))
-        limit = max(1, _parse_int(qs.get("limit"), BLOB_THRESHOLD_DEFAULT))
+        limit_raw = qs.get("max_bytes") or qs.get("limit")
+        limit = max(1, _parse_int(limit_raw, BLOB_THRESHOLD_DEFAULT))
+
+        if redact and view in ("hex", "base64"):
+            return web.json_response(
+                {
+                    "error": f"Body view '{view}' cannot be redacted; pass redact=false (requires allow_cli_unredacted=true).",
+                    "code": "REDACTION_ENFORCED",
+                },
+                status=403,
+            )
 
         await writer.flush()
         payload = await asyncio.to_thread(
@@ -969,9 +1162,65 @@ def register_routes(
         )
         if payload is None:
             return web.json_response({"error": "body not found"}, status=404)
+
+        if "total_bytes" not in payload:
+            payload = {**payload, "total_bytes": int(payload.get("decoded_size_bytes") or 0)}
+
+        if redact and payload.get("is_binary"):
+            if view != "text":
+                return web.json_response(
+                    {
+                        "error": f"Binary body view '{view}' cannot be redacted; pass redact=false (requires allow_cli_unredacted=true).",
+                        "code": "REDACTION_ENFORCED",
+                    },
+                    status=403,
+                )
+            total_bin = int(payload.get("total_bytes") or 0)
+            return web.json_response(
+                {
+                    **payload,
+                    "content": f"<{total_bin} bytes binary>",
+                    "returned_bytes": 0,
+                    "has_more": False,
+                    "redacted": True,
+                }
+            )
+
+        if redact and view in ("text", "raw"):
+            raw_full = await asyncio.to_thread(reader.get_flow_body_raw, flow_id=flow_id, side=side, max_bytes=2 * 1024 * 1024)
+            if raw_full is not None and raw_full.get("data"):
+                payload = _apply_paged_text_redaction(
+                    payload,
+                    raw_bytes=raw_full["data"],
+                    total_raw=int(raw_full["total_bytes"]),
+                    raw_truncated=bool(raw_full.get("is_truncated")),
+                    content_type=payload.get("content_type"),
+                    offset=offset,
+                    limit=limit,
+                )
+                if payload["has_more"] or payload.get("is_truncated"):
+                    outline = build_json_outline(raw_full["data"], payload.get("content_type"), redact=True)
+                    if outline is not None:
+                        payload["json_outline"] = outline
+            else:
+                payload = {
+                    **payload,
+                    "content": redact_body_text(str(payload.get("content") or ""), payload.get("content_type")),
+                    "redacted": True,
+                }
+        elif payload.get("has_more") and view in ("text", "raw") and not payload.get("is_binary"):
+            raw_full = await asyncio.to_thread(reader.get_flow_body_raw, flow_id=flow_id, side=side, max_bytes=2 * 1024 * 1024)
+            if raw_full is not None and raw_full.get("data"):
+                outline = build_json_outline(raw_full["data"], payload.get("content_type"), redact=redact)
+                if outline is not None:
+                    payload = {**payload, "json_outline": outline}
+
         return web.json_response(payload)
 
     async def get_flow_attachments(request: web.Request) -> web.Response:
+        redact, _reveal, err_resp = _resolve_redaction(request)
+        if err_resp is not None:
+            return err_resp
         flow_id = request.match_info["flow_id"]
         side = request.match_info["side"]
         if side not in ("request", "response"):
@@ -1026,6 +1275,8 @@ def register_routes(
         if spans is not None and not raw_body["is_truncated"]:
             cache_key = (flow_id, side, raw_body.get("sha256"), raw_body["total_bytes"])
             multipart_index_cache.put(cache_key, spans)
+        if redact:
+            analysis = redact_attachments_analysis(analysis)
         return web.json_response(analysis)
 
     async def get_flow_attachment_content(request: web.Request) -> web.Response:
@@ -1150,6 +1401,9 @@ def register_routes(
         )
 
     async def get_flow_events(request: web.Request) -> web.Response:
+        redact, _reveal, err_resp = _resolve_redaction(request)
+        if err_resp is not None:
+            return err_resp
         flow_id = request.match_info["flow_id"]
         qs = request.rel_url.query
         after_seq = max(0, _parse_int(qs.get("after_seq"), 0))
@@ -1162,47 +1416,138 @@ def register_routes(
             after_seq=after_seq,
             limit=limit,
         )
+        if redact:
+            events = [redact_event_record(e) for e in events]
+            return web.json_response({"flow_id": flow_id, "events": events, "redacted": True})
         return web.json_response({"flow_id": flow_id, "events": events})
 
     async def get_event_payload(request: web.Request) -> web.Response:
+        redact, _reveal, err_resp = _resolve_redaction(request)
+        if err_resp is not None:
+            return err_resp
         event_id = _parse_int(request.match_info["event_id"], -1)
         if event_id <= 0:
             return web.json_response({"error": "invalid event_id"}, status=400)
         qs = request.rel_url.query
         offset = max(0, _parse_int(qs.get("offset"), 0))
         limit = max(1, _parse_int(qs.get("limit"), BLOB_THRESHOLD_DEFAULT))
+        if redact:
+            # Always load from offset 0 (bounded to 2 MiB) and redact BEFORE slicing so `?offset=1`
+            # cannot drop leading `{` and bypass JSON redaction.
+            full_payload = await asyncio.to_thread(reader.get_event_payload, event_id, 0, 2 * 1024 * 1024)
+            if full_payload is None:
+                return web.json_response({"error": "event not found"}, status=404)
+            if full_payload.get("is_binary"):
+                return web.json_response(
+                    {
+                        "error": "Binary event payloads cannot be redacted; pass redact=false (requires allow_cli_unredacted=true).",
+                        "code": "REDACTION_ENFORCED",
+                    },
+                    status=403,
+                )
+            raw_content = str(full_payload.get("content") or "").encode("utf-8")
+            payload = _apply_paged_text_redaction(
+                full_payload,
+                raw_bytes=raw_content,
+                total_raw=int(full_payload.get("total_bytes") or len(raw_content)),
+                raw_truncated=bool(full_payload.get("has_more")),
+                content_type=None,
+                offset=offset,
+                limit=limit,
+            )
+            return web.json_response(payload)
+
         payload = await asyncio.to_thread(reader.get_event_payload, event_id, offset, limit)
         if payload is None:
             return web.json_response({"error": "event not found"}, status=404)
         return web.json_response(payload)
 
     async def export_curl(request: web.Request) -> web.Response:
+        sanitize, reveal_headers, err_resp = _resolve_redaction(request)
+        if err_resp is not None:
+            return err_resp
         flow_id = request.match_info["flow_id"]
         await writer.flush()
         try:
-            curl_cmd = await asyncio.to_thread(reader.export_curl, flow_id)
+            curl_cmd = await asyncio.to_thread(
+                reader.export_curl,
+                flow_id,
+                sanitize=sanitize,
+                reveal_headers=reveal_headers,
+            )
         except ValueError as exc:
             return web.json_response({"error": str(exc)}, status=400)
         if curl_cmd is None:
             return web.json_response({"error": "flow not found"}, status=404)
-        return web.json_response({"flow_id": flow_id, "curl": curl_cmd})
+        return web.json_response({"flow_id": flow_id, "curl": curl_cmd, "redacted": sanitize})
 
     async def export_code(request: web.Request) -> web.Response:
+        sanitize, reveal_headers, err_resp = _resolve_redaction(request)
+        if err_resp is not None:
+            return err_resp
         flow_id = request.match_info["flow_id"]
         lang = request.rel_url.query.get("lang", "curl")
         await writer.flush()
         try:
-            code = await asyncio.to_thread(export_flow_code, reader, flow_id, lang)
+            code = await asyncio.to_thread(
+                export_flow_code,
+                reader,
+                flow_id,
+                lang,
+                sanitize=sanitize,
+                reveal_headers=reveal_headers,
+            )
         except ValueError as exc:
             return web.json_response({"error": str(exc)}, status=400)
         if code is None:
             return web.json_response({"error": "flow not found"}, status=404)
-        return web.json_response({"flow_id": flow_id, "lang": lang.lower(), "code": code})
+        return web.json_response({"flow_id": flow_id, "lang": lang.lower(), "code": code, "redacted": sanitize})
 
     # --- Phase 3: Map Local / Map Remote ---
 
     async def get_rewrite_rules(_request: web.Request) -> web.Response:
         return web.json_response(controller.rewrite_rules.snapshot())
+
+    async def list_ephemeral_rewrite_rules(_request: web.Request) -> web.Response:
+        return web.json_response(controller.rewrite_rules.list_ephemeral())
+
+    async def add_ephemeral_rewrite_rule(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            return web.json_response({"error": "invalid json body"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"error": "expected json object"}, status=400)
+
+        kind = str(body.get("kind") or ("map_remote" if body.get("target_url") else "map_local"))
+        ttl_seconds = body.get("ttl_seconds")
+        principal = request.get(AUTH_PRINCIPAL_KEY, "session")
+        source = str(body.get("source") or ("agent" if principal == "cli" else "user"))
+        rule_payload = body.get("rule") if isinstance(body.get("rule"), dict) else body
+        try:
+            rule_dict, snap = controller.rewrite_rules.add_ephemeral_rule(
+                kind=kind,
+                payload=rule_payload,
+                source=source,
+                ttl_seconds=ttl_seconds,
+            )
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        await ws_hub.broadcast_immediate({"type": "rewrite_rules.changed", "rewrite_rules": snap})
+        return web.json_response({"rule": rule_dict, "rewrite_rules": snap}, status=201)
+
+    async def delete_ephemeral_rewrite_rule(request: web.Request) -> web.Response:
+        rule_id = request.match_info["rule_id"]
+        removed, snap = controller.rewrite_rules.remove_ephemeral(rule_id)
+        if not removed:
+            return web.json_response({"error": f"ephemeral rule '{rule_id}' not found"}, status=404)
+        await ws_hub.broadcast_immediate({"type": "rewrite_rules.changed", "rewrite_rules": snap})
+        return web.json_response({"deleted": True, "rule_id": rule_id, "rewrite_rules": snap})
+
+    async def clear_ephemeral_rewrite_rules(_request: web.Request) -> web.Response:
+        cleared, snap = controller.rewrite_rules.clear_ephemeral()
+        await ws_hub.broadcast_immediate({"type": "rewrite_rules.changed", "rewrite_rules": snap})
+        return web.json_response({"cleared": cleared, "rewrite_rules": snap})
 
     async def update_rewrite_rules(request: web.Request) -> web.Response:
         try:
@@ -1225,11 +1570,12 @@ def register_routes(
 
     # --- Phase 3: Breakpoints ---
 
-    async def get_breakpoints(_request: web.Request) -> web.Response:
+    async def get_breakpoints(request: web.Request) -> web.Response:
+        principal = request.get(AUTH_PRINCIPAL_KEY, "session")
         return web.json_response(
             {
                 **controller.breakpoints.snapshot(),
-                "paused": controller.breakpoints.list_paused(),
+                "paused": [] if principal == "cli" else controller.breakpoints.list_paused(),
             }
         )
 
@@ -1319,7 +1665,39 @@ def register_routes(
 
     # --- Phase 3: Compose / Repeat ---
 
+    def _shape_composer_response(
+        result: dict[str, Any],
+        *,
+        redact: bool,
+        reveal_headers: set[str] | None,
+        max_bytes: int | None,
+    ) -> dict[str, Any]:
+        out = dict(result)
+        if redact and isinstance(out.get("res_headers"), list):
+            out["res_headers"] = redact_headers(out["res_headers"], reveal_headers=reveal_headers)
+        body_text = out.get("body_text")
+        if isinstance(body_text, str) and not out.get("is_binary"):
+            if redact:
+                body_text = redact_body_text(body_text, out.get("res_content_type"))
+            if max_bytes is not None and max_bytes > 0:
+                encoded = body_text.encode("utf-8")
+                if len(encoded) > max_bytes:
+                    out["body_text"] = encoded[:max_bytes].decode("utf-8", errors="ignore")
+                    out["body_truncated"] = True
+                    out["body_returned_bytes"] = max_bytes
+                else:
+                    out["body_text"] = body_text
+                    out["body_truncated"] = False
+            else:
+                out["body_text"] = body_text
+        if redact:
+            out["redacted"] = True
+        return out
+
     async def compose_request(request: web.Request) -> web.Response:
+        redact, reveal_headers, err_resp = _resolve_redaction(request)
+        if err_resp is not None:
+            return err_resp
         try:
             body = await request.json()
         except Exception:  # noqa: BLE001
@@ -1330,26 +1708,81 @@ def register_routes(
             return web.json_response({"error": "field 'insecure_ssl' must be a JSON boolean"}, status=400)
         if "follow_redirects" in body and not isinstance(body["follow_redirects"], bool):
             return web.json_response({"error": "field 'follow_redirects' must be a JSON boolean"}, status=400)
+
+        principal = request.get(AUTH_PRINCIPAL_KEY, "session")
+        method = str(body.get("method") or "GET").strip().upper() or "GET"
+        if principal == "cli" and method not in _SAFE_READ_METHODS and body.get("allow_mutating") is not True:
+            return web.json_response(
+                {
+                    "error": f"HTTP {method} is a mutating request. Re-run with allow_mutating=true (--allow-mutating) to confirm.",
+                    "code": "MUTATING_REQUIRES_CONFIRMATION",
+                    "method": method,
+                },
+                status=403,
+            )
+
+        max_bytes_raw = body.get("max_bytes")
+        max_bytes = max_bytes_raw if isinstance(max_bytes_raw, int) and not isinstance(max_bytes_raw, bool) and max_bytes_raw > 0 else None
+        extra_tags = ["agent"] if principal == "cli" else None
         try:
-            result = await controller.compose_request(body)
+            result = await controller.compose_request(body, extra_tags=extra_tags)
         except ValueError as exc:
             return web.json_response({"error": str(exc)}, status=400)
         except Exception as exc:  # noqa: BLE001
             return web.json_response({"error": str(exc)}, status=500)
-        return web.json_response(result)
+        return web.json_response(
+            _shape_composer_response(result, redact=redact, reveal_headers=reveal_headers, max_bytes=max_bytes)
+        )
 
     async def repeat_flow(request: web.Request) -> web.Response:
+        redact, reveal_headers, err_resp = _resolve_redaction(request)
+        if err_resp is not None:
+            return err_resp
         flow_id = request.match_info["flow_id"]
+        principal = request.get(AUTH_PRINCIPAL_KEY, "session")
+
+        opts: dict[str, Any] = {}
+        if request.can_read_body:
+            raw_body = await request.read()
+            if raw_body.strip():
+                try:
+                    parsed = json.loads(raw_body.decode("utf-8"))
+                except Exception:  # noqa: BLE001
+                    return web.json_response({"error": "invalid json body"}, status=400)
+                if not isinstance(parsed, dict):
+                    return web.json_response({"error": "expected json object"}, status=400)
+                opts = parsed
+
         await writer.flush()
+        if principal == "cli":
+            detail = await asyncio.to_thread(reader.get_flow_detail, flow_id)
+            if detail is None:
+                return web.json_response({"error": f"Flow '{flow_id}' not found"}, status=404)
+            method = str(detail.get("method") or "GET").strip().upper()
+            if method not in _SAFE_READ_METHODS and opts.get("allow_mutating") is not True:
+                return web.json_response(
+                    {
+                        "error": f"Replaying {method} flow '{flow_id}' is a mutating request. Pass allow_mutating=true (--allow-mutating) to confirm.",
+                        "code": "MUTATING_REQUIRES_CONFIRMATION",
+                        "method": method,
+                    },
+                    status=403,
+                )
+
+        max_bytes_raw = opts.get("max_bytes")
+        max_bytes = max_bytes_raw if isinstance(max_bytes_raw, int) and not isinstance(max_bytes_raw, bool) and max_bytes_raw > 0 else None
+        extra_tags = ["agent"] if principal == "cli" else None
         try:
-            result = await controller.repeat_flow(flow_id)
+            result = await controller.repeat_flow(flow_id, extra_tags=extra_tags)
         except KeyError as exc:
             return web.json_response({"error": str(exc)}, status=404)
         except ValueError as exc:
             return web.json_response({"error": str(exc)}, status=400)
         except Exception as exc:  # noqa: BLE001
             return web.json_response({"error": str(exc)}, status=500)
-        return web.json_response(result)
+        return web.json_response(
+            _shape_composer_response(result, redact=redact, reveal_headers=reveal_headers, max_bytes=max_bytes)
+        )
 
     # --- Phase 3: Protobuf / gRPC Decoding & .proto Schemas ---
 
@@ -1709,6 +2142,7 @@ def register_routes(
         return await ws_hub.handle_ws(request)
 
     app.router.add_get("/api/v1/health", health)
+    app.router.add_post("/api/v1/host/agent-access", update_host_agent_access)
     app.router.add_post("/api/v1/control/recording", set_recording)
     app.router.add_post("/api/v1/control/local-capture", set_local_capture)
     app.router.add_post("/api/v1/control/wireguard", set_wireguard)
@@ -1724,8 +2158,13 @@ def register_routes(
     app.router.add_get("/api/v1/ssl-rules", get_ssl_rules)
     app.router.add_put("/api/v1/ssl-rules", update_ssl_rules)
     app.router.add_post("/api/v1/ssl-rules/toggle-domain", toggle_ssl_domain)
+    app.router.add_delete("/api/v1/ssl-rules/ephemeral", clear_ephemeral_ssl_rules)
     app.router.add_get("/api/v1/rewrite-rules", get_rewrite_rules)
     app.router.add_put("/api/v1/rewrite-rules", update_rewrite_rules)
+    app.router.add_get("/api/v1/rewrite-rules/ephemeral", list_ephemeral_rewrite_rules)
+    app.router.add_post("/api/v1/rewrite-rules/ephemeral", add_ephemeral_rewrite_rule)
+    app.router.add_delete("/api/v1/rewrite-rules/ephemeral", clear_ephemeral_rewrite_rules)
+    app.router.add_delete("/api/v1/rewrite-rules/ephemeral/{rule_id}", delete_ephemeral_rewrite_rule)
     app.router.add_get("/api/v1/breakpoints", get_breakpoints)
     app.router.add_put("/api/v1/breakpoints", update_breakpoints)
     app.router.add_get("/api/v1/breakpoints/paused", list_paused_breakpoints)

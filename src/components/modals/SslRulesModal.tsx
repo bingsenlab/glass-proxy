@@ -14,6 +14,8 @@ export function SslRulesModal() {
 
   const sslRules = useAppStore((s) => s.sslRules);
   const updateSslRules = useAppStore((s) => s.updateSslRules);
+  const clearEphemeralSslRules = useAppStore((s) => s.clearEphemeralSslRules);
+  const ephemeralSslRules = sslRules?.ephemeral_rules ?? [];
 
   const [mode, setMode] = useState<"allowlist" | "all">("allowlist");
   const [includeRules, setIncludeRules] = useState<SslRule[]>([]);
@@ -239,6 +241,34 @@ export function SslRulesModal() {
             ))
           )}
         </div>
+
+        {ephemeralSslRules.length > 0 && (
+          <div className="space-y-2 rounded-[10px] border border-warning/25 bg-warning-soft/50 p-3">
+            <div className="flex items-center justify-between gap-2 text-[11px] text-warning">
+              <span>{t("ssl.ephemeralBanner", { count: ephemeralSslRules.length })}</span>
+              <Button
+                variant="secondary"
+                size="xs"
+                onClick={() => void clearEphemeralSslRules()}
+              >
+                {t("ssl.clearEphemeral")}
+              </Button>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {ephemeralSslRules.map((item) => (
+                <span
+                  key={item.pattern}
+                  className="inline-flex items-center gap-1.5 rounded-[5px] border border-warning/30 bg-field px-2 py-0.5 font-mono-code text-[11px] text-fg"
+                >
+                  <span>{item.pattern}</span>
+                  <span className="text-[10px] text-warning">
+                    {item.enabled ? t("ssl.ephemeralDecrypt") : t("ssl.ephemeralBypass")}
+                  </span>
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
 
         {isAllowlist && excludeRules.length > 0 && (
           <div className="space-y-1.5">

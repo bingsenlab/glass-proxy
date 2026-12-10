@@ -4,10 +4,13 @@ dist/
 *.tsbuildinfo
 
 # Rust / Tauri
+target/
 src-tauri/target/
 src-tauri/gen/
 src-tauri/resources/engine/*
 !src-tauri/resources/engine/.gitkeep
+src-tauri/binaries/*
+!src-tauri/binaries/.gitkeep
 
 # Python / uv
 engine/.venv/
@@ -25,6 +28,9 @@ engine/__pycache__/
 *.db-wal
 *.db-shm
 .glass-proxy-dev/
+
+# Private local planning & design docs (never committed to public repo)
+docs/private/
 
 # OS / IDE
 .DS_Store
