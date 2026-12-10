@@ -1,3 +1,4 @@
+#[cfg(any(target_os = "macos", test))]
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -232,6 +233,7 @@ pub(crate) fn build_updater_http_client(
 /// unpackaged executable (such as `target/debug/glass-proxy` in `pnpm tauri dev`), falls back to
 /// replacing the executable's entire parent directory! Verify we are genuinely inside a valid
 /// `<Name>.app/Contents/MacOS/<binary>` bundle with an `Info.plist` before permitting installation.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn validate_macos_install_target(exe_path: &Path) -> Result<(), AppError> {
     let resolved = std::fs::canonicalize(exe_path).unwrap_or_else(|_| exe_path.to_path_buf());
     let macos_dir = resolved.parent();
