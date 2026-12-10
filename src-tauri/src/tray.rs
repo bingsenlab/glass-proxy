@@ -82,7 +82,7 @@ pub fn init_tray(app: &tauri::App) -> tauri::Result<TrayState> {
         if let Ok(tray_icon) =
             tauri::image::Image::from_bytes(include_bytes!("../icons/tray-template.png"))
         {
-            builder = builder.icon(tray_icon).icon_as_template(true);
+            builder = builder.icon_templated(tray_icon);
         } else if let Some(icon) = app.default_window_icon().cloned() {
             builder = builder.icon(icon);
         }
