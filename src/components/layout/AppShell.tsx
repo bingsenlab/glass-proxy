@@ -32,6 +32,7 @@ import { RulesModal } from "@/components/modals/RulesModal";
 import { SessionsModal } from "@/components/modals/SessionsModal";
 import { SettingsModal } from "@/components/modals/SettingsModal";
 import { SslRulesModal } from "@/components/modals/SslRulesModal";
+import { UpdateModal } from "@/components/modals/UpdateModal";
 import { UpstreamProxyModal } from "@/components/modals/UpstreamProxyModal";
 import { FilterSidebar } from "@/components/sidebar/FilterSidebar";
 import { TopToolbar } from "@/components/toolbar/TopToolbar";
@@ -557,6 +558,7 @@ export function AppShell() {
       <RulesBundleModal />
       <SessionsModal />
       <SettingsModal />
+      <UpdateModal />
 
       {/* HAR Drag-and-Drop Overlay */}
       {harDragActive && (

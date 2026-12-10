@@ -7,6 +7,7 @@ import { useT } from "@/i18n";
 import { useAppStore } from "@/store/useAppStore";
 import { isAnyModalOpenState, useLayoutStore } from "@/store/useLayoutStore";
 import { usePreferencesStore } from "@/store/usePreferencesStore";
+import { useUpdaterStore } from "@/store/useUpdaterStore";
 
 function isEditableElement(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -26,11 +27,24 @@ export default function App() {
   const toggleProxy = useAppStore((s) => s.toggleProxy);
   const setSettingsModalOpen = useLayoutStore((s) => s.setSettingsModalOpen);
   const initPreferences = usePreferencesStore((s) => s.initPreferences);
+  const autoCheckUpdates = usePreferencesStore((s) => s.autoCheckUpdates);
+  const initUpdater = useUpdaterStore((s) => s.initUpdater);
+  const checkForUpdates = useUpdaterStore((s) => s.checkForUpdates);
 
   useEffect(() => {
     initPreferences();
+    void initUpdater();
     void bootstrap();
-  }, [initPreferences, bootstrap]);
+  }, [initPreferences, initUpdater, bootstrap]);
+
+  // Delayed silent update check after capture engine finishes booting
+  useEffect(() => {
+    if (booting || bootError || !autoCheckUpdates) return;
+    const timer = window.setTimeout(() => {
+      void checkForUpdates({ silent: true });
+    }, 4000);
+    return () => window.clearTimeout(timer);
+  }, [booting, bootError, autoCheckUpdates, checkForUpdates]);
 
   // Global keyboard shortcuts (disabled while typing, composing IME, or inside modals)
   useEffect(() => {

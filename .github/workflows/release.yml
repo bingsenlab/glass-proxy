@@ -181,13 +181,22 @@ jobs:
           APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
           APPLE_API_KEY_PATH: ${{ env.APPLE_API_KEY_PATH }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           set -euo pipefail
           shopt -s nullglob
+          BUILD_ARGS=(--config src-tauri/tauri.bundle.cli.json)
+          if [[ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]]; then
+            echo "[release] TAURI_SIGNING_PRIVATE_KEY detected; enabling signed updater artifacts."
+            BUILD_ARGS+=(--config src-tauri/tauri.bundle.updater.json)
+          else
+            echo "::warning::TAURI_SIGNING_PRIVATE_KEY secret is not configured; skipping signed updater artifacts."
+          fi
           MAX_ATTEMPTS=3
           for attempt in $(seq 1 "${MAX_ATTEMPTS}"); do
             echo "[release] Building macOS Tauri bundle (attempt ${attempt}/${MAX_ATTEMPTS})..."
-            if pnpm tauri build --config src-tauri/tauri.bundle.cli.json; then
+            if pnpm tauri build "${BUILD_ARGS[@]}"; then
               exit 0
             fi
             if [[ "${attempt}" -eq "${MAX_ATTEMPTS}" ]]; then
@@ -233,7 +242,20 @@ jobs:
 
       - name: Build Tauri installer bundle (Windows)
         if: runner.os == 'Windows'
-        run: pnpm tauri build --config src-tauri/tauri.bundle.cli.json
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          $buildArgs = @("tauri", "build", "--config", "src-tauri/tauri.bundle.cli.json")
+          if (-not [string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
+            Write-Host "[release] TAURI_SIGNING_PRIVATE_KEY detected; enabling signed updater artifacts."
+            $buildArgs += @("--config", "src-tauri/tauri.bundle.updater.json")
+          } else {
+            Write-Host "::warning::TAURI_SIGNING_PRIVATE_KEY secret is not configured; skipping signed updater artifacts."
+          }
+          pnpm @buildArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Collect installers and SHA-256 checksums (Windows)
         if: runner.os == 'Windows'
@@ -241,10 +263,10 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path release-artifacts | Out-Null
           $bundleRoot = if (Test-Path "target/release/bundle") { "target/release/bundle" } else { "src-tauri/target/release/bundle" }
-          Get-ChildItem -Path $bundleRoot -Recurse -Include *.msi,*.exe | ForEach-Object {
+          Get-ChildItem -Path $bundleRoot -Recurse -Include *.msi,*.exe,*.sig | ForEach-Object {
             Copy-Item $_.FullName -Destination release-artifacts/
           }
-          $checksumLines = Get-ChildItem -Path release-artifacts -File | ForEach-Object {
+          $checksumLines = Get-ChildItem -Path release-artifacts -File | Where-Object { $_.Extension -in @('.msi', '.exe') } | ForEach-Object {
             $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
             "$hash  $($_.Name)"
           }
@@ -320,6 +342,24 @@ jobs:
           else
             echo "has_notes=false" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Generate Tauri updater manifest (latest.json)
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          SIG_FILES=(dist-artifacts/*.sig)
+          if [[ "${#SIG_FILES[@]}" -eq 0 ]]; then
+            echo "::warning::No .sig files found in dist-artifacts; skipping latest.json generation."
+            exit 0
+          fi
+          VERSION="${{ needs.verify-version.outputs.version }}"
+          node scripts/render-updater-manifest.mjs \
+            --version "${VERSION}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --artifacts-dir dist-artifacts \
+            --out dist-artifacts/latest.json
+          cat dist-artifacts/latest.json
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2

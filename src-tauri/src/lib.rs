@@ -4,18 +4,52 @@ pub mod tray;
 pub use glass_core::{config, error, instance_lock, mobile, platform, proxy_guard, sidecar};
 
 use std::path::PathBuf;
-use std::sync::Arc;
-use tauri::{Emitter, Manager, RunEvent, WindowEvent};
+use std::sync::{Arc, Mutex};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
 use tracing::{error, warn};
 use tracing_subscriber::EnvFilter;
 
 use config::AppPaths;
-use instance_lock::acquire_single_instance_lock;
+use instance_lock::{acquire_single_instance_lock, AppInstanceLock};
 use mobile::adb::AdbProxyGuard;
 use platform::{default_cert_provider, default_network_provider, default_proxy_provider};
 use proxy_guard::ProxyGuard;
 use sidecar::process_guard::cleanup_stale_mitmproxy_artifacts;
 use sidecar::{EngineCrashInfo, EngineManager};
+
+/// Managed wrapper around `AppInstanceLock` so in-app updates can explicitly release
+/// `.glassproxy.instance.lock` immediately before installing & restarting the new version.
+pub struct ManagedInstanceLock(Mutex<Option<AppInstanceLock>>);
+
+impl ManagedInstanceLock {
+    pub fn new(lock: AppInstanceLock) -> Self {
+        Self(Mutex::new(Some(lock)))
+    }
+
+    pub fn release(&self) {
+        if let Ok(mut guard) = self.0.lock() {
+            let _ = guard.take();
+        }
+    }
+}
+
+/// Idempotent, crash-safe exit sequence shared by OS signals, tray Quit, `RunEvent::Exit`,
+/// and in-app updater restarts. Order matters: restore OS & Android proxies FIRST so the
+/// user never loses connectivity, stop the Python sidecar, then release the single-instance lock.
+pub(crate) fn shutdown_runtime_for_exit(app_handle: &AppHandle) {
+    if let Some(guard) = app_handle.try_state::<Arc<ProxyGuard>>() {
+        guard.restore_on_exit_best_effort();
+    }
+    if let Some(adb_g) = app_handle.try_state::<Arc<AdbProxyGuard>>() {
+        mobile::adb::restore_all_managed_devices(adb_g.inner());
+    }
+    if let Some(engine) = app_handle.try_state::<EngineManager>() {
+        engine.shutdown_blocking();
+    }
+    if let Some(lock) = app_handle.try_state::<ManagedInstanceLock>() {
+        lock.release();
+    }
+}
 
 fn resolve_app_root(app: &tauri::App) -> PathBuf {
     if let Ok(override_dir) = std::env::var("GLASSPROXY_DATA_DIR") {
@@ -38,6 +72,7 @@ pub fn run() {
         .try_init();
 
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let root = resolve_app_root(app);
             let instance_lock = acquire_single_instance_lock(&root)?;
@@ -84,7 +119,7 @@ pub fn run() {
                 let _ = crash_handle.emit("engine-crashed", info);
             });
 
-            app.manage(instance_lock);
+            app.manage(ManagedInstanceLock::new(instance_lock));
             app.manage(paths);
             app.manage(proxy_guard);
             app.manage(adb_guard.clone());
@@ -92,6 +127,7 @@ pub fn run() {
             app.manage(network_provider);
             app.manage(engine);
             app.manage(commands::export::ExportedFilesRegistry::default());
+            app.manage(commands::updater::UpdaterState::default());
 
             // Lightweight background ADB watcher (handles `adbAutoReverse` when window is hidden in tray
             // and auto-recovers any `pending_restore` Android devices once reconnected).
@@ -166,19 +202,11 @@ pub fn run() {
                     let _ = tokio::signal::ctrl_c().await;
                 }
 
-                if let Some(guard) = app_handle.try_state::<Arc<ProxyGuard>>() {
-                    guard.restore_on_exit_best_effort();
-                }
-                if let Some(adb_g) = app_handle.try_state::<Arc<AdbProxyGuard>>() {
-                    let g = adb_g.inner().clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        mobile::adb::restore_all_managed_devices(&g);
-                    })
-                    .await;
-                }
-                if let Some(eng) = app_handle.try_state::<EngineManager>() {
-                    eng.shutdown_blocking();
-                }
+                let shutdown_handle = app_handle.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    shutdown_runtime_for_exit(&shutdown_handle);
+                })
+                .await;
                 app_handle.exit(0);
             });
 
@@ -220,6 +248,10 @@ pub fn run() {
             commands::window::open_data_dir,
             commands::export::save_flow_attachment,
             commands::export::reveal_exported_file,
+            commands::updater::get_app_version,
+            commands::updater::check_for_update,
+            commands::updater::download_and_install_update,
+            commands::updater::open_release_page,
             tray::sync_tray_state,
         ])
         .build(tauri::generate_context!())
@@ -249,16 +281,7 @@ pub fn run() {
             tray::show_main_window(app_handle);
         }
         RunEvent::Exit => {
-            // Order matters: restore system & Android proxies FIRST so user never loses connectivity
-            if let Some(guard) = app_handle.try_state::<Arc<ProxyGuard>>() {
-                guard.restore_on_exit_best_effort();
-            }
-            if let Some(adb_g) = app_handle.try_state::<Arc<AdbProxyGuard>>() {
-                mobile::adb::restore_all_managed_devices(adb_g.inner());
-            }
-            if let Some(engine) = app_handle.try_state::<EngineManager>() {
-                engine.shutdown_blocking();
-            }
+            shutdown_runtime_for_exit(app_handle);
         }
         _ => {}
     });

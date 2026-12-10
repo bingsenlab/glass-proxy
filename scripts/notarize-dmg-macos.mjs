@@ -134,10 +134,46 @@ function main() {
     console.log("[notarize-dmg] APPLE_SIGNING_IDENTITY not set; keeping unsigned ad-hoc DMG.");
   }
 
-  const hash = sha256File(targetDmg);
+  const checksumLines = [];
+  const dmgHash = sha256File(targetDmg);
+  checksumLines.push(`${dmgHash}  ${normalizedName}`);
+  console.log(`[notarize-dmg] SHA-256: ${dmgHash}  ${normalizedName}`);
+
+  // Stage & normalize Tauri updater archive (`*.app.tar.gz` + `.sig`) with architecture suffix
+  // so macOS arm64 and x64 artifacts never collide when uploaded to a single GitHub Release.
+  const macosBundleDir = path.join(targetBase, "macos");
+  if (fs.existsSync(macosBundleDir)) {
+    const macosFiles = fs.readdirSync(macosBundleDir);
+    const updaterTar = macosFiles.find((f) => f.endsWith(".app.tar.gz"));
+    const updaterSig = macosFiles.find((f) => f.endsWith(".app.tar.gz.sig"));
+    if (updaterTar && !updaterSig) {
+      throw new Error(
+        `Found updater archive ${updaterTar} in ${macosBundleDir} without matching .sig file.`,
+      );
+    }
+    if (!updaterTar && updaterSig) {
+      throw new Error(
+        `Found updater signature ${updaterSig} in ${macosBundleDir} without matching .app.tar.gz archive.`,
+      );
+    }
+    if (updaterTar && updaterSig) {
+      const normalizedTarName = `${productName}_${version}_${archArg}.app.tar.gz`;
+      const normalizedSigName = `${normalizedTarName}.sig`;
+      const targetTar = path.join(outDir, normalizedTarName);
+      const targetSig = path.join(outDir, normalizedSigName);
+      fs.copyFileSync(path.join(macosBundleDir, updaterTar), targetTar);
+      fs.copyFileSync(path.join(macosBundleDir, updaterSig), targetSig);
+      console.log(
+        `[notarize-dmg] Staged updater bundle -> ${path.relative(rootDir, targetTar)} (+ .sig)`,
+      );
+      const tarHash = sha256File(targetTar);
+      checksumLines.push(`${tarHash}  ${normalizedTarName}`);
+      console.log(`[notarize-dmg] SHA-256: ${tarHash}  ${normalizedTarName}`);
+    }
+  }
+
   const checksumPath = path.join(outDir, `SHA256SUMS-${platformLabel}.txt`);
-  fs.writeFileSync(checksumPath, `${hash}  ${normalizedName}\n`, "utf8");
-  console.log(`[notarize-dmg] SHA-256: ${hash}  ${normalizedName}`);
+  fs.writeFileSync(checksumPath, `${checksumLines.join("\n")}\n`, "utf8");
 }
 
 try {

@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-10
+
+### Added
+- **In-App Auto-Updater (Tauri v2 + Minisign)**:
+  - Added signed in-app update checks, release notes preview, live download progress, signature verification, and automatic installation/restart for macOS (`aarch64` / `x64`) and Windows (`x64` NSIS passive mode), while keeping WebView CSP strictly local.
+  - Added **Deadlock-Free Proxy Routing** for updater requests: automatically uses the configured `upstream_proxy` when present, or explicitly bypasses GlassProxy's own local System Proxy (`no_proxy`) to avoid self-interception loops during capture or network chaos.
+  - Added **Crash-Safe Update Teardown**: downloads and verifies the Minisign signature before touching active capture, then restores OS System Proxy and managed Android ADB proxies, stops the Python sidecar, and explicitly releases `AppInstanceLock` prior to binary replacement and relaunch.
+  - Added non-intrusive desktop update UX: delayed background check after startup (toggleable in **Settings → General → Software Updates**), manual check button, version/update pill in StatusBar, toolbar settings indicator dot, and `UpdateModal` with skip-this-version and official GitHub Releases fallback download.
+- **Release CI Updater Manifest Pipeline**:
+  - Normalized macOS dual-arch updater archives (`GlassProxy_<ver>_aarch64.app.tar.gz` / `GlassProxy_<ver>_x64.app.tar.gz` + `.sig`), isolated `createUpdaterArtifacts` behind `src-tauri/tauri.bundle.updater.json` so local builds without a private key stay unaffected, and added `scripts/render-updater-manifest.mjs` to publish a verified multi-platform `latest.json` on GitHub Releases.
+
 ## [0.3.0] - 2026-12-10
 
 ### Added

@@ -1,14 +1,9 @@
-use std::sync::Arc;
-
 use serde::Deserialize;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, Runtime, State, Wry};
 
 use crate::error::AppError;
-use crate::mobile::adb::AdbProxyGuard;
-use crate::proxy_guard::ProxyGuard;
-use crate::sidecar::EngineManager;
 
 const MENU_ID_SHOW: &str = "tray_show";
 const MENU_ID_PROXY: &str = "tray_system_proxy";
@@ -112,15 +107,7 @@ pub fn init_tray(app: &tauri::App) -> tauri::Result<TrayState> {
                 let _ = app_handle.emit("tray-action", "toggle_recording");
             }
             MENU_ID_QUIT => {
-                if let Some(guard) = app_handle.try_state::<Arc<ProxyGuard>>() {
-                    guard.restore_on_exit_best_effort();
-                }
-                if let Some(adb_g) = app_handle.try_state::<Arc<AdbProxyGuard>>() {
-                    crate::mobile::adb::restore_all_managed_devices(adb_g.inner());
-                }
-                if let Some(eng) = app_handle.try_state::<EngineManager>() {
-                    eng.shutdown_blocking();
-                }
+                crate::shutdown_runtime_for_exit(app_handle);
                 app_handle.exit(0);
             }
             _ => {}

@@ -72,4 +72,18 @@ describe("usePreferencesStore", () => {
     expect(document.documentElement.lang).toBe("zh-CN");
     expect(localStorage.getItem("glassproxy.locale")).toBe("zh-CN");
   });
+
+  it("persists autoCheckUpdates and skippedUpdateVersion preferences", () => {
+    usePreferencesStore.getState().setAutoCheckUpdates(false);
+    expect(usePreferencesStore.getState().autoCheckUpdates).toBe(false);
+    expect(localStorage.getItem("glassproxy.autoCheckUpdates")).toBe("false");
+
+    usePreferencesStore.getState().setSkippedUpdateVersion("0.3.2");
+    expect(usePreferencesStore.getState().skippedUpdateVersion).toBe("0.3.2");
+    expect(localStorage.getItem("glassproxy.skippedUpdateVersion")).toBe("0.3.2");
+
+    usePreferencesStore.getState().setSkippedUpdateVersion(null);
+    expect(usePreferencesStore.getState().skippedUpdateVersion).toBeNull();
+    expect(localStorage.getItem("glassproxy.skippedUpdateVersion")).toBeNull();
+  });
 });

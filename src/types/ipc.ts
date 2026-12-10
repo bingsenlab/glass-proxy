@@ -5,6 +5,32 @@ export interface PlatformInfo {
   overlayTitlebar: boolean;
 }
 
+export interface AppVersionInfo {
+  version: string;
+  platform: "macos" | "windows" | "linux";
+  arch: string;
+  updaterConfigured: boolean;
+  releasesUrl: string;
+}
+
+export interface UpdateCheckResult {
+  currentVersion: string;
+  available: boolean;
+  configured: boolean;
+  version: string | null;
+  date: string | null;
+  body: string | null;
+  releaseUrl: string;
+}
+
+export type UpdaterPhase = "downloading" | "verifying" | "installing" | "restarting";
+
+export interface UpdaterProgressEvent {
+  phase: UpdaterPhase;
+  downloadedBytes: number;
+  totalBytes: number | null;
+}
+
 export interface EngineConnectionInfo {
   status: string;
   controlBaseUrl: string;

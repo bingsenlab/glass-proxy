@@ -37,6 +37,7 @@ interface LayoutState {
 
   // P1 & P2 modals
   settingsModalOpen: boolean;
+  updateModalOpen: boolean;
   sessionsModalOpen: boolean;
   hostMappingModalOpen: boolean;
   networkModalOpen: boolean;
@@ -67,6 +68,7 @@ interface LayoutState {
   setHooksModalOpen: (open: boolean) => void;
 
   setSettingsModalOpen: (open: boolean) => void;
+  setUpdateModalOpen: (open: boolean) => void;
   setSessionsModalOpen: (open: boolean) => void;
   setHostMappingModalOpen: (open: boolean) => void;
   setNetworkModalOpen: (open: boolean) => void;
@@ -88,6 +90,7 @@ export function isAnyModalOpenState(s: LayoutState): boolean {
     s.protoModalOpen ||
     s.hooksModalOpen ||
     s.settingsModalOpen ||
+    s.updateModalOpen ||
     s.sessionsModalOpen ||
     s.hostMappingModalOpen ||
     s.networkModalOpen ||
@@ -120,6 +123,7 @@ export const useLayoutStore = create<LayoutState>((set) => ({
   hooksModalOpen: false,
 
   settingsModalOpen: false,
+  updateModalOpen: false,
   sessionsModalOpen: false,
   hostMappingModalOpen: false,
   networkModalOpen: false,
@@ -164,6 +168,7 @@ export const useLayoutStore = create<LayoutState>((set) => ({
   setHooksModalOpen: (open) => set({ hooksModalOpen: open }),
 
   setSettingsModalOpen: (open) => set({ settingsModalOpen: open }),
+  setUpdateModalOpen: (open) => set({ updateModalOpen: open }),
   setSessionsModalOpen: (open) => set({ sessionsModalOpen: open }),
   setHostMappingModalOpen: (open) => set({ hostMappingModalOpen: open }),
   setNetworkModalOpen: (open) => set({ networkModalOpen: open }),

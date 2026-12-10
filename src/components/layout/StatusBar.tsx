@@ -1,7 +1,10 @@
-import { ArrowDownToLine, Circle } from "lucide-react";
+import { ArrowDownToLine, ArrowUpCircle, Circle } from "lucide-react";
 import { formatLocalizedNumber, useT } from "@/i18n";
 import { useAppStore } from "@/store/useAppStore";
 import { useFlowStore } from "@/store/useFlowStore";
+import { useLayoutStore } from "@/store/useLayoutStore";
+import { usePreferencesStore } from "@/store/usePreferencesStore";
+import { useUpdaterStore } from "@/store/useUpdaterStore";
 
 export function StatusBar() {
   const { t, locale } = useT();
@@ -17,6 +20,16 @@ export function StatusBar() {
   const totalAll = useFlowStore((s) => s.facets.total);
   const autoScroll = useFlowStore((s) => s.autoScroll);
   const setAutoScroll = useFlowStore((s) => s.setAutoScroll);
+  const setUpdateModalOpen = useLayoutStore((s) => s.setUpdateModalOpen);
+  const skippedUpdateVersion = usePreferencesStore((s) => s.skippedUpdateVersion);
+  const currentVersion = useUpdaterStore((s) => s.currentVersion);
+  const updateInfo = useUpdaterStore((s) => s.updateInfo);
+
+  const showUpdateBadge = Boolean(
+    updateInfo?.available &&
+      updateInfo.version &&
+      updateInfo.version !== skippedUpdateVersion,
+  );
 
   return (
     <footer className="flex h-7 shrink-0 items-center justify-between gap-2 border-t border-border bg-surface px-3.5 text-[11px] text-fg-muted select-none font-mono-code">
@@ -65,6 +78,21 @@ export function StatusBar() {
       </div>
 
       <div className="flex shrink-0 items-center gap-2.5">
+        {showUpdateBadge && updateInfo?.version ? (
+          <button
+            type="button"
+            onClick={() => setUpdateModalOpen(true)}
+            title={t("updater.badgeTip", { version: updateInfo.version })}
+            className="flex cursor-pointer items-center gap-1 rounded-[5px] border border-success/35 bg-success-soft px-1.5 py-0.5 text-[10px] font-medium text-success transition-colors hover:border-success/55"
+          >
+            <ArrowUpCircle className="h-3 w-3 shrink-0" aria-hidden="true" />
+            <span>{t("updater.badgeLabel", { version: updateInfo.version })}</span>
+          </button>
+        ) : (
+          currentVersion && (
+            <span className="hidden md:inline text-[10px] text-fg-muted">v{currentVersion}</span>
+          )
+        )}
         <span>
           {t("status.showing", {
             shown: formatLocalizedNumber(itemsCount, locale),

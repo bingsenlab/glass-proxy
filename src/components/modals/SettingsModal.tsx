@@ -1,4 +1,6 @@
 import {
+  ArrowUpCircle,
+  ExternalLink,
   FolderOpen,
   HardDrive,
   KeyRound,
@@ -7,6 +9,7 @@ import {
   Monitor,
   Moon,
   Palette,
+  RefreshCw,
   Settings,
   Sliders,
   Sun,
@@ -34,6 +37,7 @@ import {
   type UiDensity,
   usePreferencesStore,
 } from "@/store/usePreferencesStore";
+import { useUpdaterStore } from "@/store/useUpdaterStore";
 import type { AgentAccessMode } from "@/types/ipc";
 import { formatBytes } from "@/utils/format";
 
@@ -53,6 +57,7 @@ export function SettingsModal() {
   const tabsId = useId();
   const open = useLayoutStore((s) => s.settingsModalOpen);
   const setOpen = useLayoutStore((s) => s.setSettingsModalOpen);
+  const setUpdateModalOpen = useLayoutStore((s) => s.setUpdateModalOpen);
 
   const appSettings = useAppStore((s) => s.appSettings);
   const storageStats = useAppStore((s) => s.storageStats);
@@ -71,11 +76,20 @@ export function SettingsModal() {
   const systemTheme = usePreferencesStore((s) => s.systemTheme);
   const density = usePreferencesStore((s) => s.density);
   const codeFontSize = usePreferencesStore((s) => s.codeFontSize);
+  const autoCheckUpdates = usePreferencesStore((s) => s.autoCheckUpdates);
   const platformInfo = usePreferencesStore((s) => s.platformInfo);
   const setLocale = usePreferencesStore((s) => s.setLocale);
   const setThemeMode = usePreferencesStore((s) => s.setThemeMode);
   const setDensity = usePreferencesStore((s) => s.setDensity);
   const setCodeFontSize = usePreferencesStore((s) => s.setCodeFontSize);
+  const setAutoCheckUpdates = usePreferencesStore((s) => s.setAutoCheckUpdates);
+
+  const currentVersion = useUpdaterStore((s) => s.currentVersion);
+  const updaterStatus = useUpdaterStore((s) => s.status);
+  const updateInfo = useUpdaterStore((s) => s.updateInfo);
+  const updaterError = useUpdaterStore((s) => s.error);
+  const checkForUpdates = useUpdaterStore((s) => s.checkForUpdates);
+  const openManualDownload = useUpdaterStore((s) => s.openManualDownload);
 
   const [tab, setTab] = useState<SettingsTab>("general");
   const [proxyPort, setProxyPort] = useState("8888");
@@ -413,6 +427,98 @@ export function SettingsModal() {
                   <Terminal className="h-3 w-3" aria-hidden="true" />
                   <span>{t("settings.installCli")}</span>
                 </Button>
+              </div>
+            </div>
+
+            {/* Software Updates & Version */}
+            <div className="space-y-3.5 rounded-[10px] border border-border bg-surface-subtle p-4">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="space-y-0.5">
+                  <p className="flex items-center gap-1.5 text-xs font-medium text-fg">
+                    <ArrowUpCircle className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
+                    <span>{t("updater.sectionTitle")}</span>
+                  </p>
+                  <p className="font-mono-code text-[11px] text-fg-muted">
+                    {t("updater.currentVersion", { version: currentVersion || "—" })}
+                  </p>
+                  {updaterStatus === "available" && updateInfo?.version && (
+                    <p className="text-[11px] font-medium text-success">
+                      {t("updater.statusAvailable", { version: updateInfo.version })}
+                    </p>
+                  )}
+                  {updaterStatus === "up-to-date" && (
+                    <p className="text-[11px] text-fg-secondary">{t("updater.statusUpToDate")}</p>
+                  )}
+                  {updaterStatus === "unconfigured" && (
+                    <p className="text-[11px] text-fg-muted">{t("updater.statusUnconfigured")}</p>
+                  )}
+                  {updaterStatus === "error" && updaterError && (
+                    <p className="text-[11px] text-danger break-words">
+                      {t("updater.statusError", { error: updaterError })}
+                    </p>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {updaterStatus === "available" && updateInfo?.version ? (
+                    <Button
+                      variant="primary"
+                      size="xs"
+                      onClick={() => {
+                        setOpen(false);
+                        setUpdateModalOpen(true);
+                      }}
+                    >
+                      <ArrowUpCircle className="h-3 w-3" aria-hidden="true" />
+                      <span>{t("updater.viewUpdate", { version: updateInfo.version })}</span>
+                    </Button>
+                  ) : (
+                    <Button
+                      variant="secondary"
+                      size="xs"
+                      loading={updaterStatus === "checking"}
+                      disabled={
+                        updaterStatus === "checking" ||
+                        updaterStatus === "downloading" ||
+                        updaterStatus === "verifying" ||
+                        updaterStatus === "installing" ||
+                        updaterStatus === "restarting"
+                      }
+                      onClick={() => void checkForUpdates({ silent: false })}
+                    >
+                      {updaterStatus !== "checking" && (
+                        <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                      )}
+                      <span>
+                        {updaterStatus === "checking"
+                          ? t("updater.checking")
+                          : t("updater.checkNow")}
+                      </span>
+                    </Button>
+                  )}
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    onClick={() => void openManualDownload()}
+                  >
+                    <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                    <span>{t("updater.releasesLink")}</span>
+                  </Button>
+                </div>
+              </div>
+
+              <div className="h-px bg-border-subtle" />
+
+              <div className="flex items-start justify-between gap-4">
+                <div className="space-y-0.5">
+                  <p className="text-xs font-medium text-fg">{t("updater.autoCheck")}</p>
+                  <p className="text-[11px] text-fg-muted">{t("updater.autoCheckHelp")}</p>
+                </div>
+                <Switch
+                  checked={autoCheckUpdates}
+                  onChange={setAutoCheckUpdates}
+                  ariaLabel={t("updater.autoCheck")}
+                />
               </div>
             </div>
           </div>

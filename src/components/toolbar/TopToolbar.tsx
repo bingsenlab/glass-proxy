@@ -42,6 +42,7 @@ import { isTauriRuntime, toggleWindowMaximize } from "@/services/tauriBridge";
 import { useAppStore } from "@/store/useAppStore";
 import { useLayoutStore } from "@/store/useLayoutStore";
 import { usePreferencesStore } from "@/store/usePreferencesStore";
+import { useUpdaterStore } from "@/store/useUpdaterStore";
 import { SearchBar } from "./SearchBar";
 
 function shortUpstreamLabel(url: string): string {
@@ -58,6 +59,13 @@ export function TopToolbar() {
   const toolbarRef = useRef<HTMLDivElement>(null);
 
   const platformInfo = usePreferencesStore((s) => s.platformInfo);
+  const skippedUpdateVersion = usePreferencesStore((s) => s.skippedUpdateVersion);
+  const updateInfo = useUpdaterStore((s) => s.updateInfo);
+  const hasVisibleUpdate = Boolean(
+    updateInfo?.available &&
+      updateInfo.version &&
+      updateInfo.version !== skippedUpdateVersion,
+  );
 
   const recording = useAppStore((s) => s.recording);
   const localCapture = useAppStore((s) => s.localCapture);
@@ -1116,11 +1124,25 @@ export function TopToolbar() {
             type="button"
             data-toolbar-item="true"
             onClick={() => setSettingsModalOpen(true)}
-            aria-label={t("toolbar.settingsTip")}
-            title={t("toolbar.settingsTip")}
-            className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-[6px] border border-transparent text-fg-muted transition-colors hover:bg-surface-hover hover:text-fg"
+            aria-label={
+              hasVisibleUpdate && updateInfo?.version
+                ? t("updater.settingsUpdateTip", { version: updateInfo.version })
+                : t("toolbar.settingsTip")
+            }
+            title={
+              hasVisibleUpdate && updateInfo?.version
+                ? t("updater.settingsUpdateTip", { version: updateInfo.version })
+                : t("toolbar.settingsTip")
+            }
+            className="relative flex h-7 w-7 cursor-pointer items-center justify-center rounded-[6px] border border-transparent text-fg-muted transition-colors hover:bg-surface-hover hover:text-fg"
           >
             <Settings className="h-3.5 w-3.5" aria-hidden="true" />
+            {hasVisibleUpdate && (
+              <span
+                aria-hidden="true"
+                className="absolute top-1 end-1 h-1.5 w-1.5 rounded-full bg-success"
+              />
+            )}
           </button>
         </div>
       </div>

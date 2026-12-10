@@ -12,6 +12,8 @@ const STORAGE_THEME = "glassproxy.theme";
 const STORAGE_LOCALE = "glassproxy.locale";
 const STORAGE_DENSITY = "glassproxy.density";
 const STORAGE_CODE_FONT = "glassproxy.codeFontSize";
+const STORAGE_AUTO_CHECK_UPDATES = "glassproxy.autoCheckUpdates";
+const STORAGE_SKIPPED_UPDATE_VERSION = "glassproxy.skippedUpdateVersion";
 
 function safeGetItem(key: string): string | null {
   try {
@@ -75,6 +77,17 @@ function detectInitialCodeFontSize(): CodeFontSize {
   return 12;
 }
 
+function detectInitialAutoCheckUpdates(): boolean {
+  const stored = safeGetItem(STORAGE_AUTO_CHECK_UPDATES);
+  if (stored === "false") return false;
+  return true;
+}
+
+function detectInitialSkippedUpdateVersion(): string | null {
+  const stored = safeGetItem(STORAGE_SKIPPED_UPDATE_VERSION)?.trim();
+  return stored ? stored : null;
+}
+
 function applyThemeToDom(mode: ThemeMode): void {
   if (typeof document === "undefined") return;
   let meta = document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]');
@@ -115,6 +128,8 @@ interface PreferencesState {
   locale: AppLocale;
   density: UiDensity;
   codeFontSize: CodeFontSize;
+  autoCheckUpdates: boolean;
+  skippedUpdateVersion: string | null;
   platformInfo: PlatformInfo;
   initialized: boolean;
 
@@ -123,6 +138,8 @@ interface PreferencesState {
   setLocale: (locale: AppLocale) => void;
   setDensity: (density: UiDensity) => void;
   setCodeFontSize: (size: CodeFontSize) => void;
+  setAutoCheckUpdates: (enabled: boolean) => void;
+  setSkippedUpdateVersion: (version: string | null) => void;
 }
 
 let mediaListenerAttached = false;
@@ -137,6 +154,8 @@ export const usePreferencesStore = create<PreferencesState>((set, get) => ({
   locale: detectInitialLocale(),
   density: detectInitialDensity(),
   codeFontSize: detectInitialCodeFontSize(),
+  autoCheckUpdates: detectInitialAutoCheckUpdates(),
+  skippedUpdateVersion: detectInitialSkippedUpdateVersion(),
   platformInfo: {
     os:
       typeof navigator !== "undefined" && /mac/i.test(navigator.platform || navigator.userAgent)
@@ -232,5 +251,20 @@ export const usePreferencesStore = create<PreferencesState>((set, get) => ({
     safeSetItem(STORAGE_CODE_FONT, String(size));
     applyCodeFontSizeToDom(size);
     set({ codeFontSize: size });
+  },
+
+  setAutoCheckUpdates: (enabled) => {
+    safeSetItem(STORAGE_AUTO_CHECK_UPDATES, enabled ? "true" : "false");
+    set({ autoCheckUpdates: enabled });
+  },
+
+  setSkippedUpdateVersion: (version) => {
+    const clean = version?.trim() || null;
+    if (clean) {
+      safeSetItem(STORAGE_SKIPPED_UPDATE_VERSION, clean);
+    } else {
+      safeRemoveItem(STORAGE_SKIPPED_UPDATE_VERSION);
+    }
+    set({ skippedUpdateVersion: clean });
   },
 }));

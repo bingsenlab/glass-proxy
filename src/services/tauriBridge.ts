@@ -5,6 +5,7 @@ import type {
   AdbDeviceList,
   AndroidCertExportResult,
   AppSettings,
+  AppVersionInfo,
   CaCertStatus,
   EngineConnectionInfo,
   ExportCaBundleResult,
@@ -23,6 +24,7 @@ import type {
   UpdateAgentAccessResponse,
   UpdateAppSettingsArgs,
   UpdateAppSettingsResult,
+  UpdateCheckResult,
   UpstreamTestResult,
 } from "@/types/ipc";
 
@@ -217,4 +219,20 @@ export async function syncTrayState(args: SyncTrayStateArgs): Promise<void> {
 export async function toggleWindowMaximize(): Promise<void> {
   if (!isTauriRuntime()) return;
   await getCurrentWindow().toggleMaximize();
+}
+
+export async function getAppVersion(): Promise<AppVersionInfo> {
+  return invoke<AppVersionInfo>("get_app_version");
+}
+
+export async function checkForUpdate(): Promise<UpdateCheckResult> {
+  return invoke<UpdateCheckResult>("check_for_update");
+}
+
+export async function downloadAndInstallUpdate(): Promise<void> {
+  return invoke<void>("download_and_install_update");
+}
+
+export async function openReleasePage(url?: string): Promise<void> {
+  return invoke<void>("open_release_page", { url: url ?? null });
 }

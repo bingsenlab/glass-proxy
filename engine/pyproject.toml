@@ -1,6 +1,6 @@
 [project]
 name = "glass-engine"
-version = "0.3.0"
+version = "0.3.1"
 description = "GlassProxy mitmproxy sidecar engine with SQLite WAL+FTS5 storage and local control API"
 license = { text = "MIT" }
 authors = [{ name = "BingsenLab" }]

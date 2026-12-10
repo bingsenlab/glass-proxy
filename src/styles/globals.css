@@ -935,6 +935,10 @@
     cursor: not-allowed;
   }
 
+  .gp-progress-fill {
+    background-color: var(--gp-accent);
+  }
+
   /* Form validation: Frosted Grid error border + soft 3px 16% outer halo */
   input.gp-field:user-invalid,
   textarea.gp-field:user-invalid,
