@@ -2,6 +2,7 @@ import {
   AlertTriangle,
   ArrowRightLeft,
   Binary,
+  Bot,
   ChevronDown,
   ChevronRight,
   Columns2,
@@ -84,6 +85,7 @@ export function TopToolbar() {
   const caCert = useAppStore((s) => s.caCert);
   const connection = useAppStore((s) => s.connection);
   const appSettings = useAppStore((s) => s.appSettings);
+  const mcpLanStatus = useAppStore((s) => s.mcpLanStatus);
   const adbDevices = useAppStore((s) => s.adbDevices);
   const busyProxy = useAppStore((s) => s.busyProxy);
   const busyLocalCapture = useAppStore((s) => s.busyLocalCapture);
@@ -124,6 +126,7 @@ export function TopToolbar() {
   const setHostMappingModalOpen = useLayoutStore((s) => s.setHostMappingModalOpen);
   const setNetworkModalOpen = useLayoutStore((s) => s.setNetworkModalOpen);
   const setRulesBundleModalOpen = useLayoutStore((s) => s.setRulesBundleModalOpen);
+  const openAgentHubModal = useLayoutStore((s) => s.openAgentHubModal);
 
   // Roving tabindex fallback only when native `focusgroup` is unsupported
   useEffect(() => {
@@ -214,6 +217,12 @@ export function TopToolbar() {
     activeHooksCount +
     activeHostMapCount +
     (networkConditionActive ? 1 : 0);
+
+  const agentAccessMode = appSettings?.agentAccessMode ?? "debug";
+  const mcpLanRunning = Boolean(mcpLanStatus?.running && mcpLanStatus.port);
+  const mcpLanSessionCount = mcpLanStatus?.activeSessions.length ?? 0;
+  const ephemeralAgentRuleCount =
+    (rewriteRules?.ephemeral_count ?? 0) + (sslRules?.ephemeral_rules?.length ?? 0);
 
   const proxyEnabled = systemProxy?.enabled ?? false;
   const proxyShadowed =
@@ -878,6 +887,51 @@ export function TopToolbar() {
               <span>{t("toolbar.pausedBadge", { count: pausedCount })}</span>
             </button>
           )}
+
+          {/* Agent & MCP Collaboration Hub pill */}
+          <button
+            type="button"
+            data-toolbar-item="true"
+            onClick={() => openAgentHubModal(mcpLanRunning ? "mcp" : "overview")}
+            aria-label={t("toolbar.agentHubTip")}
+            title={t("toolbar.agentHubTip")}
+            className={`gp-toolbar-pill flex h-7 cursor-pointer items-center gap-1.5 rounded-[var(--gp-radius-control)] border px-2.5 text-xs font-medium transition-colors ${
+              agentAccessMode === "off"
+                ? "border-border bg-field text-fg-muted shadow-[var(--gp-shadow-low)] hover:bg-surface-hover hover:text-fg"
+                : mcpLanRunning
+                  ? "border-cyan/35 bg-cyan-soft text-cyan hover:border-cyan/50"
+                  : ephemeralAgentRuleCount > 0
+                    ? "border-accent/35 bg-accent-soft text-accent hover:border-accent/50"
+                    : "border-border bg-field text-fg-secondary shadow-[var(--gp-shadow-low)] hover:bg-surface-hover hover:text-fg"
+            }`}
+          >
+            <Bot className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <span className="hidden lg:inline">
+              {agentAccessMode === "off"
+                ? t("toolbar.agentOff")
+                : mcpLanRunning && mcpLanStatus?.port
+                  ? t("toolbar.agentLanBadge", { port: mcpLanStatus.port })
+                  : agentAccessMode === "read"
+                    ? t("toolbar.agentRead")
+                    : t("toolbar.agentHub")}
+            </span>
+            {mcpLanRunning && (
+              <span
+                aria-hidden="true"
+                className="h-1.5 w-1.5 rounded-full bg-cyan"
+              />
+            )}
+            {mcpLanSessionCount > 0 && (
+              <span className="rounded-[var(--gp-radius-badge)] bg-cyan px-1.5 py-0.2 font-mono-code text-[10px] font-medium text-canvas">
+                {mcpLanSessionCount}
+              </span>
+            )}
+            {mcpLanSessionCount === 0 && ephemeralAgentRuleCount > 0 && (
+              <span className="rounded-[var(--gp-radius-badge)] bg-accent px-1.5 py-0.2 font-mono-code text-[10px] font-medium text-accent-fg">
+                {ephemeralAgentRuleCount}
+              </span>
+            )}
+          </button>
 
           <PopoverPanel
             align="end"

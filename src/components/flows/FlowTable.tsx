@@ -156,6 +156,20 @@ export function FlowTable() {
     [api, showToast, t],
   );
 
+  const handleCopyAgentContext = useCallback(
+    async (flow: FlowSummary) => {
+      if (!api) return;
+      try {
+        const ctx = await api.getFlowDebugContext(flow.id);
+        await navigator.clipboard.writeText(ctx.markdown);
+        showToast("success", t("toast.copiedAgentContext"));
+      } catch (err) {
+        showToast("error", err instanceof Error ? err.message : t("toast.clipboardDenied"));
+      }
+    },
+    [api, showToast, t],
+  );
+
   const handleCopyCode = useCallback(
     async (flow: FlowSummary, lang: CodeExportLang, label: string) => {
       if (!api) return;
@@ -395,6 +409,7 @@ export function FlowTable() {
           onClose={() => setCtxMenu(null)}
           onCopyUrl={(f) => void handleCopyUrl(f)}
           onCopyCurl={(f) => void handleCopyCurl(f)}
+          onCopyAgentContext={(f) => void handleCopyAgentContext(f)}
           onCopyCode={(f, lang, label) => void handleCopyCode(f, lang, label)}
           onExportHar={(f) => void exportHar({ flowIds: [f.id] })}
           onFilterHost={(h) => setHostFilter(h)}

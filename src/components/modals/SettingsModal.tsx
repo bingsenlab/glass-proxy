@@ -1,5 +1,6 @@
 import {
   ArrowUpCircle,
+  Bot,
   Check,
   ExternalLink,
   FolderOpen,
@@ -284,6 +285,7 @@ export function SettingsModal() {
   const open = useLayoutStore((s) => s.settingsModalOpen);
   const setOpen = useLayoutStore((s) => s.setSettingsModalOpen);
   const setUpdateModalOpen = useLayoutStore((s) => s.setUpdateModalOpen);
+  const openAgentHubModal = useLayoutStore((s) => s.openAgentHubModal);
 
   const appSettings = useAppStore((s) => s.appSettings);
   const storageStats = useAppStore((s) => s.storageStats);
@@ -657,6 +659,17 @@ export function SettingsModal() {
                 >
                   <Terminal className="h-3 w-3" aria-hidden="true" />
                   <span>{t("settings.installCli")}</span>
+                </Button>
+                <Button
+                  variant="primary"
+                  size="xs"
+                  onClick={() => {
+                    setOpen(false);
+                    openAgentHubModal("mcp");
+                  }}
+                >
+                  <Bot className="h-3 w-3" aria-hidden="true" />
+                  <span>{t("settings.openAgentHub")}</span>
                 </Button>
               </div>
             </div>

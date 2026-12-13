@@ -2,6 +2,7 @@ import { create } from "zustand";
 
 export type SplitDirection = "vertical" | "horizontal";
 export type MobileModalTab = "wifi" | "wireguard" | "devtools";
+export type AgentHubModalTab = "overview" | "mcp" | "setup";
 
 export interface RulesModalPrefill {
   tab: "local" | "remote";
@@ -42,6 +43,8 @@ interface LayoutState {
   hostMappingModalOpen: boolean;
   networkModalOpen: boolean;
   rulesBundleModalOpen: boolean;
+  agentHubModalOpen: boolean;
+  agentHubModalTab: AgentHubModalTab;
 
   toggleSidebar: () => void;
   setSidebarWidth: (width: number) => void;
@@ -73,6 +76,9 @@ interface LayoutState {
   setHostMappingModalOpen: (open: boolean) => void;
   setNetworkModalOpen: (open: boolean) => void;
   setRulesBundleModalOpen: (open: boolean) => void;
+  setAgentHubModalOpen: (open: boolean) => void;
+  setAgentHubModalTab: (tab: AgentHubModalTab) => void;
+  openAgentHubModal: (tab?: AgentHubModalTab) => void;
 }
 
 export function isAnyModalOpenState(s: LayoutState): boolean {
@@ -94,7 +100,8 @@ export function isAnyModalOpenState(s: LayoutState): boolean {
     s.sessionsModalOpen ||
     s.hostMappingModalOpen ||
     s.networkModalOpen ||
-    s.rulesBundleModalOpen
+    s.rulesBundleModalOpen ||
+    s.agentHubModalOpen
   );
 }
 
@@ -128,6 +135,8 @@ export const useLayoutStore = create<LayoutState>((set) => ({
   hostMappingModalOpen: false,
   networkModalOpen: false,
   rulesBundleModalOpen: false,
+  agentHubModalOpen: false,
+  agentHubModalTab: "overview",
 
   toggleSidebar: () => set((s) => ({ sidebarOpen: !s.sidebarOpen })),
   setSidebarWidth: (width) => set({ sidebarWidth: Math.max(176, Math.min(380, width)) }),
@@ -173,4 +182,11 @@ export const useLayoutStore = create<LayoutState>((set) => ({
   setHostMappingModalOpen: (open) => set({ hostMappingModalOpen: open }),
   setNetworkModalOpen: (open) => set({ networkModalOpen: open }),
   setRulesBundleModalOpen: (open) => set({ rulesBundleModalOpen: open }),
+  setAgentHubModalOpen: (open) => set({ agentHubModalOpen: open }),
+  setAgentHubModalTab: (tab) => set({ agentHubModalTab: tab }),
+  openAgentHubModal: (tab) =>
+    set((s) => ({
+      agentHubModalOpen: true,
+      agentHubModalTab: tab ?? s.agentHubModalTab,
+    })),
 }));

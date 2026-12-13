@@ -510,6 +510,117 @@ export interface StoragePruneResult {
 }
 
 export type AgentAccessMode = "off" | "read" | "debug";
+export type LanMcpAccessMode = "read" | "debug";
+
+export interface McpSessionInfo {
+  sessionId: string;
+  peerIp: string;
+  clientName: string | null;
+  clientVersion: string | null;
+  protocolVersion: string;
+  connectedAtMs: number;
+  lastSeenAtMs: number;
+  requestCount: number;
+}
+
+export interface McpHttpStatus {
+  running: boolean;
+  enabled: boolean;
+  bindHost: string;
+  port: number;
+  requestedPort: number;
+  portFallback: boolean;
+  accessMode: LanMcpAccessMode;
+  effectiveAccessMode: AgentAccessMode;
+  allowUnredacted: boolean;
+  localHostname: string | null;
+  activeSessions: McpSessionInfo[];
+  lastError: string | null;
+}
+
+export interface McpLanTokenView {
+  token: string;
+  createdAtMs: number;
+  rotatedAtMs: number;
+}
+
+export interface McpSecurityEvent {
+  tsMs: number;
+  kind: string;
+  peerIp: string;
+  status: number;
+  detail: string;
+}
+
+export interface UpdateMcpLanConfigArgs {
+  enabled?: boolean;
+  port?: number;
+  accessMode?: LanMcpAccessMode;
+  allowUnredacted?: boolean;
+}
+
+export interface UpdateMcpLanConfigResponse {
+  status: McpHttpStatus;
+  settings: AppSettings;
+}
+
+export interface RotateMcpLanTokenResponse {
+  token: string;
+  rotatedAtMs: number;
+  status: McpHttpStatus;
+}
+
+export interface CliInstallStatus {
+  inPath: boolean;
+  pathResolved: string | null;
+  bundledPath: string | null;
+  bundledExists: boolean;
+  suggestedCommand: string;
+}
+
+export interface SkillTargetStatus {
+  target: string;
+  path: string;
+  status: "not_installed" | "up_to_date" | "outdated" | "modified" | "unmanaged";
+  managed: boolean;
+  installed_version: string | null;
+  bundled_version: string;
+  needs_update: boolean;
+  auto_updatable: boolean;
+}
+
+export interface SkillStatusSummary {
+  skill: string;
+  bundled_version: string;
+  bundled_sha256: string;
+  installed_count: number;
+  outdated_count: number;
+  modified_count: number;
+  targets: SkillTargetStatus[];
+  warnings: string[];
+}
+
+export interface AgentActivityEntry {
+  id: string;
+  ts_ms: number;
+  transport: string;
+  client: string | null;
+  peer: string | null;
+  tool: string | null;
+  operation: string;
+  method: string;
+  path: string;
+  status: number;
+  duration_ms: number;
+  mutating: boolean;
+}
+
+export interface FlowDebugContextResult {
+  flow_id: string;
+  seq_id: number | null;
+  redacted: boolean;
+  markdown: string;
+}
 
 export interface AppSettings {
   proxyPort: number;
@@ -524,6 +635,10 @@ export interface AppSettings {
   adbAutoReverse: boolean;
   agentAccessMode?: AgentAccessMode;
   allowCliUnredacted?: boolean;
+  mcpLanEnabled?: boolean;
+  mcpLanPort?: number;
+  mcpLanAccessMode?: LanMcpAccessMode;
+  mcpLanAllowUnredacted?: boolean;
   dataDir: string;
 }
 
@@ -677,5 +792,6 @@ export type ServerWsMessage =
   | { type: "host_mapping.changed"; host_mapping: HostMappingConfig }
   | { type: "network_profile.changed"; network_profile: NetworkProfileConfig }
   | { type: "ca_cert.changed"; fingerprint_sha256: string }
+  | { type: "agent.activity"; entry: AgentActivityEntry }
   | { type: "heartbeat"; ts_ms: number }
   | { type: "pong"; ts_ms: number };

@@ -1,5 +1,6 @@
 import {
   ArrowRightLeft,
+  Bot,
   Code2,
   Copy,
   Download,
@@ -40,6 +41,7 @@ interface FlowContextMenuProps {
   onClose: () => void;
   onCopyUrl: (flow: FlowSummary) => void;
   onCopyCurl: (flow: FlowSummary) => void;
+  onCopyAgentContext: (flow: FlowSummary) => void;
   onCopyCode: (flow: FlowSummary, lang: CodeExportLang, label: string) => void;
   onExportHar: (flow: FlowSummary) => void;
   onFilterHost: (host: string) => void;
@@ -64,6 +66,7 @@ export function FlowContextMenu({
   onClose,
   onCopyUrl,
   onCopyCurl,
+  onCopyAgentContext,
   onCopyCode,
   onExportHar,
   onFilterHost,
@@ -295,6 +298,17 @@ export function FlowContextMenu({
           >
             <Terminal className="h-3.5 w-3.5 text-fg-muted" aria-hidden="true" />
             <span>{t("ctx.copyCurl")}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              onCopyAgentContext(flow);
+              onClose();
+            }}
+            className="flex w-full cursor-pointer items-center gap-2.5 rounded-[6px] px-2.5 py-1.5 hover:bg-surface-hover"
+          >
+            <Bot className="h-3.5 w-3.5 text-cyan" aria-hidden="true" />
+            <span>{t("ctx.copyAgentContext")}</span>
           </button>
           <button
             type="button"

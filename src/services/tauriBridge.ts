@@ -7,6 +7,7 @@ import type {
   AppSettings,
   AppVersionInfo,
   CaCertStatus,
+  CliInstallStatus,
   EngineConnectionInfo,
   ExportCaBundleResult,
   ExportWireGuardKeysResult,
@@ -15,9 +16,13 @@ import type {
   InstallCliResult,
   IosSimulatorList,
   LanInterface,
+  McpHttpStatus,
+  McpLanTokenView,
   PlatformInfo,
+  RotateMcpLanTokenResponse,
   SavedAttachmentResult,
   SetWireGuardResult,
+  SkillStatusSummary,
   SyncTrayStateArgs,
   SystemProxyStatus,
   UpdateAgentAccessArgs,
@@ -25,6 +30,8 @@ import type {
   UpdateAppSettingsArgs,
   UpdateAppSettingsResult,
   UpdateCheckResult,
+  UpdateMcpLanConfigArgs,
+  UpdateMcpLanConfigResponse,
   UpstreamTestResult,
 } from "@/types/ipc";
 
@@ -198,6 +205,53 @@ export async function rotateCliToken(): Promise<UpdateAgentAccessResponse> {
 
 export async function installCliToPath(): Promise<InstallCliResult> {
   return invoke<InstallCliResult>("install_cli_to_path");
+}
+
+export async function getMcpLanStatus(): Promise<McpHttpStatus> {
+  return invoke<McpHttpStatus>("get_mcp_lan_status");
+}
+
+export async function getMcpLanToken(): Promise<McpLanTokenView> {
+  return invoke<McpLanTokenView>("get_mcp_lan_token");
+}
+
+export async function updateMcpLanConfig(
+  args: UpdateMcpLanConfigArgs,
+): Promise<UpdateMcpLanConfigResponse> {
+  return invoke<UpdateMcpLanConfigResponse>("update_mcp_lan_config", { args });
+}
+
+export async function rotateMcpLanToken(): Promise<RotateMcpLanTokenResponse> {
+  return invoke<RotateMcpLanTokenResponse>("rotate_mcp_lan_token");
+}
+
+export async function disconnectMcpLanSession(sessionId: string): Promise<McpHttpStatus> {
+  return invoke<McpHttpStatus>("disconnect_mcp_lan_session", { sessionId });
+}
+
+export async function getCliInstallStatus(): Promise<CliInstallStatus> {
+  return invoke<CliInstallStatus>("get_cli_install_status");
+}
+
+export async function getSkillStatus(): Promise<SkillStatusSummary> {
+  return invoke<SkillStatusSummary>("get_skill_status");
+}
+
+export async function installAgentSkill(
+  target: string,
+  force = false,
+): Promise<Record<string, unknown>> {
+  return invoke<Record<string, unknown>>("install_agent_skill", { target, force });
+}
+
+export async function updateAgentSkill(
+  target?: string | null,
+  force = false,
+): Promise<Record<string, unknown>> {
+  return invoke<Record<string, unknown>>("update_agent_skill", {
+    target: target ?? null,
+    force,
+  });
 }
 
 export async function setWireGuardState(

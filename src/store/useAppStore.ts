@@ -10,11 +10,13 @@ import {
   adbRestoreProxy as ipcAdbRestoreProxy,
   adbSetProxy as ipcAdbSetProxy,
   adbToggleReverse as ipcAdbToggleReverse,
+  disconnectMcpLanSession as ipcDisconnectMcpLanSession,
   exportCaBundle as ipcExportCaBundle,
   exportWireGuardKeys as ipcExportWireGuardKeys,
   getAppSettings,
   getCaCertStatus,
   getEngineConnection,
+  getMcpLanStatus as ipcGetMcpLanStatus,
   getNetworkInterfaces,
   getSystemProxyStatus,
   importCaBundle as ipcImportCaBundle,
@@ -26,14 +28,17 @@ import {
   restartEngine,
   revealCaCert,
   rotateCliToken as ipcRotateCliToken,
+  rotateMcpLanToken as ipcRotateMcpLanToken,
   setWireGuardState as ipcSetWireGuardState,
   toggleSystemProxy,
   updateAgentAccess as ipcUpdateAgentAccess,
   updateAppSettings as ipcUpdateAppSettings,
+  updateMcpLanConfig as ipcUpdateMcpLanConfig,
 } from "@/services/tauriBridge";
 import type {
   AdbDeviceList,
   AgentAccessMode,
+  AgentActivityEntry,
   AppSettings,
   BreakpointModifications,
   BreakpointsConfig,
@@ -48,6 +53,8 @@ import type {
   ImportCaBundleResult,
   ImportWireGuardKeysResult,
   LanInterface,
+  McpHttpStatus,
+  McpSecurityEvent,
   NetworkProfileConfig,
   PausedBreakpointSummary,
   ProtoMappingRule,
@@ -58,6 +65,7 @@ import type {
   StorageStats,
   SystemProxyStatus,
   UpdateAppSettingsArgs,
+  UpdateMcpLanConfigArgs,
 } from "@/types/ipc";
 import { t as tr } from "@/i18n";
 import { formatBytes, hasFreeTextQuery } from "@/utils/format";
@@ -108,6 +116,10 @@ interface AppStoreState {
   caCert: CaCertStatus | null;
   lanInterfaces: LanInterface[];
   adbDevices: AdbDeviceList | null;
+  mcpLanStatus: McpHttpStatus | null;
+  agentActivity: AgentActivityEntry[];
+  lastAgentActivityAtMs: number;
+  busyMcpLan: boolean;
   busyProxy: boolean;
   busyLocalCapture: boolean;
   busyWireguard: boolean;
@@ -184,6 +196,12 @@ interface AppStoreState {
   updateAgentAccess: (args: { agentAccessMode?: AgentAccessMode; allowCliUnredacted?: boolean }) => Promise<boolean>;
   rotateCliToken: () => Promise<boolean>;
   installCliToPath: () => Promise<void>;
+  refreshMcpLanStatus: () => Promise<McpHttpStatus | null>;
+  updateMcpLanConfig: (args: UpdateMcpLanConfigArgs) => Promise<boolean>;
+  rotateMcpLanToken: () => Promise<string | null>;
+  disconnectMcpLanSession: (sessionId: string) => Promise<void>;
+  clearAgentActivity: () => Promise<void>;
+  clearAllEphemeralRules: () => Promise<void>;
   toggleProxy: () => Promise<void>;
   installCert: () => Promise<void>;
   revealCert: () => Promise<void>;
@@ -208,7 +226,12 @@ let inflightBootstrap: Promise<void> | null = null;
 let crashListenerRegistered = false;
 let toastSeq = 1;
 let caStatusSeq = 0;
-let appSettingsSeq = 0;
+let appSettingsReadSeq = 0;
+let appSettingsMutationSeq = 0;
+let appSettingsMutationsInFlight = 0;
+let mcpLanReadSeq = 0;
+let mcpLanMutationSeq = 0;
+let mcpLanMutationsInFlight = 0;
 let wireguardStateSeq = 0;
 let adbRefreshSeq = 0;
 function mergeAdbDeviceList(
@@ -536,6 +559,13 @@ export const useAppStore = create<AppStoreState>((set, get) => {
             }));
           });
       },
+      onAgentActivity: (entry) => {
+        if (activeWsClient !== ws) return;
+        set((prev) => ({
+          agentActivity: [entry, ...prev.agentActivity.filter((e) => e.id !== entry.id)].slice(0, 100),
+          lastAgentActivityAtMs: entry.ts_ms || Date.now(),
+        }));
+      },
     });
     activeWsClient = ws;
     ws.connect();
@@ -552,6 +582,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       sessionsResp,
       hostMapping,
       networkProfile,
+      activityResp,
     ] = await Promise.all([
       api.listFlows({ limit: 500 }),
       api.getFacets(),
@@ -563,6 +594,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       api.listSessions(),
       api.getHostMapping(),
       api.getNetworkProfile(),
+      api.getAgentActivity(100).catch(() => ({ items: [] as AgentActivityEntry[] })),
     ]);
     if (get().api !== api) return;
     useFlowStore.getState().setViewingSessionId(null);
@@ -583,6 +615,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       networkProfile,
       sessions: sessionsResp.sessions,
       storageStats: sessionsResp.storage,
+      agentActivity: activityResp.items,
       sessionRevision: prev.sessionRevision + 1,
     }));
   };
@@ -620,6 +653,10 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     caCert: null,
     lanInterfaces: [],
     adbDevices: null,
+    mcpLanStatus: null,
+    agentActivity: [],
+    lastAgentActivityAtMs: 0,
+    busyMcpLan: false,
     busyProxy: false,
     busyLocalCapture: false,
     busyWireguard: false,
@@ -695,6 +732,30 @@ export const useAppStore = create<AppStoreState>((set, get) => {
                 void get().toggleRecording();
               }
             });
+            void listen<McpSecurityEvent>("mcp-lan-event", (event) => {
+              const ev = event.payload;
+              const entry: AgentActivityEntry = {
+                id: `lan-${ev.tsMs}-${Math.random().toString(36).slice(2, 7)}`,
+                ts_ms: ev.tsMs,
+                transport: "mcp-http-lan",
+                client: null,
+                peer: ev.peerIp,
+                tool: ev.kind,
+                operation: ev.detail,
+                method: "MCP",
+                path: "/mcp",
+                status: ev.status,
+                duration_ms: 0,
+                mutating: false,
+              };
+              set((prev) => ({
+                agentActivity: [entry, ...prev.agentActivity].slice(0, 100),
+                lastAgentActivityAtMs: ev.tsMs || Date.now(),
+              }));
+              if (ev.kind === "session_connected" || ev.kind === "session_closed") {
+                void get().refreshMcpLanStatus();
+              }
+            });
           }
 
           const conn = await getEngineConnection();
@@ -735,12 +796,16 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     refreshPlatformState: async () => {
       if (!isTauriRuntime()) return;
       const certSeq = ++caStatusSeq;
-      const settingsSeq = ++appSettingsSeq;
-      const [proxyRes, certRes, netRes, settingsRes] = await Promise.allSettled([
+      const settingsReadSeq = ++appSettingsReadSeq;
+      const settingsMutSeq = appSettingsMutationSeq;
+      const mcpReadSeq = ++mcpLanReadSeq;
+      const mcpMutSeq = mcpLanMutationSeq;
+      const [proxyRes, certRes, netRes, settingsRes, mcpRes] = await Promise.allSettled([
         getSystemProxyStatus(),
         getCaCertStatus(),
         getNetworkInterfaces(),
         getAppSettings(),
+        ipcGetMcpLanStatus(),
       ]);
       set({
         systemProxy: proxyRes.status === "fulfilled" ? proxyRes.value : get().systemProxy,
@@ -750,9 +815,19 @@ export const useAppStore = create<AppStoreState>((set, get) => {
             : get().caCert,
         lanInterfaces: netRes.status === "fulfilled" ? netRes.value : get().lanInterfaces,
         appSettings:
-          settingsRes.status === "fulfilled" && settingsSeq === appSettingsSeq
+          settingsRes.status === "fulfilled" &&
+          settingsReadSeq === appSettingsReadSeq &&
+          settingsMutSeq === appSettingsMutationSeq &&
+          appSettingsMutationsInFlight === 0
             ? settingsRes.value
             : get().appSettings,
+        mcpLanStatus:
+          mcpRes.status === "fulfilled" &&
+          mcpReadSeq === mcpLanReadSeq &&
+          mcpMutSeq === mcpLanMutationSeq &&
+          mcpLanMutationsInFlight === 0
+            ? mcpRes.value
+            : get().mcpLanStatus,
       });
     },
 
@@ -841,14 +916,23 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       try {
         if (isTauriRuntime()) {
           // Toggle live WireGuard + persist startup preference atomically under host lifecycle locks
-          const res = await ipcSetWireGuardState(enabled, port);
-          ++appSettingsSeq;
+          appSettingsMutationsInFlight++;
+          const settingsMutSeq = ++appSettingsMutationSeq;
+          ++appSettingsReadSeq;
+          let res;
+          try {
+            res = await ipcSetWireGuardState(enabled, port);
+          } finally {
+            appSettingsMutationsInFlight = Math.max(0, appSettingsMutationsInFlight - 1);
+          }
+          ++appSettingsReadSeq;
           ++wireguardStateSeq;
           set({
             wireguardEnabled: res.enabled,
             wireguardPort: res.port,
             wireguardRestoreState: res.enabled ? "ok" : "idle",
-            appSettings: res.settings,
+            appSettings:
+              settingsMutSeq === appSettingsMutationSeq ? res.settings : get().appSettings,
             busyWireguard: false,
           });
           if (res.preferenceError) {
@@ -896,7 +980,8 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         // HTTP response or failed disable rollback, immediately resync both saved settings and live
         // engine WireGuard status — guarded by BOTH `appSettingsSeq` AND `wireguardStateSeq` so a
         // slow error-path snapshot can NEVER overwrite a newer retry or WS update!
-        const settingsSeq = ++appSettingsSeq;
+        const settingsReadSeq = ++appSettingsReadSeq;
+        const settingsMutSeq = appSettingsMutationSeq;
         const wgSeq = ++wireguardStateSeq;
         void Promise.allSettled([
           isTauriRuntime() ? getAppSettings() : Promise.resolve(null),
@@ -906,7 +991,9 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           if (
             settingsRes.status === "fulfilled" &&
             settingsRes.value !== null &&
-            settingsSeq === appSettingsSeq
+            settingsReadSeq === appSettingsReadSeq &&
+            settingsMutSeq === appSettingsMutationSeq &&
+            appSettingsMutationsInFlight === 0
           ) {
             patch.appSettings = settingsRes.value;
           }
@@ -934,14 +1021,23 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     disableWireGuardAutoStart: async () => {
       if (!isTauriRuntime() || get().busyWireguard) return;
       set({ busyWireguard: true });
+      appSettingsMutationsInFlight++;
+      const settingsMutSeq = ++appSettingsMutationSeq;
+      ++appSettingsReadSeq;
       try {
         const saved = await ipcUpdateAppSettings({ wireguardEnabled: false });
-        ++appSettingsSeq;
-        set({ appSettings: saved.settings, busyWireguard: false });
+        ++appSettingsReadSeq;
+        set({
+          appSettings:
+            settingsMutSeq === appSettingsMutationSeq ? saved.settings : get().appSettings,
+          busyWireguard: false,
+        });
         get().showToast("info", tr("mobile.wgAutoStartDisabledToast"));
       } catch (err) {
         set({ busyWireguard: false });
         get().showToast("error", extractErrorMessage(err));
+      } finally {
+        appSettingsMutationsInFlight = Math.max(0, appSettingsMutationsInFlight - 1);
       }
     },
 
@@ -1041,10 +1137,15 @@ export const useAppStore = create<AppStoreState>((set, get) => {
 
     setAdbAutoReverse: async (enabled) => {
       if (!isTauriRuntime()) return;
+      appSettingsMutationsInFlight++;
+      const settingsMutSeq = ++appSettingsMutationSeq;
+      ++appSettingsReadSeq;
       try {
         const res = await ipcUpdateAppSettings({ adbAutoReverse: enabled });
-        ++appSettingsSeq;
-        set({ appSettings: res.settings });
+        ++appSettingsReadSeq;
+        if (settingsMutSeq === appSettingsMutationSeq) {
+          set({ appSettings: res.settings });
+        }
         const port = get().connection?.proxyPort ?? res.settings.proxyPort ?? 8888;
         get().showToast(
           enabled ? "success" : "info",
@@ -1057,6 +1158,8 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         }
       } catch (err) {
         get().showToast("error", extractErrorMessage(err));
+      } finally {
+        appSettingsMutationsInFlight = Math.max(0, appSettingsMutationsInFlight - 1);
       }
     },
 
@@ -1865,10 +1968,15 @@ export const useAppStore = create<AppStoreState>((set, get) => {
 
     refreshAppSettings: async () => {
       if (!isTauriRuntime()) return;
-      const seq = ++appSettingsSeq;
+      const readSeq = ++appSettingsReadSeq;
+      const mutSeq = appSettingsMutationSeq;
       try {
         const settings = await getAppSettings();
-        if (seq === appSettingsSeq) {
+        if (
+          readSeq === appSettingsReadSeq &&
+          mutSeq === appSettingsMutationSeq &&
+          appSettingsMutationsInFlight === 0
+        ) {
           set({ appSettings: settings });
         }
       } catch {
@@ -1879,10 +1987,20 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     saveAppSettings: async (args) => {
       if (get().busyEngine) return false;
       set({ busyEngine: true });
+      appSettingsMutationsInFlight++;
+      const settingsMutSeq = ++appSettingsMutationSeq;
+      ++appSettingsReadSeq;
       try {
-        const res = await ipcUpdateAppSettings(args);
-        ++appSettingsSeq;
-        set({ appSettings: res.settings });
+        let res;
+        try {
+          res = await ipcUpdateAppSettings(args);
+        } finally {
+          appSettingsMutationsInFlight = Math.max(0, appSettingsMutationsInFlight - 1);
+        }
+        ++appSettingsReadSeq;
+        if (settingsMutSeq === appSettingsMutationSeq) {
+          set({ appSettings: res.settings });
+        }
         if (res.restarted && res.connection) {
           await attachEngineConnection(res.connection);
           await get().refreshPlatformState();
@@ -1911,12 +2029,21 @@ export const useAppStore = create<AppStoreState>((set, get) => {
 
     updateAgentAccess: async (args) => {
       if (!isTauriRuntime()) return false;
-      const seq = ++appSettingsSeq;
+      appSettingsMutationsInFlight++;
+      const settingsMutSeq = ++appSettingsMutationSeq;
+      ++appSettingsReadSeq;
       try {
-        const res = await ipcUpdateAgentAccess(args);
-        if (seq === appSettingsSeq) {
+        let res;
+        try {
+          res = await ipcUpdateAgentAccess(args);
+        } finally {
+          appSettingsMutationsInFlight = Math.max(0, appSettingsMutationsInFlight - 1);
+        }
+        ++appSettingsReadSeq;
+        if (settingsMutSeq === appSettingsMutationSeq) {
           set({ appSettings: res.settings });
         }
+        void get().refreshMcpLanStatus();
         get().showToast(
           "success",
           tr("toast.agentAccessUpdated", { mode: res.result.agentAccessMode }),
@@ -1930,10 +2057,13 @@ export const useAppStore = create<AppStoreState>((set, get) => {
 
     rotateCliToken: async () => {
       if (!isTauriRuntime()) return false;
-      const seq = ++appSettingsSeq;
+      appSettingsMutationsInFlight++;
+      const settingsMutSeq = ++appSettingsMutationSeq;
+      ++appSettingsReadSeq;
       try {
         const res = await ipcRotateCliToken();
-        if (seq === appSettingsSeq) {
+        ++appSettingsReadSeq;
+        if (settingsMutSeq === appSettingsMutationSeq) {
           set({ appSettings: res.settings });
         }
         get().showToast("success", tr("toast.cliTokenRotated"));
@@ -1941,6 +2071,8 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       } catch (err) {
         get().showToast("error", extractErrorMessage(err));
         return false;
+      } finally {
+        appSettingsMutationsInFlight = Math.max(0, appSettingsMutationsInFlight - 1);
       }
     },
 
@@ -1949,6 +2081,135 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       try {
         const res = await ipcInstallCliToPath();
         get().showToast(res.installed ? "success" : "info", res.message);
+      } catch (err) {
+        get().showToast("error", extractErrorMessage(err));
+      }
+    },
+
+    refreshMcpLanStatus: async () => {
+      if (!isTauriRuntime()) return null;
+      const readSeq = ++mcpLanReadSeq;
+      const mutSeq = mcpLanMutationSeq;
+      try {
+        const status = await ipcGetMcpLanStatus();
+        if (
+          readSeq === mcpLanReadSeq &&
+          mutSeq === mcpLanMutationSeq &&
+          mcpLanMutationsInFlight === 0
+        ) {
+          set({ mcpLanStatus: status });
+        }
+        return status;
+      } catch {
+        return null;
+      }
+    },
+
+    updateMcpLanConfig: async (args) => {
+      if (!isTauriRuntime()) return false;
+      set({ busyMcpLan: true });
+      appSettingsMutationsInFlight++;
+      mcpLanMutationsInFlight++;
+      const settingsMutSeq = ++appSettingsMutationSeq;
+      const mcpMutSeq = ++mcpLanMutationSeq;
+      ++appSettingsReadSeq;
+      ++mcpLanReadSeq;
+      try {
+        const res = await ipcUpdateMcpLanConfig(args);
+        ++appSettingsReadSeq;
+        ++mcpLanReadSeq;
+        set({
+          appSettings:
+            settingsMutSeq === appSettingsMutationSeq ? res.settings : get().appSettings,
+          mcpLanStatus: mcpMutSeq === mcpLanMutationSeq ? res.status : get().mcpLanStatus,
+          busyMcpLan: false,
+        });
+        if (args.enabled === true && res.status.running) {
+          get().showToast("success", tr("toast.mcpLanEnabled", { port: res.status.port }));
+        } else if (args.enabled === false) {
+          get().showToast("info", tr("toast.mcpLanDisabled"));
+        } else {
+          get().showToast("success", tr("toast.mcpLanUpdated"));
+        }
+        return true;
+      } catch (err) {
+        set({ busyMcpLan: false });
+        get().showToast("error", extractErrorMessage(err));
+        return false;
+      } finally {
+        appSettingsMutationsInFlight = Math.max(0, appSettingsMutationsInFlight - 1);
+        mcpLanMutationsInFlight = Math.max(0, mcpLanMutationsInFlight - 1);
+      }
+    },
+
+    rotateMcpLanToken: async () => {
+      if (!isTauriRuntime()) return null;
+      set({ busyMcpLan: true });
+      mcpLanMutationsInFlight++;
+      const mcpMutSeq = ++mcpLanMutationSeq;
+      ++mcpLanReadSeq;
+      try {
+        const res = await ipcRotateMcpLanToken();
+        ++mcpLanReadSeq;
+        set({
+          mcpLanStatus: mcpMutSeq === mcpLanMutationSeq ? res.status : get().mcpLanStatus,
+          busyMcpLan: false,
+        });
+        get().showToast("success", tr("toast.mcpLanTokenRotated"));
+        return res.token;
+      } catch (err) {
+        set({ busyMcpLan: false });
+        get().showToast("error", extractErrorMessage(err));
+        return null;
+      } finally {
+        mcpLanMutationsInFlight = Math.max(0, mcpLanMutationsInFlight - 1);
+      }
+    },
+
+    disconnectMcpLanSession: async (sessionId) => {
+      if (!isTauriRuntime()) return;
+      mcpLanMutationsInFlight++;
+      const mcpMutSeq = ++mcpLanMutationSeq;
+      ++mcpLanReadSeq;
+      try {
+        const status = await ipcDisconnectMcpLanSession(sessionId);
+        ++mcpLanReadSeq;
+        if (mcpMutSeq === mcpLanMutationSeq) {
+          set({ mcpLanStatus: status });
+        }
+        get().showToast("info", tr("toast.mcpLanSessionDisconnected"));
+      } catch (err) {
+        get().showToast("error", extractErrorMessage(err));
+      } finally {
+        mcpLanMutationsInFlight = Math.max(0, mcpLanMutationsInFlight - 1);
+      }
+    },
+
+    clearAgentActivity: async () => {
+      const { api } = get();
+      set({ agentActivity: [] });
+      if (!api) return;
+      try {
+        await api.clearAgentActivity();
+      } catch {
+        // local state already cleared
+      }
+    },
+
+    clearAllEphemeralRules: async () => {
+      const { api } = get();
+      if (!api) return;
+      try {
+        const [rwRes, sslRes] = await Promise.all([
+          api.clearEphemeralRewriteRules(),
+          api.clearEphemeralSslRules(),
+        ]);
+        set({
+          rewriteRules: rwRes.rewrite_rules,
+          sslRules: sslRes.ssl_rules,
+        });
+        const total = rwRes.cleared + sslRes.cleared;
+        get().showToast("success", tr("toast.clearedEphemeralAll", { count: total }));
       } catch (err) {
         get().showToast("error", extractErrorMessage(err));
       }

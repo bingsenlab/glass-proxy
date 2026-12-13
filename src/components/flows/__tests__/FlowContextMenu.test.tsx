@@ -41,6 +41,7 @@ describe("FlowContextMenu", () => {
     const root = createRoot(pane);
 
     const noop = vi.fn();
+    const onCopyAgentContext = vi.fn();
     try {
       act(() => {
         root.render(
@@ -53,6 +54,7 @@ describe("FlowContextMenu", () => {
             onClose={noop}
             onCopyUrl={noop}
             onCopyCurl={noop}
+            onCopyAgentContext={onCopyAgentContext}
             onCopyCode={noop}
             onExportHar={noop}
             onFilterHost={noop}
@@ -77,6 +79,14 @@ describe("FlowContextMenu", () => {
       expect(menu).not.toBeNull();
       expect(menu?.style.left).toBe("320px");
       expect(menu?.style.top).toBe("180px");
+      const agentCtxBtn = Array.from(menu?.querySelectorAll("button") ?? []).find((btn) =>
+        btn.textContent?.includes("Agent"),
+      );
+      expect(agentCtxBtn).toBeDefined();
+      act(() => {
+        agentCtxBtn?.click();
+      });
+      expect(onCopyAgentContext).toHaveBeenCalledWith(SAMPLE_FLOW);
     } finally {
       act(() => {
         root.unmount();

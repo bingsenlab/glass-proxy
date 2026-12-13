@@ -16,6 +16,7 @@ import {
 import { useCallback, useEffect, useRef, useState } from "react";
 import { FlowTable } from "@/components/flows/FlowTable";
 import { FlowInspector } from "@/components/inspector/FlowInspector";
+import { AgentHubModal } from "@/components/modals/AgentHubModal";
 import { BreakpointEditorModal } from "@/components/modals/BreakpointEditorModal";
 import { BreakpointsModal } from "@/components/modals/BreakpointsModal";
 import { CaCertModal } from "@/components/modals/CaCertModal";
@@ -544,6 +545,7 @@ export function AppShell() {
       <StatusBar />
 
       {/* Modals */}
+      <AgentHubModal />
       <CaCertModal />
       <MobileConnectModal />
       <UpstreamProxyModal />
