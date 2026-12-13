@@ -13,12 +13,14 @@ use serde::Serialize;
 use tokio::sync::Mutex as AsyncMutex;
 use tracing::{error, info, warn};
 
-use crate::config::{resolve_dev_engine_dir, AgentAccessMode, AppPaths, EngineLaunchOptions};
+use crate::config::{
+    resolve_dev_engine_dir, AgentAccessMode, AppPaths, EngineLaunchOptions, LanMcpAccessMode,
+};
 use crate::error::AppError;
 use crate::proxy_guard::{ProxyGuard, SystemProxyStatus};
 use crate::runtime::{
-    now_epoch_ms, remove_runtime_if_owner, write_runtime_atomic, RuntimeInfo, RuntimeMode,
-    RUNTIME_SCHEMA_VERSION,
+    now_epoch_ms, remove_runtime_if_owner, write_runtime_atomic, McpLanRuntimeInfo, RuntimeInfo,
+    RuntimeMode, RUNTIME_SCHEMA_VERSION,
 };
 use handshake::{
     generate_session_token, parse_stdout_event, EngineConnectionInfo, EngineHealthResponse,
@@ -100,6 +102,24 @@ impl Drop for SpawnCleanupGuard {
     }
 }
 
+/// Ensures the managed sidecar shuts down ONLY when the final `EngineManager` clone is dropped.
+struct EngineDropGuard {
+    state: Arc<Mutex<Option<RunningEngine>>>,
+    runtime_file_lock: Arc<Mutex<()>>,
+    runtime_path: PathBuf,
+}
+
+impl Drop for EngineDropGuard {
+    fn drop(&mut self) {
+        EngineManager::shutdown_shared_blocking(
+            &self.state,
+            &self.runtime_file_lock,
+            &self.runtime_path,
+        );
+    }
+}
+
+#[derive(Clone)]
 pub struct EngineManager {
     paths: AppPaths,
     resource_dir: Option<PathBuf>,
@@ -107,14 +127,17 @@ pub struct EngineManager {
     persist_settings: bool,
     proxy_guard: Option<Arc<ProxyGuard>>,
     state: Arc<Mutex<Option<RunningEngine>>>,
-    persisted_options: Mutex<EngineLaunchOptions>,
+    persisted_options: Arc<Mutex<EngineLaunchOptions>>,
     crash_handler: Arc<Mutex<Option<CrashCallback>>>,
-    generation_seq: AtomicU64,
+    generation_seq: Arc<AtomicU64>,
     /// Serializes concurrent startup/restart/proxy-toggle calls so proxy state & engine lifecycle never race.
-    lifecycle_lock: AsyncMutex<()>,
+    lifecycle_lock: Arc<AsyncMutex<()>>,
     /// Serializes `runtime.json` write/remove operations across sync, shutdown, and crash watcher.
     runtime_file_lock: Arc<Mutex<()>>,
+    /// Live LAN MCP HTTP listener metadata published into `runtime.json` (never contains secrets).
+    mcp_lan_runtime: Arc<Mutex<Option<McpLanRuntimeInfo>>>,
     http_client: reqwest::Client,
+    _drop_guard: Arc<EngineDropGuard>,
 }
 
 impl EngineManager {
@@ -125,19 +148,28 @@ impl EngineManager {
             .timeout(Duration::from_secs(5))
             .build()?;
         let loaded_opts = EngineLaunchOptions::load_or_default(&paths.settings_path);
+        let state = Arc::new(Mutex::new(None));
+        let runtime_file_lock = Arc::new(Mutex::new(()));
+        let drop_guard = Arc::new(EngineDropGuard {
+            state: state.clone(),
+            runtime_file_lock: runtime_file_lock.clone(),
+            runtime_path: paths.runtime_path.clone(),
+        });
         Ok(Self {
             paths,
             resource_dir,
             runtime_mode: RuntimeMode::Gui,
             persist_settings: true,
             proxy_guard: None,
-            state: Arc::new(Mutex::new(None)),
-            persisted_options: Mutex::new(loaded_opts),
+            state,
+            persisted_options: Arc::new(Mutex::new(loaded_opts)),
             crash_handler: Arc::new(Mutex::new(None)),
-            generation_seq: AtomicU64::new(1),
-            lifecycle_lock: AsyncMutex::new(()),
-            runtime_file_lock: Arc::new(Mutex::new(())),
+            generation_seq: Arc::new(AtomicU64::new(1)),
+            lifecycle_lock: Arc::new(AsyncMutex::new(())),
+            runtime_file_lock,
+            mcp_lan_runtime: Arc::new(Mutex::new(None)),
             http_client,
+            _drop_guard: drop_guard,
         })
     }
 
@@ -156,10 +188,97 @@ impl EngineManager {
         self
     }
 
+    pub fn set_mcp_lan_runtime(&self, info: Option<McpLanRuntimeInfo>) {
+        if let Ok(mut slot) = self.mcp_lan_runtime.lock() {
+            *slot = info;
+        }
+        self.sync_runtime_file();
+    }
+
+    pub fn current_mcp_lan_runtime(&self) -> Option<McpLanRuntimeInfo> {
+        self.mcp_lan_runtime.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn paths(&self) -> &AppPaths {
+        &self.paths
+    }
+
+    /// Snapshot live `RuntimeInfo` + in-memory `cli_token` directly from the running engine.
+    /// Used by embedded MCP servers (GUI / Headless Daemon) so they pick up engine restarts
+    /// and token rotations automatically without polling `runtime.json`.
+    pub fn current_runtime_and_cli_token(&self) -> Option<(RuntimeInfo, Option<String>)> {
+        let slot = self.state.lock().ok()?;
+        let r = slot.as_ref()?;
+        let sys_proxy_managed = self.proxy_guard.as_ref().is_some_and(|g| g.is_active());
+        let mcp_lan = self.current_mcp_lan_runtime();
+        let cli_token = if r.options.agent_access_mode == AgentAccessMode::Off {
+            None
+        } else {
+            Some(r.cli_token.clone())
+        };
+        let info = RuntimeInfo {
+            schema_version: RUNTIME_SCHEMA_VERSION,
+            protocol_version: PROTOCOL_VERSION,
+            mode: self.runtime_mode,
+            host_pid: std::process::id(),
+            engine_pid: r.connection.engine_pid,
+            generation: r.generation,
+            started_at_ms: r.started_at_ms,
+            control_base_url: r.connection.control_base_url.clone(),
+            ws_url: r.connection.ws_url.clone(),
+            proxy_host: r.connection.proxy_host.clone(),
+            proxy_port: r.connection.proxy_port,
+            system_proxy_managed: sys_proxy_managed,
+            access_mode: r.options.agent_access_mode,
+            allow_cli_unredacted: r.options.allow_cli_unredacted,
+            cli_token: cli_token.clone(),
+            mcp_lan,
+        };
+        Some((info, cli_token))
+    }
+
+    /// Acquire the engine lifecycle mutex to serialize config mutations & listener reconciliation.
+    pub async fn lock_lifecycle(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.lifecycle_lock.clone().lock_owned().await
+    }
+
+    /// Notify the running Python control plane of the active local MCP HTTP port so SSRF /
+    /// loopback-proxy guards block `compose` / `repeat` and proxied requests from looping into MCP itself.
+    pub async fn notify_active_mcp_port(&self, mcp_port: u16) -> Result<(), AppError> {
+        let Some((_, conn, host_token)) = self.current_host_credentials() else {
+            return Ok(());
+        };
+        let url = format!("{}/host/agent-access", conn.control_base_url);
+        let body = serde_json::json!({ "mcp_port": mcp_port });
+        let resp = self
+            .http_client
+            .post(&url)
+            .bearer_auth(&conn.session_token)
+            .header("X-Glass-Host-Token", &host_token)
+            .json(&body)
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            warn!(
+                mcp_port,
+                status = %status,
+                body = %text,
+                "Failed to register active MCP port with Python control plane"
+            );
+            return Err(AppError::Platform(format!(
+                "Failed to register active MCP port {mcp_port} with control plane (HTTP {status}): {text}"
+            )));
+        }
+        Ok(())
+    }
+
     pub fn sync_runtime_file(&self) {
         let Ok(_rt_guard) = self.runtime_file_lock.lock() else {
             return;
         };
+        let mcp_lan = self.current_mcp_lan_runtime();
         let info_opt = {
             let Ok(slot) = self.state.lock() else {
                 return;
@@ -186,6 +305,7 @@ impl EngineManager {
                     } else {
                         Some(r.cli_token.clone())
                     },
+                    mcp_lan: mcp_lan.clone(),
                 }
             })
         };
@@ -264,12 +384,16 @@ impl EngineManager {
                 }
             }
         }
-        self.save_options_without_restart(next_opts.clone())?;
+        // Re-read current options under `lifecycle_lock` and merge ONLY agent access fields.
+        let mut latest_opts = self.current_options();
+        latest_opts.agent_access_mode = next_opts.agent_access_mode;
+        latest_opts.allow_cli_unredacted = next_opts.allow_cli_unredacted;
+        self.save_options_without_restart(latest_opts.clone())?;
         self.sync_runtime_file();
 
         Ok(AgentAccessUpdateResult {
-            agent_access_mode: next_opts.agent_access_mode,
-            allow_cli_unredacted: next_opts.allow_cli_unredacted,
+            agent_access_mode: latest_opts.agent_access_mode,
+            allow_cli_unredacted: latest_opts.allow_cli_unredacted,
             token_rotated: effective_rotate,
             disconnected_cli_ws,
         })
@@ -341,6 +465,36 @@ impl EngineManager {
             .lock()
             .map(|o| o.clone())
             .unwrap_or_default()
+    }
+
+    /// Persist LAN MCP preferences without restarting the mitmproxy capture engine.
+    pub fn save_mcp_lan_options(
+        &self,
+        enabled: Option<bool>,
+        port: Option<u16>,
+        access_mode: Option<LanMcpAccessMode>,
+        allow_unredacted: Option<bool>,
+    ) -> Result<EngineLaunchOptions, AppError> {
+        let mut next = self.current_options();
+        if let Some(en) = enabled {
+            next.mcp_lan_enabled = en;
+        }
+        if let Some(p) = port {
+            if p == 0 {
+                return Err(AppError::Config(
+                    "LAN MCP port must be between 1 and 65535.".into(),
+                ));
+            }
+            next.mcp_lan_port = p;
+        }
+        if let Some(mode) = access_mode {
+            next.mcp_lan_access_mode = mode;
+        }
+        if let Some(allow) = allow_unredacted {
+            next.mcp_lan_allow_unredacted = allow;
+        }
+        self.save_options_without_restart(next.clone())?;
+        Ok(next)
     }
 
     pub fn save_options_without_restart(
@@ -724,14 +878,26 @@ impl EngineManager {
     }
 
     pub fn shutdown_blocking(&self) {
+        Self::shutdown_shared_blocking(
+            &self.state,
+            &self.runtime_file_lock,
+            &self.paths.runtime_path,
+        );
+    }
+
+    fn shutdown_shared_blocking(
+        state: &Arc<Mutex<Option<RunningEngine>>>,
+        runtime_file_lock: &Arc<Mutex<()>>,
+        runtime_path: &std::path::Path,
+    ) {
         let running = {
-            let _rt_guard = self.runtime_file_lock.lock().ok();
-            let taken = if let Ok(mut slot) = self.state.lock() {
+            let _rt_guard = runtime_file_lock.lock().ok();
+            let taken = if let Ok(mut slot) = state.lock() {
                 slot.take()
             } else {
                 None
             };
-            remove_runtime_if_owner(&self.paths.runtime_path, std::process::id());
+            remove_runtime_if_owner(runtime_path, std::process::id());
             taken
         };
         if let Some(r) = running {
@@ -1186,12 +1352,6 @@ impl EngineManager {
                 })
             }
         }
-    }
-}
-
-impl Drop for EngineManager {
-    fn drop(&mut self) {
-        self.shutdown_blocking();
     }
 }
 

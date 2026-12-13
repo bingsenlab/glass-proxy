@@ -36,6 +36,15 @@ impl RuntimeMode {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpLanRuntimeInfo {
+    pub enabled: bool,
+    pub bind_host: String,
+    pub port: u16,
+    pub access_mode: String,
+    pub allow_unredacted: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeInfo {
     pub schema_version: u32,
@@ -56,6 +65,8 @@ pub struct RuntimeInfo {
     pub allow_cli_unredacted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cli_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_lan: Option<McpLanRuntimeInfo>,
 }
 
 fn default_true() -> bool {
@@ -70,7 +81,7 @@ pub fn now_epoch_ms() -> u64 {
 }
 
 #[cfg(windows)]
-fn restrict_file_to_current_user(path: &Path) {
+fn restrict_file_to_current_user(path: &Path) -> Result<(), AppError> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{LocalFree, ERROR_SUCCESS};
     use windows_sys::Win32::Security::Authorization::{
@@ -94,17 +105,20 @@ fn restrict_file_to_current_user(path: &Path) {
         ) == 0
             || sd.is_null()
         {
-            return;
+            return Err(AppError::Platform(
+                "Failed to build owner-only Windows security descriptor for secret file.".into(),
+            ));
         }
         let mut dacl_present = 0;
         let mut dacl_defaulted = 0;
         let mut dacl: *mut ACL = std::ptr::null_mut();
-        if GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted) != 0
+        let ok = if GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted)
+            != 0
             && dacl_present != 0
         {
             let mut wide_path: Vec<u16> = path.as_os_str().encode_wide().collect();
             wide_path.push(0);
-            let _ = SetNamedSecurityInfoW(
+            SetNamedSecurityInfoW(
                 wide_path.as_mut_ptr(),
                 SE_FILE_OBJECT,
                 DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
@@ -112,10 +126,19 @@ fn restrict_file_to_current_user(path: &Path) {
                 std::ptr::null_mut(),
                 dacl,
                 std::ptr::null_mut(),
-            ) == ERROR_SUCCESS;
-        }
+            ) == ERROR_SUCCESS
+        } else {
+            false
+        };
         LocalFree(sd);
+        if !ok {
+            return Err(AppError::Platform(format!(
+                "Failed to apply owner-only Windows DACL on {}.",
+                path.display()
+            )));
+        }
     }
+    Ok(())
 }
 
 /// Atomically write sensitive bytes with owner-only permissions (`0600` on Unix,
@@ -149,6 +172,11 @@ pub fn write_secret_file_atomic(path: &Path, body: &[u8]) -> Result<(), AppError
             use std::os::unix::fs::PermissionsExt;
             file.set_permissions(fs::Permissions::from_mode(0o600))?;
         }
+        #[cfg(windows)]
+        {
+            // Restrict DACL BEFORE writing secret bytes so no window exists with inherited permissions.
+            restrict_file_to_current_user(&tmp)?;
+        }
         file.write_all(body)?;
         file.sync_all()?;
         Ok(())
@@ -157,8 +185,6 @@ pub fn write_secret_file_atomic(path: &Path, body: &[u8]) -> Result<(), AppError
         let _ = fs::remove_file(&tmp);
         return Err(err);
     }
-    #[cfg(windows)]
-    restrict_file_to_current_user(&tmp);
 
     if let Err(err) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
@@ -258,6 +284,7 @@ mod tests {
             access_mode: AgentAccessMode::Off,
             allow_cli_unredacted: true,
             cli_token: Some("should-be-stripped".into()),
+            mcp_lan: None,
         };
         write_runtime_atomic(&path, &info).expect("write runtime");
 

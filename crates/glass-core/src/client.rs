@@ -63,13 +63,88 @@ impl RedactionQuery {
 }
 
 #[derive(Debug, Clone)]
+pub struct AgentAuditMeta {
+    pub transport: String,
+    pub client: Option<String>,
+    pub tool: Option<String>,
+    pub peer: Option<String>,
+}
+
+impl Default for AgentAuditMeta {
+    fn default() -> Self {
+        Self {
+            transport: "cli".to_string(),
+            client: None,
+            tool: None,
+            peer: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct EngineClient {
     runtime: RuntimeInfo,
     cli_token: String,
     http: reqwest::Client,
+    audit: AgentAuditMeta,
 }
 
 impl EngineClient {
+    /// Construct an `EngineClient` directly from live in-process host credentials
+    /// (used by embedded GUI / Headless Daemon MCP servers without reading `runtime.json`).
+    pub fn from_direct(
+        runtime: RuntimeInfo,
+        cli_token: String,
+        timeout: Duration,
+    ) -> Result<Self, AppError> {
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(timeout)
+            .build()?;
+        Ok(Self {
+            runtime,
+            cli_token,
+            http,
+            audit: AgentAuditMeta::default(),
+        })
+    }
+
+    /// Return a lightweight clone tagged with specific transport/client/tool/peer audit metadata.
+    pub fn with_audit_meta(&self, audit: AgentAuditMeta) -> Self {
+        Self {
+            runtime: self.runtime.clone(),
+            cli_token: self.cli_token.clone(),
+            http: self.http.clone(),
+            audit,
+        }
+    }
+
+    fn apply_auth(&self, mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        req = req.bearer_auth(&self.cli_token);
+        if !self.audit.transport.trim().is_empty() {
+            req = req.header("X-Glass-Agent-Transport", self.audit.transport.trim());
+        }
+        if let Some(ref c) = self.audit.client {
+            let trimmed = c.trim();
+            if !trimmed.is_empty() {
+                req = req.header("X-Glass-Agent-Client", trimmed);
+            }
+        }
+        if let Some(ref tool) = self.audit.tool {
+            let trimmed = tool.trim();
+            if !trimmed.is_empty() {
+                req = req.header("X-Glass-Agent-Tool", trimmed);
+            }
+        }
+        if let Some(ref peer) = self.audit.peer {
+            let trimmed = peer.trim();
+            if !trimmed.is_empty() {
+                req = req.header("X-Glass-Agent-Peer", trimmed);
+            }
+        }
+        req
+    }
+
     /// Discover and attach to a running GlassProxy GUI or Headless Daemon instance via `runtime.json`.
     pub async fn attach(paths: &AppPaths, timeout: Duration) -> Result<Self, AppError> {
         let info = read_runtime(&paths.runtime_path)?.ok_or_else(|| {
@@ -124,6 +199,7 @@ impl EngineClient {
             runtime: info,
             cli_token,
             http,
+            audit: AgentAuditMeta::default(),
         };
 
         let health = client.health().await?;
@@ -238,9 +314,7 @@ impl EngineClient {
 
     pub async fn health(&self) -> Result<EngineHealthResponse, AppError> {
         let resp = self
-            .http
-            .get(self.url("health"))
-            .bearer_auth(&self.cli_token)
+            .apply_auth(self.http.get(self.url("health")))
             .send()
             .await?;
         let val = Self::parse_json_response(resp).await?;
@@ -250,9 +324,7 @@ impl EngineClient {
 
     pub async fn list_sessions(&self) -> Result<Value, AppError> {
         let resp = self
-            .http
-            .get(self.url("sessions"))
-            .bearer_auth(&self.cli_token)
+            .apply_auth(self.http.get(self.url("sessions")))
             .send()
             .await?;
         Self::parse_json_response(resp).await
@@ -264,9 +336,7 @@ impl EngineClient {
             _ => json!({}),
         };
         let resp = self
-            .http
-            .post(self.url("sessions"))
-            .bearer_auth(&self.cli_token)
+            .apply_auth(self.http.post(self.url("sessions")))
             .json(&body)
             .send()
             .await?;
@@ -309,9 +379,7 @@ impl EngineClient {
             params.push(("redact".into(), if r { "true" } else { "false" }.into()));
         }
         let resp = self
-            .http
-            .get(self.url("flows"))
-            .bearer_auth(&self.cli_token)
+            .apply_auth(self.http.get(self.url("flows")))
             .query(&params)
             .send()
             .await?;
@@ -327,9 +395,22 @@ impl EngineClient {
         let mut params: Vec<(String, String)> = Vec::new();
         redaction.append_params(&mut params, "redact");
         let resp = self
-            .http
-            .get(self.url(&format!("flows/{fid}")))
-            .bearer_auth(&self.cli_token)
+            .apply_auth(self.http.get(self.url(&format!("flows/{fid}"))))
+            .query(&params)
+            .send()
+            .await?;
+        Self::parse_json_response(resp).await
+    }
+
+    pub async fn get_flow_debug_context(
+        &self,
+        flow_id: &str,
+        max_bytes: usize,
+    ) -> Result<Value, AppError> {
+        let fid = Self::encode_path_segment(flow_id, "flow_id")?;
+        let params = [("max_bytes", max_bytes.to_string())];
+        let resp = self
+            .apply_auth(self.http.get(self.url(&format!("flows/{fid}/debug-context"))))
             .query(&params)
             .send()
             .await?;
@@ -354,9 +435,7 @@ impl EngineClient {
         ];
         redaction.append_params(&mut params, "redact");
         let resp = self
-            .http
-            .get(self.url(&format!("flows/{fid}/body/{side_enc}")))
-            .bearer_auth(&self.cli_token)
+            .apply_auth(self.http.get(self.url(&format!("flows/{fid}/body/{side_enc}"))))
             .query(&params)
             .send()
             .await?;
@@ -377,9 +456,7 @@ impl EngineClient {
         ];
         redaction.append_params(&mut params, "redact");
         let resp = self
-            .http
-            .get(self.url(&format!("flows/{fid}/events")))
-            .bearer_auth(&self.cli_token)
+            .apply_auth(self.http.get(self.url(&format!("flows/{fid}/events"))))
             .query(&params)
             .send()
             .await?;
@@ -397,22 +474,26 @@ impl EngineClient {
         let mut params: Vec<(String, String)> = Vec::new();
         redaction.append_params(&mut params, "redact");
         let resp = self
-            .http
-            .get(self.url(&format!("flows/{fid}/attachments/{side_enc}")))
-            .bearer_auth(&self.cli_token)
+            .apply_auth(self.http.get(self.url(&format!("flows/{fid}/attachments/{side_enc}"))))
             .query(&params)
             .send()
             .await?;
         Self::parse_json_response(resp).await
     }
 
-    pub async fn decode_protobuf(&self, flow_id: &str, side: &str) -> Result<Value, AppError> {
+    pub async fn decode_protobuf(
+        &self,
+        flow_id: &str,
+        side: &str,
+        redaction: &RedactionQuery,
+    ) -> Result<Value, AppError> {
         let fid = Self::encode_path_segment(flow_id, "flow_id")?;
         let side_enc = Self::encode_path_segment(side, "side")?;
+        let mut params: Vec<(String, String)> = Vec::new();
+        redaction.append_params(&mut params, "redact");
         let resp = self
-            .http
-            .get(self.url(&format!("flows/{fid}/decode/protobuf/{side_enc}")))
-            .bearer_auth(&self.cli_token)
+            .apply_auth(self.http.get(self.url(&format!("flows/{fid}/decode/protobuf/{side_enc}"))))
+            .query(&params)
             .send()
             .await?;
         Self::parse_json_response(resp).await
@@ -428,9 +509,7 @@ impl EngineClient {
         let mut params: Vec<(String, String)> = vec![("lang".into(), lang.into())];
         redaction.append_params(&mut params, "redact");
         let resp = self
-            .http
-            .get(self.url(&format!("flows/{fid}/export/code")))
-            .bearer_auth(&self.cli_token)
+            .apply_auth(self.http.get(self.url(&format!("flows/{fid}/export/code"))))
             .query(&params)
             .send()
             .await?;
@@ -450,9 +529,7 @@ impl EngineClient {
         }
         redaction.append_params(&mut params, "sanitize");
         let resp = self
-            .http
-            .get(self.url(&format!("sessions/{sid}/export/har")))
-            .bearer_auth(&self.cli_token)
+            .apply_auth(self.http.get(self.url(&format!("sessions/{sid}/export/har"))))
             .query(&params)
             .send()
             .await?;
@@ -467,9 +544,7 @@ impl EngineClient {
 
     pub async fn get_ssl_rules(&self) -> Result<Value, AppError> {
         let resp = self
-            .http
-            .get(self.url("ssl-rules"))
-            .bearer_auth(&self.cli_token)
+            .apply_auth(self.http.get(self.url("ssl-rules")))
             .send()
             .await?;
         Self::parse_json_response(resp).await
@@ -483,9 +558,7 @@ impl EngineClient {
         ephemeral: bool,
     ) -> Result<Value, AppError> {
         let resp = self
-            .http
-            .post(self.url("ssl-rules/toggle-domain"))
-            .bearer_auth(&self.cli_token)
+            .apply_auth(self.http.post(self.url("ssl-rules/toggle-domain")))
             .json(&json!({
                 "host": host,
                 "enable": enable,
@@ -499,9 +572,7 @@ impl EngineClient {
 
     pub async fn clear_ephemeral_ssl(&self) -> Result<Value, AppError> {
         let resp = self
-            .http
-            .delete(self.url("ssl-rules/ephemeral"))
-            .bearer_auth(&self.cli_token)
+            .apply_auth(self.http.delete(self.url("ssl-rules/ephemeral")))
             .send()
             .await?;
         Self::parse_json_response(resp).await
@@ -509,9 +580,7 @@ impl EngineClient {
 
     pub async fn get_rewrite_rules(&self) -> Result<Value, AppError> {
         let resp = self
-            .http
-            .get(self.url("rewrite-rules"))
-            .bearer_auth(&self.cli_token)
+            .apply_auth(self.http.get(self.url("rewrite-rules")))
             .send()
             .await?;
         Self::parse_json_response(resp).await
@@ -519,9 +588,7 @@ impl EngineClient {
 
     pub async fn list_ephemeral_mocks(&self) -> Result<Value, AppError> {
         let resp = self
-            .http
-            .get(self.url("rewrite-rules/ephemeral"))
-            .bearer_auth(&self.cli_token)
+            .apply_auth(self.http.get(self.url("rewrite-rules/ephemeral")))
             .send()
             .await?;
         Self::parse_json_response(resp).await
@@ -529,9 +596,7 @@ impl EngineClient {
 
     pub async fn add_ephemeral_mock(&self, payload: Value) -> Result<Value, AppError> {
         let resp = self
-            .http
-            .post(self.url("rewrite-rules/ephemeral"))
-            .bearer_auth(&self.cli_token)
+            .apply_auth(self.http.post(self.url("rewrite-rules/ephemeral")))
             .json(&payload)
             .send()
             .await?;
@@ -541,9 +606,7 @@ impl EngineClient {
     pub async fn remove_ephemeral_mock(&self, rule_id: &str) -> Result<Value, AppError> {
         let rid = Self::encode_path_segment(rule_id, "rule_id")?;
         let resp = self
-            .http
-            .delete(self.url(&format!("rewrite-rules/ephemeral/{rid}")))
-            .bearer_auth(&self.cli_token)
+            .apply_auth(self.http.delete(self.url(&format!("rewrite-rules/ephemeral/{rid}"))))
             .send()
             .await?;
         Self::parse_json_response(resp).await
@@ -551,9 +614,7 @@ impl EngineClient {
 
     pub async fn clear_ephemeral_mocks(&self) -> Result<Value, AppError> {
         let resp = self
-            .http
-            .delete(self.url("rewrite-rules/ephemeral"))
-            .bearer_auth(&self.cli_token)
+            .apply_auth(self.http.delete(self.url("rewrite-rules/ephemeral")))
             .send()
             .await?;
         Self::parse_json_response(resp).await
@@ -570,9 +631,7 @@ impl EngineClient {
         let mut params: Vec<(String, String)> = Vec::new();
         redaction.append_params(&mut params, "redact");
         let resp = self
-            .http
-            .post(self.url(&format!("flows/{fid}/repeat")))
-            .bearer_auth(&self.cli_token)
+            .apply_auth(self.http.post(self.url(&format!("flows/{fid}/repeat"))))
             .query(&params)
             .json(&json!({
                 "allow_mutating": allow_mutating,
@@ -591,9 +650,7 @@ impl EngineClient {
         let mut params: Vec<(String, String)> = Vec::new();
         redaction.append_params(&mut params, "redact");
         let resp = self
-            .http
-            .post(self.url("compose"))
-            .bearer_auth(&self.cli_token)
+            .apply_auth(self.http.post(self.url("compose")))
             .query(&params)
             .json(&payload)
             .send()
@@ -609,6 +666,12 @@ impl EngineClient {
         let auth_msg = json!({
             "type": "auth",
             "token": self.cli_token,
+            "meta": {
+                "transport": self.audit.transport,
+                "client": self.audit.client,
+                "tool": self.audit.tool,
+                "peer": self.audit.peer,
+            },
         });
         ws.send(Message::Text(auth_msg.to_string().into()))
             .await

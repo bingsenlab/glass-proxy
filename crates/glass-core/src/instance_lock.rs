@@ -88,6 +88,7 @@ mod tests {
             access_mode: AgentAccessMode::Debug,
             allow_cli_unredacted: true,
             cli_token: Some("abc".into()),
+            mcp_lan: None,
         };
         write_runtime_atomic(&dir.join("runtime.json"), &rt).expect("write runtime");
 

@@ -93,6 +93,33 @@ impl AgentAccessMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum LanMcpAccessMode {
+    Read,
+    #[default]
+    Debug,
+}
+
+impl LanMcpAccessMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Debug => "debug",
+        }
+    }
+
+    /// Compute the effective LAN MCP access mode clamped by the global `AgentAccessMode`.
+    /// If global access is `Off`, LAN MCP is always `Off`. If global is `Read`, LAN MCP cannot escalate to `Debug`.
+    pub fn clamp_with_global(self, global: AgentAccessMode) -> AgentAccessMode {
+        match (global, self) {
+            (AgentAccessMode::Off, _) => AgentAccessMode::Off,
+            (AgentAccessMode::Read, _) | (_, Self::Read) => AgentAccessMode::Read,
+            (AgentAccessMode::Debug, Self::Debug) => AgentAccessMode::Debug,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AppPaths {
     pub root_dir: PathBuf,
@@ -102,6 +129,7 @@ pub struct AppPaths {
     pub adb_guard_state_path: PathBuf,
     pub settings_path: PathBuf,
     pub runtime_path: PathBuf,
+    pub mcp_lan_secret_path: PathBuf,
 }
 
 impl AppPaths {
@@ -113,6 +141,7 @@ impl AppPaths {
         let adb_guard_state_path = root_dir.join("adb_guard_state.json");
         let settings_path = root_dir.join("settings.json");
         let runtime_path = root_dir.join("runtime.json");
+        let mcp_lan_secret_path = root_dir.join("mcp_lan_secret.json");
         Self {
             root_dir,
             data_dir,
@@ -121,6 +150,7 @@ impl AppPaths {
             adb_guard_state_path,
             settings_path,
             runtime_path,
+            mcp_lan_secret_path,
         }
     }
 
@@ -161,6 +191,12 @@ fn default_allow_cli_unredacted() -> bool {
     true
 }
 
+pub const DEFAULT_MCP_LAN_PORT: u16 = 8889;
+
+fn default_mcp_lan_port() -> u16 {
+    DEFAULT_MCP_LAN_PORT
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct EngineLaunchOptions {
@@ -188,6 +224,14 @@ pub struct EngineLaunchOptions {
     pub agent_access_mode: AgentAccessMode,
     #[serde(default = "default_allow_cli_unredacted")]
     pub allow_cli_unredacted: bool,
+    #[serde(default)]
+    pub mcp_lan_enabled: bool,
+    #[serde(default = "default_mcp_lan_port")]
+    pub mcp_lan_port: u16,
+    #[serde(default)]
+    pub mcp_lan_access_mode: LanMcpAccessMode,
+    #[serde(default)]
+    pub mcp_lan_allow_unredacted: bool,
 }
 
 impl Default for EngineLaunchOptions {
@@ -207,6 +251,10 @@ impl Default for EngineLaunchOptions {
             adb_auto_reverse: false,
             agent_access_mode: AgentAccessMode::Debug,
             allow_cli_unredacted: default_allow_cli_unredacted(),
+            mcp_lan_enabled: false,
+            mcp_lan_port: default_mcp_lan_port(),
+            mcp_lan_access_mode: LanMcpAccessMode::Debug,
+            mcp_lan_allow_unredacted: false,
         }
     }
 }
@@ -422,5 +470,17 @@ mod tests {
         let parsed: EngineLaunchOptions = serde_json::from_str(legacy).expect("valid legacy json");
         assert_eq!(parsed.agent_access_mode, AgentAccessMode::Debug);
         assert!(parsed.allow_cli_unredacted);
+        assert!(!parsed.mcp_lan_enabled);
+        assert_eq!(parsed.mcp_lan_port, DEFAULT_MCP_LAN_PORT);
+        assert_eq!(parsed.mcp_lan_access_mode, LanMcpAccessMode::Debug);
+        assert!(!parsed.mcp_lan_allow_unredacted);
+        assert_eq!(
+            LanMcpAccessMode::Debug.clamp_with_global(AgentAccessMode::Read),
+            AgentAccessMode::Read
+        );
+        assert_eq!(
+            LanMcpAccessMode::Debug.clamp_with_global(AgentAccessMode::Off),
+            AgentAccessMode::Off
+        );
     }
 }
