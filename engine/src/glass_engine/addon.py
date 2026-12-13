@@ -54,6 +54,7 @@ RAW_TCP_PASSTHROUGH_PORTS = frozenset({
 })
 
 from .breakpoints import BreakpointManager
+from .composer import is_blocked_self_ip
 from .config import PREVIEW_CHAR_LIMIT
 from .control.ws_hub import WsHub
 from .host_mapping import HostMappingStore
@@ -632,6 +633,7 @@ class GlassAddon:
         self._certs_dir = certs_dir
         self._get_proxy_port = get_proxy_port
         self._control_port = control_port
+        self._mcp_port: int = 0
         self.recording = True
         self._on_running = on_running
         self._flow_seq: dict[str, int] = {}
@@ -646,13 +648,30 @@ class GlassAddon:
     def _is_flow_active_session(self, flow: http.HTTPFlow) -> bool:
         return (not flow.metadata.get("glass_ignored")) and flow.metadata.get("glass_session_id") == self.session_id
 
+    def set_mcp_port(self, port: int) -> None:
+        self._mcp_port = max(0, int(port))
+
+    def _is_protected_port(self, port: int) -> tuple[bool, bool]:
+        """Returns (is_protected, is_mcp_port)."""
+        is_ctrl = self._control_port > 0 and port == self._control_port
+        is_mcp = self._mcp_port > 0 and port == self._mcp_port
+        return (is_ctrl or is_mcp), is_mcp
+
     def _is_blocked_control_target(self, host: str, port: int) -> bool:
-        if self._control_port <= 0 or port != self._control_port:
+        is_protected, is_mcp = self._is_protected_port(port)
+        if not is_protected:
             return False
-        h = host.strip().lower().strip("[]")
+        h = host.strip().lower().strip("[]").rstrip(".")
         if h in ("localhost", "localhost.localdomain") or h.endswith(".localhost"):
             return True
-        return _is_loopback_or_unspecified_ip(h)
+        if is_mcp:
+            try:
+                hn = socket.gethostname().strip().lower().rstrip(".")
+                if hn and h in (hn, f"{hn}.local", hn.removesuffix(".local")):
+                    return True
+            except OSError:
+                pass
+        return is_blocked_self_ip(h, include_own_lan=is_mcp)
 
     async def server_connect(self, data: server_hooks.ServerConnectionHookData) -> None:
         if not data.server.address:
@@ -660,8 +679,8 @@ class GlassAddon:
         host = str(data.server.address[0])
         port = int(data.server.address[1])
 
-        # Apply Host / DNS Mapping BEFORE the control-port loopback check so mapped targets
-        # can never bypass control-plane isolation, while preserving TLS SNI for HTTPS vhosts.
+        # Apply Host / DNS Mapping BEFORE the control/MCP port check so mapped targets
+        # can never bypass control-plane or MCP isolation, while preserving TLS SNI for HTTPS vhosts.
         if self.host_mapping is not None:
             mapped = self.host_mapping.match(host, port)
             if mapped is not None:
@@ -671,29 +690,43 @@ class GlassAddon:
                 data.server.address = (new_host, new_port)
                 host, port = new_host, new_port
 
-        if self._control_port <= 0 or port != self._control_port:
+        is_protected, is_mcp = self._is_protected_port(port)
+        if not is_protected:
             return
         if self._is_blocked_control_target(host, port):
-            data.server.error = "Access to GlassProxy local control plane via proxy is forbidden"
+            data.server.error = "Access to GlassProxy local control plane or MCP server via proxy is forbidden"
             return
-        # Resolve DNS aliases so hostnames resolving to 127.0.0.1/::1 cannot reach the loopback control plane.
+        # Resolve DNS aliases and pin the validated safe IP in `server_connect` (before TCP connect)
+        # so DNS rebinding between `server_connect` and `open_connection` cannot reach internal ports.
         try:
             loop = asyncio.get_running_loop()
             infos = await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+            first_safe_ip: str | None = None
             for _family, _type, _proto, _canon, sockaddr in infos:
-                if sockaddr and _is_loopback_or_unspecified_ip(str(sockaddr[0])):
-                    data.server.error = "Access to GlassProxy local control plane via proxy is forbidden"
+                if not sockaddr:
+                    continue
+                resolved_ip = str(sockaddr[0])
+                if is_blocked_self_ip(resolved_ip, include_own_lan=is_mcp):
+                    data.server.error = "Access to GlassProxy local control plane or MCP server via proxy is forbidden"
                     return
+                if first_safe_ip is None:
+                    first_safe_ip = resolved_ip
+            if first_safe_ip is not None and first_safe_ip != host:
+                if data.server.sni is None:
+                    data.server.sni = host
+                data.server.address = (first_safe_ip, port)
         except OSError:
-            pass
+            data.server.error = "Failed to verify hostname targeting protected GlassProxy port"
+            return
 
     def server_connected(self, data: server_hooks.ServerConnectionHookData) -> None:
-        if self._control_port <= 0 or not data.server.peername:
+        if not data.server.peername:
             return
         peer_ip = str(data.server.peername[0])
         peer_port = int(data.server.peername[1])
-        if peer_port == self._control_port and _is_loopback_or_unspecified_ip(peer_ip):
-            data.server.error = "Access to GlassProxy local control plane via proxy is forbidden"
+        is_protected, is_mcp = self._is_protected_port(peer_port)
+        if is_protected and is_blocked_self_ip(peer_ip, include_own_lan=is_mcp):
+            data.server.error = "Access to GlassProxy local control plane or MCP server via proxy is forbidden"
 
     def _cleanup_flow_state(self, flow_id: str) -> None:
         self._flow_seq.pop(flow_id, None)
@@ -1034,6 +1067,8 @@ class GlassAddon:
             flow.request.host_header = old_host_hdr
         flow.metadata["glass_map_remote_applied"] = True
         self._add_tag(flow, "map_remote")
+        if getattr(mr_rule, "ephemeral", False) and getattr(mr_rule, "source", "") == "agent":
+            self._add_tag(flow, "agent")
         return True
 
     def _forbid_if_control_target(self, flow: http.HTTPFlow) -> bool:
@@ -1296,6 +1331,8 @@ class GlassAddon:
                 _strip_bodyless_response(resp, request_method=flow.request.method)
                 flow.response = resp
                 self._add_tag(flow, "map_local")
+                if getattr(ml_rule, "ephemeral", False) and getattr(ml_rule, "source", "") == "agent":
+                    self._add_tag(flow, "agent")
 
         # Re-check session membership AFTER all awaits so cleared-session flows never write into the new session!
         if not self._is_flow_active_session(flow):

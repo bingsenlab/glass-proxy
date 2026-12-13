@@ -79,9 +79,98 @@ _DIAGNOSTIC_KEYS = ("code", "error", "error_code", "message", "msg", "detail", "
 _KEY_NORMALIZE_RE = re.compile(r"[^a-z0-9]+")
 # Linear-time fallback matcher for truncated or malformed JSON bodies so oversized
 # payloads (>2 MiB / >256 KiB) still redact sensitive fields instead of failing open.
+_BINARY_CONTENT_TYPE_SUBSTRS = (
+    "protobuf",
+    "grpc",
+    "octet-stream",
+    "msgpack",
+    "cbor",
+)
+_URL_HEADERS = frozenset(
+    {
+        "location",
+        "referer",
+        "content-location",
+        "x-original-url",
+        "x-rewrite-url",
+    }
+)
+_MULTIPART_BOUNDARY_RE = re.compile(r'boundary=(?:"([^"]+)"|([^\s;]+))', re.IGNORECASE)
+_DISPOSITION_NAME_RE = re.compile(r'(?:^|[;\s])name=(?:"((?:[^"\\]|\\.)*)"|([^\s;]+))', re.IGNORECASE)
+_DISPOSITION_FILENAME_RE = re.compile(r'(?:^|[;\s])filename\*?=', re.IGNORECASE)
 _JSON_FALLBACK_KV_RE = re.compile(
     r'"([^"\\\r\n]{1,128})"\s*:\s*("(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)'
 )
+# Matches a sensitive JSON string value truncated at the end of a preview without its closing quote
+# (including escaped characters such as `\n` or `\"`, and even a trailing dangling `\`).
+_JSON_TRUNCATED_STR_RE = re.compile(
+    r'"([^"\\\r\n]{1,128})"\s*:\s*"((?:[^"\\]|\\.)*\\?)$',
+    re.DOTALL,
+)
+
+
+def is_binary_content_type(content_type: str | None) -> bool:
+    ct = (content_type or "").lower()
+    return any(tok in ct for tok in _BINARY_CONTENT_TYPE_SUBSTRS)
+
+
+def is_binary_for_redaction(is_binary: bool, content_type: str | None) -> bool:
+    """Single source of truth for whether a payload must be treated as opaque binary when redacting."""
+    return bool(is_binary) or is_binary_content_type(content_type)
+
+
+def redact_urls_in_text(text: str, *, include_length: bool = True) -> str:
+    """Case-insensitive linear-time scanner that redacts sensitive query params inside HTTP(S) URLs.
+
+    Preserves unquoted apostrophes inside URL paths (e.g. `https://api.test/O'Neil?access_token=...`)
+    while still respecting single-quoted wrappers like `'https://api.test/a?token=...'`.
+    """
+    if not text:
+        return text
+    low = text.lower()
+    if "http://" not in low and "https://" not in low:
+        return text
+
+    n = len(text)
+    out: list[str] = []
+    idx = 0
+    while idx < n:
+        p_http = low.find("http://", idx)
+        p_https = low.find("https://", idx)
+        if p_http == -1 and p_https == -1:
+            out.append(text[idx:])
+            break
+        if p_http == -1:
+            pos = p_https
+        elif p_https == -1:
+            pos = p_http
+        else:
+            pos = min(p_http, p_https)
+
+        out.append(text[idx:pos])
+        prev_ch = text[pos - 1] if pos > 0 else ""
+        in_single_quote = prev_ch == "'"
+        in_parens = prev_ch == "("
+
+        end = pos
+        while end < n:
+            ch = text[end]
+            if ch.isspace() or ch in '"<>':
+                break
+            if in_single_quote and ch == "'":
+                nxt = text[end + 1] if end + 1 < n else ""
+                if not nxt or nxt.isspace() or nxt in ")]},;:.":
+                    break
+            if in_parens and ch == ")":
+                nxt = text[end + 1] if end + 1 < n else ""
+                if not nxt or nxt.isspace() or nxt in "'\",;:.":
+                    break
+            end += 1
+
+        out.append(redact_url(text[pos:end], include_length=include_length))
+        idx = end
+
+    return "".join(out)
 
 
 def normalize_secret_key(name: str) -> str:
@@ -118,6 +207,8 @@ def redact_header_value(
     kl = name.strip().lower()
     if reveal_headers and kl in reveal_headers:
         return value
+    if kl in _URL_HEADERS:
+        return redact_url(value, include_length=include_length)
     if kl not in SENSITIVE_HEADERS:
         return value
     if include_length and kl == "authorization":
@@ -205,6 +296,69 @@ def redact_query_params(
     return out
 
 
+def redact_header_mapping(
+    mapping: dict[str, Any],
+    *,
+    reveal_headers: set[str] | None = None,
+    include_length: bool = True,
+) -> dict[str, Any]:
+    revealed = {h.strip().lower() for h in reveal_headers} if reveal_headers else None
+    out: dict[str, Any] = {}
+    for k, v in mapping.items():
+        ks = str(k)
+        if isinstance(v, list):
+            out[ks] = [
+                redact_header_value(ks, str(item), reveal_headers=revealed, include_length=include_length)
+                for item in v
+            ]
+        else:
+            out[ks] = redact_header_value(ks, str(v), reveal_headers=revealed, include_length=include_length)
+    return out
+
+
+def redact_blind_protobuf_value(
+    obj: Any,
+    *,
+    reveal_headers: set[str] | None = None,
+    include_length: bool = True,
+    _depth: int = 0,
+) -> Any:
+    """Redact unschematized (blind wire) Protobuf values whose field names are unknown wire numbers."""
+    if _depth > 32:
+        return obj
+    if isinstance(obj, dict):
+        out: dict[str, Any] = {}
+        for k, v in obj.items():
+            ks = str(k)
+            if ks == "trailers" and isinstance(v, dict):
+                out[ks] = redact_header_mapping(v, reveal_headers=reveal_headers, include_length=include_length)
+            elif ks in ("wire_type", "type", "field_number", "kind", "encoding", "format"):
+                out[ks] = v
+            elif isinstance(v, str) and v:
+                out[ks] = _placeholder(v, include_length=include_length)
+            else:
+                out[ks] = redact_blind_protobuf_value(
+                    v,
+                    reveal_headers=reveal_headers,
+                    include_length=include_length,
+                    _depth=_depth + 1,
+                )
+        return out
+    if isinstance(obj, list):
+        return [
+            redact_blind_protobuf_value(
+                item,
+                reveal_headers=reveal_headers,
+                include_length=include_length,
+                _depth=_depth + 1,
+            )
+            for item in obj
+        ]
+    if isinstance(obj, str) and obj:
+        return _placeholder(obj, include_length=include_length)
+    return obj
+
+
 def _redact_json_text_fallback(text: str, *, include_length: bool = True) -> str:
     def _replace(match: re.Match[str]) -> str:
         key = match.group(1)
@@ -220,7 +374,16 @@ def _redact_json_text_fallback(text: str, *, include_length: bool = True) -> str
             masked = _placeholder(raw_val, include_length=include_length)
         return f'"{key}": "{masked}"'
 
-    return _JSON_FALLBACK_KV_RE.sub(_replace, text)
+    def _replace_truncated(match: re.Match[str]) -> str:
+        key = match.group(1)
+        partial_val = match.group(2)
+        if not is_sensitive_json_key(key) or not partial_val:
+            return match.group(0)
+        masked = _placeholder(partial_val, include_length=include_length)
+        return f'"{key}": "{masked}"'
+
+    out = _JSON_FALLBACK_KV_RE.sub(_replace, text)
+    return _JSON_TRUNCATED_STR_RE.sub(_replace_truncated, out)
 
 
 def redact_json_value(obj: Any, *, include_length: bool = True, _depth: int = 0) -> Any:
@@ -243,10 +406,136 @@ def redact_json_value(obj: Any, *, include_length: bool = True, _depth: int = 0)
     return obj
 
 
+def _parse_and_redact_multipart_headers(
+    header_block: str,
+    *,
+    include_length: bool = True,
+) -> tuple[str, bool, list[str], str | None]:
+    """Parse MIME part headers line by line:
+    - Extract `filename` / `name` ONLY from `Content-Disposition` headers (never `Content-Type`)
+    - Redact all part headers using `redact_header_value` so part-level credentials never leak
+    """
+    if not header_block:
+        return "", False, [], None
+
+    eol = "\r\n" if "\r\n" in header_block else "\n"
+    leading_prefix = ""
+    rest = header_block
+    nl_idx = rest.find("\n")
+    if nl_idx != -1:
+        first_line = rest[:nl_idx].rstrip("\r")
+        if ":" not in first_line:
+            leading_prefix = rest[: nl_idx + 1]
+            rest = rest[nl_idx + 1 :]
+    elif ":" not in rest:
+        return header_block, False, [], None
+
+    raw_lines = rest.splitlines()
+    logical_lines: list[str] = []
+    for line in raw_lines:
+        if line and line[0] in (" ", "\t") and logical_lines:
+            logical_lines[-1] = f"{logical_lines[-1]} {line.strip()}"
+        else:
+            logical_lines.append(line)
+
+    is_file = False
+    field_names: list[str] = []
+    part_content_type: str | None = None
+    redacted_lines: list[str] = []
+
+    for line in logical_lines:
+        if not line:
+            redacted_lines.append(line)
+            continue
+        if ":" not in line:
+            redacted_lines.append("[REDACTED_HEADER_LINE]")
+            continue
+        raw_name, raw_val = line.split(":", 1)
+        name_clean = raw_name.strip()
+        val_clean = raw_val.strip()
+        low_name = name_clean.lower()
+
+        if low_name == "content-disposition":
+            if _DISPOSITION_FILENAME_RE.search(val_clean):
+                is_file = True
+            for m in _DISPOSITION_NAME_RE.finditer(val_clean):
+                fname = m.group(1) if m.group(1) is not None else (m.group(2) or "")
+                if fname:
+                    field_names.append(fname)
+        elif low_name == "content-type" and val_clean:
+            part_content_type = val_clean
+
+        redacted_val = redact_header_value(name_clean, val_clean, include_length=include_length)
+        redacted_lines.append(f"{raw_name}: {redacted_val}")
+
+    rebuilt_headers = leading_prefix + eol.join(redacted_lines)
+    return rebuilt_headers, is_file, field_names, part_content_type
+
+
+def _redact_multipart_body(text: str, content_type: str | None, *, include_length: bool = True) -> str:
+    boundary: str | None = None
+    if content_type:
+        m = _MULTIPART_BOUNDARY_RE.search(content_type)
+        if m:
+            boundary = m.group(1) or m.group(2)
+    if not boundary:
+        first_line = text.splitlines()[0].strip() if text else ""
+        if first_line.startswith("--") and len(first_line) > 2:
+            boundary = first_line[2:].rstrip("-")
+    if not boundary:
+        return f"[REDACTED_MULTIPART len={len(text)}]"
+
+    delim = f"--{boundary}"
+    if delim not in text:
+        return f"[REDACTED_MULTIPART len={len(text)}]"
+
+    segments = text.split(delim)
+    rebuilt: list[str] = [segments[0]]
+    for seg in segments[1:]:
+        if seg.startswith("--"):
+            rebuilt.append(seg)
+            continue
+        sep = "\r\n\r\n" if "\r\n\r\n" in seg else ("\n\n" if "\n\n" in seg else None)
+        if sep is None:
+            rebuilt.append(seg)
+            continue
+        header_block, body_block = seg.split(sep, 1)
+        trailing = ""
+        if body_block.endswith("\r\n"):
+            body_val = body_block[:-2]
+            trailing = "\r\n"
+        elif body_block.endswith("\n"):
+            body_val = body_block[:-1]
+            trailing = "\n"
+        else:
+            body_val = body_block
+
+        redacted_headers, is_file, field_names, part_ct = _parse_and_redact_multipart_headers(
+            header_block,
+            include_length=include_length,
+        )
+        has_sensitive_name = any(
+            is_sensitive_json_key(fn) or is_sensitive_query_key(fn) for fn in field_names
+        )
+        if is_file or is_binary_content_type(part_ct):
+            redacted_val = f"[REDACTED_ATTACHMENT len={len(body_val)}]"
+        elif has_sensitive_name:
+            redacted_val = _placeholder(body_val, include_length=include_length) if body_val else body_val
+        else:
+            redacted_val = redact_body_text(body_val, part_ct, include_length=include_length)
+        rebuilt.append(f"{redacted_headers}{sep}{redacted_val}{trailing}")
+
+    return delim.join(rebuilt)
+
+
 def redact_body_text(text: str, content_type: str | None, *, include_length: bool = True) -> str:
     if not text:
         return text
+    if is_binary_content_type(content_type):
+        return f"<REDACTED_BINARY len={len(text.encode('utf-8'))} bytes>"
     ct = (content_type or "").lower()
+    if "multipart/form-data" in ct:
+        return _redact_multipart_body(text, content_type, include_length=include_length)
     stripped = text.lstrip()
     if "json" in ct or stripped.startswith(("{", "[")):
         try:
@@ -288,6 +577,8 @@ def redact_attachments_analysis(analysis: dict[str, Any], *, include_length: boo
                     item["value"] = _placeholder(val, include_length=include_length)
                 else:
                     item["value"] = redact_body_text(val, item.get("content_type"), include_length=include_length)
+            if isinstance(item.get("headers"), list):
+                item["headers"] = redact_headers(item["headers"])
             redacted_fields.append(item)
         out["fields"] = redacted_fields
 
@@ -301,7 +592,9 @@ def redact_attachments_analysis(analysis: dict[str, Any], *, include_length: boo
             item = dict(att)
             preview = item.get("text_preview")
             if isinstance(preview, str) and preview:
-                item["text_preview"] = redact_body_text(preview, item.get("content_type"), include_length=include_length)
+                item["text_preview"] = f"[REDACTED_ATTACHMENT len={len(preview)}]"
+            if isinstance(item.get("headers"), list):
+                item["headers"] = redact_headers(item["headers"])
             redacted_atts.append(item)
         out["attachments"] = redacted_atts
 
@@ -334,6 +627,8 @@ def redact_flow_detail(
         out["res_headers"] = redact_headers(out["res_headers"], reveal_headers=reveal_headers)
     if isinstance(out.get("query_params"), list):
         out["query_params"] = redact_query_params(out["query_params"])
+    if isinstance(out.get("error_message"), str) and out["error_message"]:
+        out["error_message"] = redact_urls_in_text(out["error_message"])
     return out
 
 
@@ -365,11 +660,13 @@ def build_json_outline(raw_bytes: bytes, content_type: str | None, *, redact: bo
                             val = val[:256] + "..."
                         diagnostics[str(actual_k)] = val
                     elif isinstance(actual_v, dict):
-                        diagnostics[str(actual_k)] = {
-                            str(sk): sv
-                            for sk, sv in list(actual_v.items())[:8]
-                            if isinstance(sv, (str, int, float, bool)) or sv is None
-                        }
+                        nested: dict[str, Any] = {}
+                        for sk, sv in list(actual_v.items())[:8]:
+                            if isinstance(sv, (str, int, float, bool)) or sv is None:
+                                nested[str(sk)] = (
+                                    (sv[:256] + "...") if isinstance(sv, str) and len(sv) > 256 else sv
+                                )
+                        diagnostics[str(actual_k)] = nested
                     break
         return {
             "root_type": "object",

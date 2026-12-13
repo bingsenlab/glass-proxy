@@ -295,6 +295,7 @@ class EngineRunner:
         self._wg_restore_task: asyncio.Task[None] | None = None
         self._ephemeral_prune_task: asyncio.Task[None] | None = None
         self.control_port: int = 0
+        self.mcp_port: int = 0
         self.max_sessions: int = max(1, int(config.max_sessions))
         self.max_storage_mb: int = max(50, int(config.max_storage_mb))
 
@@ -312,6 +313,7 @@ class EngineRunner:
                 config.certs_dir,
                 root_dir / "runtime.json",
                 root_dir / "settings.json",
+                root_dir / "mcp_lan_secret.json",
             ],
         )
         self.breakpoints = BreakpointManager(config.breakpoints_path)
@@ -339,6 +341,11 @@ class EngineRunner:
         self.recording = enabled
         if self._addon is not None:
             self._addon.set_recording(enabled)
+
+    def set_mcp_port(self, port: int) -> None:
+        self.mcp_port = max(0, int(port))
+        if self._addon is not None:
+            self._addon.set_mcp_port(self.mcp_port)
 
     @property
     def cert_portal_port(self) -> int:
@@ -1019,6 +1026,7 @@ class EngineRunner:
             upstream_auth=self.config.upstream_auth,
             tags=extra_tags,
             control_port=self.control_port,
+            extra_blocked_ports=(self.mcp_port,) if self.mcp_port > 0 else (),
             get_active_session_id=lambda: self.session_id,
         )
 
@@ -1040,6 +1048,7 @@ class EngineRunner:
             upstream_auth=self.config.upstream_auth,
             extra_tags=extra_tags,
             control_port=self.control_port,
+            extra_blocked_ports=(self.mcp_port,) if self.mcp_port > 0 else (),
             get_active_session_id=lambda: self.session_id,
         )
 

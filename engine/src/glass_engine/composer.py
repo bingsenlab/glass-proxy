@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import errno
 import ipaddress
 import socket
 import time
@@ -55,38 +56,120 @@ def _origin_tuple(url: str) -> tuple[str, str, int]:
     return scheme, host, port
 
 
-def _is_loopback_or_unspecified_ip(raw_ip: str) -> bool:
+_LOCAL_IP_PROBE_CACHE: dict[str, tuple[float, bool]] = {}
+
+
+def _normalize_ip_str(raw_ip: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
     cleaned = raw_ip.strip().strip("[]").split("%", 1)[0]
     if not cleaned:
-        return False
+        return None
     try:
         addr = ipaddress.ip_address(cleaned)
     except ValueError:
         try:
             addr = ipaddress.IPv4Address(socket.inet_aton(cleaned))
         except OSError:
-            return False
+            return None
     if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
         addr = addr.ipv4_mapped
+    return addr
+
+
+def _is_loopback_or_unspecified_ip(raw_ip: str) -> bool:
+    addr = _normalize_ip_str(raw_ip)
+    if addr is None:
+        return False
     return addr.is_loopback or addr.is_unspecified
 
 
-async def _assert_not_control_plane(host: str, port: int, control_port: int) -> None:
-    if control_port <= 0 or port != control_port:
+_NON_LOCAL_BIND_ERRNOS = frozenset(
+    e
+    for e in (
+        getattr(errno, "EADDRNOTAVAIL", None),
+        getattr(errno, "WSAEADDRNOTAVAIL", None),
+        10049,  # Windows WSAEADDRNOTAVAIL
+    )
+    if e is not None
+)
+
+
+def _is_os_local_interface_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address, raw_ip: str) -> bool:
+    """Authoritative OS-kernel check: returns True iff `addr` is assigned to ANY local interface
+    (primary NIC, secondary NIC, alias, VPN/TUN, bridge) by attempting an ephemeral UDP bind(0).
+
+    Only `EADDRNOTAVAIL` / `WSAEADDRNOTAVAIL` proves an IP is not bound to a local interface and is
+    cached as `False`. Any transient or unexpected `OSError` (e.g. `EMFILE`, `ENOBUFS`, `EACCES`)
+    fails closed (`True`) WITHOUT caching so recovery is immediate.
+    """
+    key = str(addr)
+    now = time.monotonic()
+    cached = _LOCAL_IP_PROBE_CACHE.get(key)
+    if cached is not None and (now - cached[0]) < 5.0:
+        return cached[1]
+    if len(_LOCAL_IP_PROBE_CACHE) > 256:
+        _LOCAL_IP_PROBE_CACHE.clear()
+
+    fam = socket.AF_INET6 if isinstance(addr, ipaddress.IPv6Address) else socket.AF_INET
+    bind_target = raw_ip.strip().strip("[]") if "%" in raw_ip else key
+    try:
+        with socket.socket(fam, socket.SOCK_DGRAM) as s:
+            s.bind((bind_target, 0))
+            _LOCAL_IP_PROBE_CACHE[key] = (now, True)
+            return True
+    except OSError as exc:
+        if exc.errno in _NON_LOCAL_BIND_ERRNOS:
+            _LOCAL_IP_PROBE_CACHE[key] = (now, False)
+            return False
+        # Fail closed without poisoning the cache on transient FD/permission/buffer errors.
+        return True
+
+
+def is_blocked_self_ip(raw_ip: str, *, include_own_lan: bool = False) -> bool:
+    addr = _normalize_ip_str(raw_ip)
+    if addr is None:
+        return False
+    if addr.is_loopback or addr.is_unspecified:
+        return True
+    if include_own_lan and _is_os_local_interface_ip(addr, raw_ip):
+        return True
+    return False
+
+
+async def _assert_not_control_plane(
+    host: str,
+    port: int,
+    control_port: int,
+    extra_blocked_ports: tuple[int, ...] = (),
+) -> None:
+    extra_set = {p for p in extra_blocked_ports if p > 0}
+    blocked_ports = ({control_port} if control_port > 0 else set()) | extra_set
+    if not blocked_ports or port not in blocked_ports:
         return
+    is_mcp_port = port in extra_set
     low = host.strip().lower().strip("[]").rstrip(".")
+    own_hostnames: set[str] = {"localhost", "localhost.localdomain", "0.0.0.0", "::"}
+    if is_mcp_port:
+        try:
+            hn = socket.gethostname().strip().lower().rstrip(".")
+            if hn:
+                own_hostnames.add(hn)
+                own_hostnames.add(f"{hn}.local")
+                if hn.endswith(".local"):
+                    own_hostnames.add(hn.removesuffix(".local"))
+        except OSError:
+            pass
     if (
-        low in ("localhost", "localhost.localdomain", "0.0.0.0", "::")
+        low in own_hostnames
         or low.endswith(".localhost")
-        or _is_loopback_or_unspecified_ip(low)
+        or is_blocked_self_ip(low, include_own_lan=is_mcp_port)
     ):
-        raise ValueError("Refusing to send request to GlassProxy's own control plane.")
+        raise ValueError("Refusing to send request to GlassProxy's own control plane or MCP server.")
     try:
         loop = asyncio.get_running_loop()
         infos = await loop.getaddrinfo(low, port, type=socket.SOCK_STREAM)
         for _family, _type, _proto, _canon, sockaddr in infos:
-            if sockaddr and _is_loopback_or_unspecified_ip(str(sockaddr[0])):
-                raise ValueError("Refusing to send request to GlassProxy's own control plane.")
+            if sockaddr and is_blocked_self_ip(str(sockaddr[0]), include_own_lan=is_mcp_port):
+                raise ValueError("Refusing to send request to GlassProxy's own control plane or MCP server.")
     except OSError:
         pass
 
@@ -144,6 +227,7 @@ async def execute_composed_request(
     upstream_auth: str | None = None,
     tags: list[str] | None = None,
     control_port: int = 0,
+    extra_blocked_ports: tuple[int, ...] = (),
     get_active_session_id: Callable[[], str] | None = None,
 ) -> dict[str, Any]:
     """Send an HTTP/HTTPS request via aiohttp and record it cleanly in the active capture session."""
@@ -159,7 +243,7 @@ async def execute_composed_request(
     if not host:
         raise ValueError("URL must include a valid host")
     port = parsed.port or (443 if scheme == "https" else 80)
-    await _assert_not_control_plane(host, port, control_port)
+    await _assert_not_control_plane(host, port, control_port, extra_blocked_ports)
     path = parsed.path or "/"
     if parsed.query:
         path = f"{path}?{parsed.query}"
@@ -295,7 +379,9 @@ async def execute_composed_request(
                         if next_parsed.scheme.lower() not in ("http", "https") or not next_parsed.hostname:
                             raise ValueError(f"Unsupported redirect target URL: {next_url}")
                         next_port = next_parsed.port or (443 if next_parsed.scheme.lower() == "https" else 80)
-                        await _assert_not_control_plane(next_parsed.hostname, next_port, control_port)
+                        await _assert_not_control_plane(
+                            next_parsed.hostname, next_port, control_port, extra_blocked_ports
+                        )
                         if _origin_tuple(next_url) != orig_origin:
                             cur_headers = [
                                 (k, v) for k, v in cur_headers if k.lower() not in _CROSS_ORIGIN_STRIP_HEADERS
@@ -431,6 +517,7 @@ async def repeat_existing_flow(
     upstream_auth: str | None = None,
     extra_tags: list[str] | None = None,
     control_port: int = 0,
+    extra_blocked_ports: tuple[int, ...] = (),
     get_active_session_id: Callable[[], str] | None = None,
 ) -> dict[str, Any]:
     """Repeat a previously captured flow verbatim through the composer."""
@@ -469,5 +556,6 @@ async def repeat_existing_flow(
         upstream_auth=upstream_auth,
         tags=["replay", *(extra_tags or [])],
         control_port=control_port,
+        extra_blocked_ports=extra_blocked_ports,
         get_active_session_id=get_active_session_id,
     )

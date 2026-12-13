@@ -7,7 +7,7 @@ import json
 import shlex
 from typing import Any
 
-from .redaction import redact_body_text, redact_header_value, redact_url
+from .redaction import is_binary_for_redaction, redact_body_text, redact_header_value, redact_url
 from .storage.reader import StorageReader
 
 SUPPORTED_CODE_LANGUAGES = (
@@ -256,9 +256,13 @@ def export_flow_code(
     body_bytes = raw_body["data"] if raw_body else b""
     is_binary = bool(raw_body["is_binary"]) if raw_body else False
     ct = (raw_body.get("content_type") if raw_body else None) or detail.get("req_content_type")
-    if sanitize and body_bytes and not is_binary:
-        redacted_text = redact_body_text(body_bytes.decode("utf-8", errors="replace"), ct)
-        body_bytes = redacted_text.encode("utf-8")
+    if sanitize and body_bytes:
+        if is_binary_for_redaction(is_binary, ct):
+            body_bytes = f"<REDACTED_BINARY len={len(body_bytes)} bytes>".encode("utf-8")
+            is_binary = False
+        else:
+            redacted_text = redact_body_text(body_bytes.decode("utf-8", errors="replace"), ct)
+            body_bytes = redacted_text.encode("utf-8")
     revealed = {h.strip().lower() for h in reveal_headers} if reveal_headers else None
     headers = [
         (k, redact_header_value(k, v, reveal_headers=revealed) if sanitize else v)
