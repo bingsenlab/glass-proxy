@@ -1,3 +1,4 @@
+pub mod agent;
 pub mod cert;
 pub mod engine;
 pub mod export;
