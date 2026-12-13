@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-12
+
+### Added
+- **Built-In Dual-Transport MCP Server (`glassproxy mcp`)**:
+  - Added a native Rust MCP Server in `crates/glass-core/src/mcp` exposing 11 curated intent-level tools (`get_status`, `search_flows`, `inspect_flow`, `tail_flows`, `diff_flows`, `export_code`, `replay_flow`, `compose_request`, `set_temp_mock`, `clear_temp_mocks`, `toggle_ssl_domain`) with MCP tool annotations, protocol negotiation (`2025-11-25` / `2025-06-18` / `2025-03-26` / `2024-11-05`), and shared `EngineClient` / `doctor` / `diff` / `redaction` primitives.
+  - **Local `stdio` Mode (`glassproxy mcp`)**: Zero-port local MCP server that auto-attaches to the running GlassProxy desktop app or headless daemon (logging strictly to `stderr`).
+  - **Same-LAN Cross-Device Streamable HTTP (`/mcp`)**: Opt-in isolated HTTP MCP listener (default off on fresh install, persisted once enabled; default port `8889`, default `Debug` permission level clamped by Global Agent Access) hosted directly inside the desktop app, `glassproxy daemon start --mcp-lan`, or standalone `glassproxy mcp --lan` (plus loopback `glassproxy mcp --transport http`), keeping Python's control plane strictly loopback-only (`127.0.0.1:0`).
+  - **6-Layer LAN MCP Security Guard**: Private-LAN peer IP allowlist (loopback, RFC1918, link-local, `100.64.0.0/10` Tailscale/WireGuard, IPv6 ULA/link-local), dedicated owner-only 256-bit Bearer token (`mcp_lan_secret.json`, `0600` / protected Windows DACL, added to rewrite-rule protected paths) with constant-time validation and per-IP failure throttling (`429`), browser `Origin` rejection (`403`), `Host` anti-DNS-rebinding check (`403`), `1 MiB` request body cap (`413`), stateful `Mcp-Session-Id` lifecycle (`DELETE /mcp`, `GET /mcp -> 405`), default strict LAN redaction (`mcp_lan_allow_unredacted = false`), inline/map-remote-only `set_temp_mock`, and loopback SSRF blocking for the active MCP port.
+  - **Offline `stdio → HTTP` Bridge**: Added `glassproxy mcp --connect <url>` (`--token` / `GLASSPROXY_MCP_TOKEN`) for clients that only speak local `stdio` MCP to connect seamlessly across LAN.
+- **GUI Agent & MCP Collaboration Hub**:
+  - Added a top-toolbar **Agent / LAN MCP** status pill (showing access mode, active LAN MCP port, connected remote client count, or ephemeral rule count) and a 3-tab **Agent & MCP Hub** modal (`Overview & Audit`, `MCP Connect`, `CLI & SKILL`) linked from both the toolbar and Settings.
+  - Added real-time **Agent Audit Stream** (`GET/DELETE /api/v1/agent/activity` + session-only `agent.activity` WebSocket push) showing CLI, local `stdio`, and LAN HTTP tool invocations with peer IP, transport, client name, status, and latency.
+  - Added one-click **MCP Client Config Generators** (Claude Code CLI/JSON, Cursor, Antigravity, Codex, stdio Bridge, `curl`) with LAN IP / `<hostname>.local` mDNS switcher, Bearer token reveal/copy/rotate, live remote session kick, and one-click CLI PATH & official SKILL install/update/reset.
+- **Flow Workbench Agent Enhancements & Updated SKILL**:
+  - Added `AGENT` inline badges on flows created or matched by agent replays, probes, and ephemeral mocks.
+  - Added redacted, token-budgeted **Copy Agent Debug Context** (`GET /api/v1/flows/{id}/debug-context`) in both the flow right-click context menu and Flow Inspector header.
+  - Updated bundled `skills/glass-proxy/SKILL.md` with an MCP tool workflow mapping alongside CLI guidance.
+
 ## [0.3.2] - 2026-12-10
 
 ### Added

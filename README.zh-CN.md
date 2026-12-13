@@ -80,10 +80,11 @@ brew install --cask bingsenlab/tap/glass-proxy
   - **零依赖 Protobuf / gRPC 解码器**（无 Schema 盲解 + `.proto` 加载）与子进程隔离的 **Python 自定义加解密 Hook**
   - **HAR 1.2 导入与脱敏导出**、SQLite WAL + FTS5 多会话归档与磁盘配额自动清理
   - **7 语言代码导出**（`cURL`、`fetch`、`axios`、`Python requests`、`Dart Dio`、`Go net/http`、`HTTPie`）与可分享 **规则包（Rule Bundles）**
-- **Agent-Native CLI、无头守护进程与官方 SKILL（`glassproxy`）**：
-  - **Attach-First 人机协同联调**：`glassproxy` CLI 通过 `0600` / 当前用户 ACL 权限的 `runtime.json` 自动附着到运行中的桌面端；内置三级令牌（`off` / `read` / `debug`）、默认严格脱敏、纯内存临时 Mock 与单域名 SSL 覆盖，以及非幂等重放 `--allow-mutating` 护栏。
-  - **无头模式与离线历史查询**：支持 `glassproxy daemon start`（可选 `--system-proxy` 接入五重防断网守护）以及 `--offline` 只读直查本地 SQLite + FTS5 历史会话。
-  - **内置官方 SKILL**：支持 `glassproxy skill install` 离线安装（与本机 CLI 版本严格一致）或通过 `npx skills add bingsenlab/glass-proxy` 安装至 `~/.agents/skills`、Claude Code、Cursor、Codex 等 Coding Agent；后续升级可用 `glassproxy skill status` / `glassproxy skill update`（及 `glassproxy doctor` 漂移检测）无痛同步，同时保护本地自定义修改。
+- **Agent-Native CLI、双传输内置 MCP Server 与 Agent 协同面板（`glassproxy`）**：
+  - **Attach-First CLI 与无头守护进程**：`glassproxy` CLI 通过 `0600` / 当前用户 ACL 权限的 `runtime.json` 自动附着到运行中的桌面端；内置三级令牌（`off` / `read` / `debug`）、默认严格脱敏、纯内存临时 Mock 与单域名 SSL 覆盖，以及非幂等重放 `--allow-mutating` 护栏。支持 `glassproxy daemon start`（可选 `--system-proxy`、`--mcp-lan`）与 `--offline` 只读直查本地 SQLite + FTS5 历史会话。
+  - **双传输内置 MCP Server（本机 `stdio` + 同局域网跨设备 Streamable HTTP）**：提供 11 个意图级精选工具（`get_status`、`search_flows`、`inspect_flow`、`tail_flows`、`diff_flows`、`export_code`、`replay_flow`、`compose_request`、`set_temp_mock`、`clear_temp_mocks`、`toggle_ssl_domain`），同时支持本机零端口 `stdio`（`glassproxy mcp`）与可选开启的局域网 **Streamable HTTP** `/mcp`（`0.0.0.0:8889`，首次默认关闭、开启后自动持久化；内置私网 IP 白名单、独立 256-bit Bearer Token `mcp_lan_secret.json`、`Origin`/`Host` 防护、鉴权限流、权限收敛与默认严格脱敏），另附离线 `stdio → HTTP` 桥接模式（`glassproxy mcp --connect <url>`）。
+  - **GUI Agent 协同面板与排错上下文**：顶部工具栏常驻状态胶囊与三页签 **Agent & MCP 协同面板**，提供实时调用审计流、临时规则一键清理、CLI / SKILL 一键安装更新、主流客户端一键复制配置（Claude Code、Cursor、Antigravity、Codex、stdio 桥接、`curl`）以及远端会话断开管理；Flow 列表高亮 `AGENT` 徽标，右键菜单与 Inspector 支持一键 **复制 Agent 排错上下文**（自动脱敏且控制 Token 预算的 Markdown）。
+  - **内置官方 SKILL**：支持 `glassproxy skill install` 离线安装（与本机 CLI 版本一致，完整覆盖 MCP 与 CLI 工作流）或通过 `npx skills add bingsenlab/glass-proxy` 安装至 `~/.agents/skills`、Claude Code、Cursor、Codex 等 Coding Agent；后续升级可用 `glassproxy skill status` / `glassproxy skill update`（及 `glassproxy doctor` 漂移检测）无痛同步，同时保护本地自定义修改。
 - **应用内安全更新**：支持无打扰自动检查与手动检查更新，基于 Minisign 签名校验安装包（支持 macOS `arm64`/`x64` 与 Windows `x64`）；更新请求自动走已配置的上游代理或显式绕过本机代理避免自环死锁，并在重启安装前安全还原系统代理、ADB 代理与抓包引擎。
 - **原生桌面体验与多主题体系**：内置 **Frosted Grid（默认暖石墨磨砂）** 与 **Prism Glass（棱镜玻璃，悬浮毛玻璃岛屿 + 4 套背景与光谱氛围）** 两套主题，每套均支持「浅色 / 深色 / 跟随系统」零闪烁切换与语义化代码高亮；配备 macOS 沉浸式标题栏、中英双语即时切换、高密度虚拟滚动列表以及 macOS 原生单色菜单栏托盘。
 
