@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-15
+
+### Changed
+- **Refreshed App & Brand Icon Suite ("The Observer")**:
+  - Replaced the application icon set with the new snowy-owl monocle identity (`GET 200` on large sizes, simplified green checkmark on small sizes) across macOS (`src-tauri/icons/icon.icns` with Apple HIG safe margin and drop shadow), Windows multi-DPI (`src-tauri/icons/icon.ico` covering 16px–256px layers), desktop PNGs, web favicon (`public/favicon.png`), and README logo (`docs/assets/logo.png`).
+  - Updated the macOS monochrome menu bar template icon (`src-tauri/icons/tray-template.png`) to a matching snowy-owl silhouette and included vector master sources (`docs/assets/glass-proxy-observer*.svg`, `src-tauri/icons/tray-template.svg`).
+- **Rust Toolchain & Runtime Refinements**:
+  - Pinned Rust `1.100.0` via `rust-toolchain.toml` across local development and GitHub Actions CI/Release workflows, tightened Clippy `enum-variant-size-threshold` to 128 bytes with Windows cross-target verification, wrapped `AppPaths` behind `Arc<AppPathsInner>`, and boxed `RuntimeInfo` in `ReadyHandshakeFile`.
+
 ## [0.4.0] - 2026-12-14
 
 ### Added

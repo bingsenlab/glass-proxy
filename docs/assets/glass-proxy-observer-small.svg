@@ -1,0 +1,102 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1024" height="1024" viewBox="0 0 512 512" role="img" aria-labelledby="title">
+  <title id="title">GlassProxy — The Observer · Success</title>
+  <defs>
+    <path id="tile" d="M174 3H338C403 3 437 9 469 41S509 109 509 174V338C509 403 501 439 469 471S403 509 338 509H174C109 509 75 503 43 471S3 403 3 338V174C3 109 11 73 43 41S109 3 174 3Z"/>
+    <clipPath id="frame"><use xlink:href="#tile"/></clipPath>
+    <linearGradient id="sky" x2=".35" y2="1">
+      <stop stop-color="#363831"/><stop offset=".48" stop-color="#181916"/><stop offset="1" stop-color="#121311"/>
+    </linearGradient>
+    <linearGradient id="edge" x2=".12" y2="1">
+      <stop stop-color="white"/><stop offset=".27" stop-color="#ecebe5" stop-opacity=".35"/><stop offset="1" stop-color="#151513" stop-opacity=".6"/>
+    </linearGradient>
+    <radialGradient id="plumage" cx=".46" cy=".23" r=".69">
+      <stop stop-color="#fffefa"/><stop offset=".55" stop-color="#f2f1eb"/><stop offset=".82" stop-color="#e2e2da"/><stop offset="1" stop-color="#c5c7be"/>
+    </radialGradient>
+    <linearGradient id="disc" x2=".1" y2="1">
+      <stop stop-color="#97998e"/><stop offset=".47" stop-color="#e1e1d8"/><stop offset="1" stop-color="#fcfbf7"/>
+    </linearGradient>
+    <radialGradient id="ruff" cx=".46" cy=".36" r=".62">
+      <stop stop-color="#b1b2a7"/><stop offset=".68" stop-color="#f7f6f0"/><stop offset=".92" stop-color="#fffefa"/><stop offset="1" stop-color="#efeee8"/>
+    </radialGradient>
+    <linearGradient id="iris" x2=".06" y2="1">
+      <stop stop-color="#583518"/><stop offset=".38" stop-color="#bb7223"/><stop offset=".78" stop-color="#f5b746"/><stop offset="1" stop-color="#ffe29b"/>
+    </linearGradient>
+    <radialGradient id="pupil" cx=".52" cy=".3" r=".72">
+      <stop stop-color="#070807"/><stop offset=".6" stop-color="#131511"/><stop offset="1" stop-color="#46483f"/>
+    </radialGradient>
+    <linearGradient id="ink" x2=".2" y2="1">
+      <stop stop-color="#0a0b09"/><stop offset=".63" stop-color="#1c1e19"/><stop offset="1" stop-color="#393a32"/>
+    </linearGradient>
+    <linearGradient id="feather" x1=".5" y1="0" x2=".45" y2="1">
+      <stop stop-color="#ddded4"/><stop offset=".38" stop-color="#f8f7f2"/><stop offset=".65" stop-color="#fff"/><stop offset="1" stop-color="#cccfc6"/>
+    </linearGradient>
+    <linearGradient id="bill" x1="0" x2="1" y2=".12">
+      <stop stop-color="#141612"/><stop offset=".38" stop-color="#66685f"/><stop offset=".52" stop-color="#40423b"/><stop offset=".79" stop-color="#1c1e19"/><stop offset="1" stop-color="#0e0f0d"/>
+    </linearGradient>
+    <linearGradient id="rim" x1=".18" y1="0" x2=".8" y2="1">
+      <stop stop-color="#ffffff"/><stop offset=".24" stop-color="#fafaf8"/><stop offset=".5" stop-color="#bfc2b6"/><stop offset=".76" stop-color="#63695e"/><stop offset="1" stop-color="#f7f7f3"/>
+    </linearGradient>
+    <radialGradient id="glass" cx=".47" cy=".54" r=".55">
+      <stop stop-color="#121311"/><stop offset=".58" stop-color="#181916"/><stop offset=".84" stop-color="#2e322a"/><stop offset="1" stop-color="#4a5048"/>
+    </radialGradient>
+    <radialGradient id="bloom">
+      <stop stop-color="#ff9174" stop-opacity=".4"/><stop offset="1" stop-color="#ff7b6b" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="led" x2=".15" y2="1">
+      <stop stop-color="#ffb69c"/><stop offset="1" stop-color="#ff6954"/>
+    </linearGradient>
+    <linearGradient id="polish" x2=".3" y2="1">
+      <stop stop-color="#fff" stop-opacity=".8"/><stop offset=".52" stop-color="#fff" stop-opacity="0"/><stop offset="1" stop-color="#fff" stop-opacity=".32"/>
+    </linearGradient>
+    <filter id="soft" x="-50%" y="-50%" width="200%" height="200%" color-interpolation-filters="sRGB"><feGaussianBlur stdDeviation="9"/></filter>
+    <filter id="glow" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="3"/></filter>
+    <path id="crown" d="M-302 330Q-298 204-235 125C-301 -32 -186 -209 -6 -209C170 -209 246 -66 189 96Q318 165 360 330Z"/>
+    <path id="brow" d="M-228 -135C-152 -101 -77 -153 0 -95C68 -146 131 -104 190 -139Q175 -90 101 -65Q32 -50 0 12C-32 -101 -145 -31 -204 -94Q-220 -111 -228 -135Z"/>
+    <path id="beak" d="M-32 53C-29 37 -10 20 0 20S29 37 32 53Q26 89 0 117Q-26 89 -32 53Z"/>
+  </defs>
+  <g clip-path="url(#frame)">
+    <use xlink:href="#tile" fill="url(#sky)"/>
+    <use xlink:href="#tile" fill="none" stroke="url(#edge)" stroke-width="9" opacity=".5" filter="url(#glow)"/>
+    <g id="recording" transform="translate(433 81)">
+      <circle r="39" fill="url(#bloom)" opacity=".78"/>
+      <circle r="26" fill="#ff7b6b" opacity=".16" stroke="#e48a7d" stroke-width="3"/>
+      <circle r="19" fill="url(#led)"/>
+    </g>
+    <g id="observer" transform="translate(235 272) rotate(10)">
+      <use xlink:href="#crown" fill="url(#plumage)" stroke="#fff" stroke-width="5"/>
+      <path id="facial-disc" d="M0 -49C-127 -176 -257 -113 -239 16Q-224 130 0 183Q196 120 207 4C218 -134 107 -160 0 -49" fill="url(#disc)"/>
+      <g id="eye" transform="translate(-120)">
+        <circle r="106" fill="url(#ruff)"/>
+        <circle cy="5" r="87" fill="#66675b" opacity=".4" filter="url(#glow)"/>
+        <circle r="86" fill="url(#ink)"/>
+        <circle r="71" fill="url(#iris)"/>
+        <path d="M-65 11Q-51 65 8 67A67 67 0 0 1 -65 11" fill="#fff4c3"/>
+        <circle cx="10" cy="-2" r="48" fill="url(#pupil)"/>
+        <path d="M-21 26Q6 51 41 26Q14 58 -21 26" fill="#f9d999" opacity=".2"/>
+        <path d="M-34 -14Q-19 -46 21 -38Q-5 -39 -34 -14" fill="#fff" opacity=".08"/>
+        <circle cx="-8" cy="-18" r="15" fill="white"/>
+      </g>
+      <g id="beak-and-shadow" transform="translate(-3 8) scale(.86 .9)">
+        <use xlink:href="#beak" fill="#656659" transform="translate(1 7)" filter="url(#soft)" opacity=".42"/>
+        <use xlink:href="#beak" fill="url(#bill)"/>
+        <path d="M-19 42Q-11 29 0 26Q-10 33 -19 42" fill="#fbfaf4" opacity=".46"/>
+      </g>
+      <path d="M-220 -115Q-176 -82 -99 -87L-20 -33Q-38 -22 -35 0C-63 -73 -191 -8 -220 -115" fill="#181916"/>
+      <use xlink:href="#brow" transform="translate(0 8)" fill="#282923" filter="url(#soft)" opacity=".45"/>
+      <use xlink:href="#brow" fill="url(#feather)" stroke="white" stroke-width="3"/>
+      <g id="monocle" transform="translate(136 0) scale(.956)">
+        <circle cy="12" r="115" fill="#24271e" opacity=".5" filter="url(#soft)"/>
+        <circle cy="5" r="118" fill="#44463e" stroke="#cccdc5" stroke-width="3"/>
+        <circle r="117" fill="url(#rim)" stroke="#f6f6f3" stroke-width="4"/>
+        <circle r="100" fill="url(#glass)" stroke="#62645a" stroke-width="5"/>
+        <circle r="109" fill="none" stroke="url(#polish)" stroke-width="10"/>
+        <circle r="97" fill="none" stroke="white" stroke-opacity=".24" stroke-width="3"/>
+        <path id="success" d="M-48 2L-15 34L46 -38" stroke="#a6d29d" stroke-width="29" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+        <path d="M-86 -19A89 89 0 0 1 50 -73Q-47 -72 -86 -19" fill="white" opacity=".17"/>
+        <path d="M-100 -40A108 108 0 0 1 -27 -104M-7 -108L5 -108" fill="none" stroke="white" stroke-width="7" stroke-linecap="round"/>
+        <path d="M16 89Q73 72 89 16Q87 80 16 89" fill="white" opacity=".42"/>
+      </g>
+    </g>
+    <use xlink:href="#tile" fill="none" stroke="url(#edge)" stroke-width="4"/>
+  </g>
+</svg>
