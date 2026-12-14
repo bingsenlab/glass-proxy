@@ -755,7 +755,7 @@ async fn mcp_streamable_http_e2e_security_sessions_and_tools() {
     // 16. Standalone secret-file hot-sync: rotating mcp_lan_secret.json invalidates standalone HTTP listener immediately!
     let standalone = McpHttpManager::new(
         McpEngineSource::RuntimeFile {
-            paths: paths.clone(),
+            paths: Box::new(paths.clone()),
             timeout: Duration::from_secs(10),
         },
         rotated.token.clone(),

@@ -25,7 +25,7 @@ use super::protocol::{
 #[derive(Clone)]
 pub enum McpEngineSource {
     /// Dynamically attaches via `<root_dir>/runtime.json` on each call (survives GUI/Daemon restarts).
-    RuntimeFile { paths: AppPaths, timeout: Duration },
+    RuntimeFile { paths: Box<AppPaths>, timeout: Duration },
     /// Uses live credentials directly from the in-process `EngineManager` (GUI or Headless Daemon).
     Embedded {
         engine: Arc<EngineManager>,
