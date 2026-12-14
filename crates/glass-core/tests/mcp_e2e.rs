@@ -525,27 +525,45 @@ async fn mcp_streamable_http_e2e_security_sessions_and_tools() {
         .await
         .expect("proxied request through ephemeral mock");
     assert_eq!(mock_hit.status().as_u16(), 201);
+    let _ = mock_hit.text().await.expect("read ephemeral mock body");
 
-    let r = http
-        .post(&endpoint)
-        .bearer_auth(&secret.token)
-        .header("Mcp-Session-Id", &sid)
-        .json(&json!({
-            "jsonrpc": "2.0",
-            "id": 52,
-            "method": "tools/call",
-            "params": { "name": "search_flows", "arguments": { "host": "mock-target.test" } }
-        }))
-        .send()
-        .await
-        .unwrap();
-    let search_txt = r.json::<Value>().await.unwrap()["result"]["content"][0]["text"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let search_val: Value = serde_json::from_str(&search_txt).unwrap();
-    let matched_flow = &search_val["items"][0];
-    let tags = matched_flow["tags"].as_array().unwrap();
+    // Poll `search_flows` briefly until mitmproxy's asynchronous StorageWriter commits the mocked flow.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let matched_flow = loop {
+        let r = http
+            .post(&endpoint)
+            .bearer_auth(&secret.token)
+            .header("Mcp-Session-Id", &sid)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 52,
+                "method": "tools/call",
+                "params": { "name": "search_flows", "arguments": { "host": "mock-target.test" } }
+            }))
+            .send()
+            .await
+            .unwrap();
+        let search_txt = r.json::<Value>().await.unwrap()["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let search_val: Value = serde_json::from_str(&search_txt).unwrap();
+        if let Some(first) = search_val["items"]
+            .as_array()
+            .and_then(|items| items.first())
+            .cloned()
+        {
+            break first;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for mocked flow commit on mock-target.test: {search_val}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let tags = matched_flow["tags"]
+        .as_array()
+        .expect("matched flow must contain tags array");
     assert!(
         tags.iter().any(|t| t.as_str() == Some("agent")),
         "ephemeral mock match must tag flow with 'agent': {matched_flow}"

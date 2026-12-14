@@ -790,7 +790,7 @@ impl McpHttpManager {
         };
         map.retain(|_, s| now.saturating_sub(s.last_seen_at_ms) <= SESSION_IDLE_TTL_MS);
         let mut list: Vec<McpSessionInfo> = map.values().cloned().collect();
-        list.sort_by(|a, b| b.last_seen_at_ms.cmp(&a.last_seen_at_ms));
+        list.sort_by_key(|a| std::cmp::Reverse(a.last_seen_at_ms));
         list
     }
 
