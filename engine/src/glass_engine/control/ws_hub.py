@@ -74,6 +74,10 @@ class WsHub:
         self._flush_task: asyncio.Task[None] | None = None
         self._heartbeat_task: asyncio.Task[None] | None = None
         self._running = False
+        self._on_cli_ws_auth: Callable[[dict[str, Any]], None] | None = None
+
+    def set_cli_auth_callback(self, cb: Callable[[dict[str, Any]], None] | None) -> None:
+        self._on_cli_ws_auth = cb
 
     def update_cli_auth(self, *, cli_token: str, agent_access_mode: str) -> None:
         self._cli_token = cli_token
@@ -148,6 +152,7 @@ class WsHub:
         # Require first-frame auth message within AUTH_TIMEOUT_S
         role: str | None = None
         provided_token: str | None = None
+        cli_meta: dict[str, Any] = {}
         origin = request.headers.get("Origin")
         try:
             first_msg = await asyncio.wait_for(ws.receive(), timeout=AUTH_TIMEOUT_S)
@@ -166,6 +171,8 @@ class WsHub:
                     ):
                         role = "cli"
                         provided_token = provided
+                        if isinstance(data.get("meta"), dict):
+                            cli_meta = data["meta"]
         except (asyncio.TimeoutError, json.JSONDecodeError, ValueError):
             role = None
 
@@ -205,6 +212,11 @@ class WsHub:
                 await ws.close(code=4003, message=b"cli access revoked")
             return ws
         self._clients[ws] = role
+        if role == "cli" and self._on_cli_ws_auth is not None:
+            try:
+                self._on_cli_ws_auth(cli_meta)
+            except Exception:  # noqa: BLE001
+                pass
 
         try:
             async for msg in ws:

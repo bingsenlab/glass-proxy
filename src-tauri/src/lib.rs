@@ -11,6 +11,7 @@ use tracing_subscriber::EnvFilter;
 
 use config::AppPaths;
 use error::AppError;
+use glass_core::mcp::{McpEngineSource, McpHttpManager};
 use instance_lock::{acquire_single_instance_lock, AppInstanceLock};
 use mobile::adb::AdbProxyGuard;
 use platform::{default_cert_provider, default_network_provider, default_proxy_provider};
@@ -88,6 +89,9 @@ pub(crate) fn prepare_runtime_for_update_install(app_handle: &AppHandle) -> Resu
     if let Some(adb_g) = app_handle.try_state::<Arc<AdbProxyGuard>>() {
         mobile::adb::restore_managed_devices_for_route_change(adb_g.inner());
     }
+    if let Some(mcp) = app_handle.try_state::<Arc<McpHttpManager>>() {
+        mcp.stop_nonblocking();
+    }
     if let Some(engine) = app_handle.try_state::<EngineManager>() {
         engine.shutdown_blocking();
     }
@@ -116,6 +120,9 @@ pub(crate) fn shutdown_runtime_for_exit(app_handle: &AppHandle) {
     }
     if let Some(adb_g) = app_handle.try_state::<Arc<AdbProxyGuard>>() {
         mobile::adb::restore_all_managed_devices(adb_g.inner());
+    }
+    if let Some(mcp) = app_handle.try_state::<Arc<McpHttpManager>>() {
+        mcp.stop_nonblocking();
     }
     if let Some(engine) = app_handle.try_state::<EngineManager>() {
         engine.shutdown_blocking();
@@ -177,6 +184,20 @@ pub fn run() {
 
             let engine = EngineManager::new(paths.clone(), resource_dir)?
                 .with_proxy_guard(proxy_guard.clone());
+            let initial_opts = engine.current_options();
+            let mcp_manager = Arc::new(McpHttpManager::new(
+                McpEngineSource::Embedded {
+                    engine: Arc::new(engine.clone()),
+                    timeout: std::time::Duration::from_secs(30),
+                },
+                String::new(),
+                initial_opts.mcp_lan_access_mode,
+                initial_opts.mcp_lan_allow_unredacted,
+            ));
+            let mcp_event_handle = app.handle().clone();
+            mcp_manager.set_event_callback(move |ev| {
+                let _ = mcp_event_handle.emit("mcp-lan-event", ev);
+            });
 
             // Event-driven sidecar crash protection: immediately restore OS proxy & Android ADB proxy
             let crash_handle = app.handle().clone();
@@ -206,6 +227,7 @@ pub fn run() {
             app.manage(cert_provider);
             app.manage(network_provider);
             app.manage(engine);
+            app.manage(mcp_manager);
             app.manage(commands::export::ExportedFilesRegistry::default());
             app.manage(commands::updater::UpdaterState::default());
 
@@ -301,6 +323,15 @@ pub fn run() {
             commands::engine::update_agent_access,
             commands::engine::rotate_cli_token,
             commands::engine::install_cli_to_path,
+            commands::agent::get_mcp_lan_status,
+            commands::agent::get_mcp_lan_token,
+            commands::agent::update_mcp_lan_config,
+            commands::agent::rotate_mcp_lan_token,
+            commands::agent::disconnect_mcp_lan_session,
+            commands::agent::get_cli_install_status,
+            commands::agent::get_skill_status,
+            commands::agent::install_agent_skill,
+            commands::agent::update_agent_skill,
             commands::proxy::get_system_proxy_status,
             commands::proxy::toggle_system_proxy,
             commands::cert::get_ca_cert_status,

@@ -32,12 +32,16 @@ from ..profile_bundle import export_rule_bundle, import_rule_bundle
 from ..protobuf_codec import ProtoSchemaStore
 from ..redaction import (
     build_json_outline,
+    is_binary_for_redaction,
     redact_attachments_analysis,
+    redact_blind_protobuf_value,
     redact_body_text,
     redact_event_record,
     redact_flow_detail,
     redact_flow_summary,
+    redact_header_mapping,
     redact_headers,
+    redact_json_value,
 )
 from ..rewrite_rules import RewriteRuleStore
 from ..script_hooks import DecryptHookStore
@@ -285,16 +289,32 @@ def register_routes(
         cli_token = body.get("cli_token")
         if cli_token is not None and not isinstance(cli_token, str):
             return web.json_response({"error": "field 'cli_token' must be a string"}, status=400)
+        mcp_port = body.get("mcp_port")
+        if mcp_port is not None and (isinstance(mcp_port, bool) or not isinstance(mcp_port, int)):
+            return web.json_response({"error": "field 'mcp_port' must be an integer"}, status=400)
 
         try:
             result = await control_server.update_agent_access(
                 access_mode=access_mode,
                 allow_cli_unredacted=allow_unredacted,
                 cli_token=cli_token,
+                mcp_port=mcp_port,
             )
         except ValueError as exc:
             return web.json_response({"error": str(exc)}, status=400)
         return web.json_response(result)
+
+    async def get_agent_activity(request: web.Request) -> web.Response:
+        if control_server is None:
+            return web.json_response({"items": []})
+        limit = max(1, min(_parse_int(request.rel_url.query.get("limit"), 100), 100))
+        return web.json_response({"items": control_server.get_agent_activity(limit=limit)})
+
+    async def clear_agent_activity(_request: web.Request) -> web.Response:
+        if control_server is None:
+            return web.json_response({"cleared": 0})
+        cleared = control_server.clear_agent_activity()
+        return web.json_response({"cleared": cleared})
 
     async def set_recording(request: web.Request) -> web.Response:
         try:
@@ -1096,6 +1116,278 @@ def register_routes(
             detail["redacted"] = True
         return web.json_response(detail)
 
+    async def _load_body_payload(
+        *,
+        flow_id: str,
+        side: str,
+        view: str,
+        offset: int,
+        limit: int,
+        redact: bool,
+        fallback_content_type: str | None = None,
+    ) -> tuple[dict[str, Any] | None, web.Response | None]:
+        """Single authoritative flow-body loader & redaction pipeline shared by
+        `get_flow_body` and `get_flow_debug_context`.
+        """
+        payload = await asyncio.to_thread(
+            reader.get_flow_body,
+            flow_id=flow_id,
+            side=side,
+            view=view,
+            offset=offset,
+            limit=limit,
+        )
+        if payload is None:
+            return None, None
+
+        if "total_bytes" not in payload:
+            payload = {**payload, "total_bytes": int(payload.get("decoded_size_bytes") or 0)}
+
+        effective_ct = payload.get("content_type") or fallback_content_type
+        if effective_ct and not payload.get("content_type"):
+            payload = {**payload, "content_type": effective_ct}
+
+        effective_binary = is_binary_for_redaction(bool(payload.get("is_binary")), effective_ct)
+        if redact and effective_binary:
+            if view != "text":
+                return None, web.json_response(
+                    {
+                        "error": f"Binary body view '{view}' cannot be redacted; pass redact=false (requires allow_cli_unredacted=true).",
+                        "code": "REDACTION_ENFORCED",
+                    },
+                    status=403,
+                )
+            total_bin = int(payload.get("total_bytes") or 0)
+            return {
+                **payload,
+                "is_binary": True,
+                "content": f"<{total_bin} bytes binary>",
+                "returned_bytes": 0,
+                "has_more": False,
+                "redacted": True,
+            }, None
+
+        if redact and view in ("text", "raw"):
+            raw_full = await asyncio.to_thread(
+                reader.get_flow_body_raw, flow_id=flow_id, side=side, max_bytes=2 * 1024 * 1024
+            )
+            if raw_full is not None and raw_full.get("data"):
+                payload = _apply_paged_text_redaction(
+                    payload,
+                    raw_bytes=raw_full["data"],
+                    total_raw=int(raw_full["total_bytes"]),
+                    raw_truncated=bool(raw_full.get("is_truncated")),
+                    content_type=effective_ct,
+                    offset=offset,
+                    limit=limit,
+                )
+                if payload["has_more"] or payload.get("is_truncated"):
+                    outline = build_json_outline(raw_full["data"], effective_ct, redact=True)
+                    if outline is not None:
+                        payload["json_outline"] = outline
+            else:
+                payload = {
+                    **payload,
+                    "content": redact_body_text(str(payload.get("content") or ""), effective_ct),
+                    "redacted": True,
+                }
+        elif payload.get("has_more") and view in ("text", "raw") and not payload.get("is_binary"):
+            raw_full = await asyncio.to_thread(
+                reader.get_flow_body_raw, flow_id=flow_id, side=side, max_bytes=2 * 1024 * 1024
+            )
+            if raw_full is not None and raw_full.get("data"):
+                outline = build_json_outline(raw_full["data"], effective_ct, redact=redact)
+                if outline is not None:
+                    payload = {**payload, "json_outline": outline}
+
+        return payload, None
+
+    async def get_flow_debug_context(request: web.Request) -> web.Response:
+        """Build a strictly redacted, token-budgeted Markdown debug context for pasting to a Coding Agent."""
+        flow_id = request.match_info["flow_id"]
+        max_bytes = max(256, min(_parse_int(request.rel_url.query.get("max_bytes"), 8192), 32768))
+        await writer.flush()
+        raw_detail = await asyncio.to_thread(reader.get_flow_detail, flow_id)
+        if raw_detail is None:
+            return web.json_response({"error": "flow not found"}, status=404)
+
+        detail = redact_flow_detail(raw_detail, reveal_headers=None)
+
+        req_body, _ = await _load_body_payload(
+            flow_id=flow_id,
+            side="request",
+            view="text",
+            offset=0,
+            limit=max_bytes,
+            redact=True,
+            fallback_content_type=detail.get("req_content_type"),
+        )
+        res_body, _ = await _load_body_payload(
+            flow_id=flow_id,
+            side="response",
+            view="text",
+            offset=0,
+            limit=max_bytes,
+            redact=True,
+            fallback_content_type=detail.get("res_content_type"),
+        )
+
+        events_preview: list[dict[str, Any]] = []
+        if int(detail.get("event_count") or 0) > 0:
+            raw_evts = await asyncio.to_thread(
+                reader.get_flow_events, flow_id=flow_id, after_seq=0, limit=15
+            )
+            events_preview = [redact_event_record(e) for e in raw_evts]
+
+        def _fmt_headers(hdrs: Any) -> str:
+            if not isinstance(hdrs, list) or not hdrs:
+                return "(none)"
+            lines: list[str] = []
+            for pair in hdrs[:40]:
+                if isinstance(pair, (list, tuple)) and len(pair) >= 2:
+                    k_str = str(pair[0])[:128]
+                    v_str = str(pair[1])
+                    if len(v_str) > 512:
+                        v_str = v_str[:512] + "...[truncated]"
+                    lines.append(f"{k_str}: {v_str}")
+            if len(hdrs) > 40:
+                lines.append(f"... ({len(hdrs) - 40} more headers omitted)")
+            return "\n".join(lines)
+
+        def _fence_lang(ct: str | None) -> str:
+            low = (ct or "").lower()
+            if "json" in low:
+                return "json"
+            if "xml" in low or "html" in low:
+                return "xml"
+            return "text"
+
+        seq_id = detail.get("seq_id")
+        method = detail.get("method") or "GET"
+        raw_url = str(detail.get("url") or "")
+        url = (raw_url[:512] + "...[truncated]") if len(raw_url) > 512 else raw_url
+        status_code = detail.get("status_code")
+        state = detail.get("state") or ""
+        protocol = detail.get("protocol") or ""
+        duration_ms = detail.get("duration_ms")
+        client_ip = detail.get("client_ip") or "-"
+        tags = detail.get("tags") or []
+        tls_err = detail.get("tls_error_category")
+        err_msg = detail.get("error_message")
+
+        md_parts: list[str] = [
+            f"### GlassProxy Flow #{seq_id} — `{method} {url}`",
+            "",
+            f"- **Flow ID**: `{flow_id}`",
+            f"- **Status**: `{status_code if status_code is not None else state}` ({state}) | **Protocol**: `{protocol}` | **Duration**: `{duration_ms if duration_ms is not None else '-'} ms`",
+            f"- **Client**: `{client_ip}` | **Tags**: `{', '.join(tags) if tags else 'none'}`",
+        ]
+        if tls_err or err_msg:
+            md_parts.append(f"- **Error**: `{tls_err or ''}` {err_msg or ''}".strip())
+
+        md_parts.extend(
+            [
+                "",
+                "#### Request Headers (Redacted)",
+                "```http",
+                _fmt_headers(detail.get("req_headers")),
+                "```",
+            ]
+        )
+
+        if req_body and req_body.get("content"):
+            lang = _fence_lang(req_body.get("content_type"))
+            trunc_note = (
+                f" (truncated to {req_body.get('returned_bytes', len(req_body['content']))} / {req_body.get('total_bytes', 0)} bytes)"
+                if req_body.get("has_more") or req_body.get("is_truncated")
+                else ""
+            )
+            md_parts.extend(
+                [
+                    "",
+                    f"#### Request Body{trunc_note}",
+                    f"```{lang}",
+                    str(req_body["content"]),
+                    "```",
+                ]
+            )
+            if req_body.get("json_outline") is not None:
+                md_parts.extend(
+                    [
+                        "Request JSON outline:",
+                        "```json",
+                        json.dumps(req_body["json_outline"], ensure_ascii=False, indent=2),
+                        "```",
+                    ]
+                )
+
+        md_parts.extend(
+            [
+                "",
+                "#### Response Headers (Redacted)",
+                "```http",
+                _fmt_headers(detail.get("res_headers")),
+                "```",
+            ]
+        )
+
+        if res_body and res_body.get("content"):
+            lang = _fence_lang(res_body.get("content_type"))
+            trunc_note = (
+                f" (truncated to {res_body.get('returned_bytes', len(res_body['content']))} / {res_body.get('total_bytes', 0)} bytes)"
+                if res_body.get("has_more") or res_body.get("is_truncated")
+                else ""
+            )
+            md_parts.extend(
+                [
+                    "",
+                    f"#### Response Body{trunc_note}",
+                    f"```{lang}",
+                    str(res_body["content"]),
+                    "```",
+                ]
+            )
+            if res_body.get("json_outline") is not None:
+                md_parts.extend(
+                    [
+                        "Response JSON outline:",
+                        "```json",
+                        json.dumps(res_body["json_outline"], ensure_ascii=False, indent=2),
+                        "```",
+                    ]
+                )
+
+        if events_preview:
+            md_parts.append("")
+            md_parts.append(f"#### Stream Events (first {len(events_preview)} of {detail.get('event_count')})")
+            for ev in events_preview:
+                ev_dir = ev.get("direction") or ev.get("kind") or "evt"
+                if ev.get("is_binary"):
+                    preview = f"<{int(ev.get('size_bytes') or 0)} bytes binary>"
+                else:
+                    raw_ev_text = str(ev.get("payload_text") or ev.get("preview_text") or "")
+                    preview = raw_ev_text.replace("\r", " ").replace("\n", " ")[:200]
+                md_parts.append(f"- `#{ev.get('seq')}` [{ev_dir}]: `{preview}`")
+
+        footer = f"> Redacted by GlassProxy. Follow up via MCP `inspect_flow(flow_id=\"{flow_id}\")` or `glassproxy flows get {flow_id} --json`."
+        body_md = "\n".join(md_parts)
+        max_total_chars = max(4096, max_bytes * 2 + 4096)
+        truncated_overall = False
+        if len(body_md) + len(footer) + 2 > max_total_chars:
+            keep = max(512, max_total_chars - len(footer) - 64)
+            body_md = body_md[:keep] + "\n\n... [debug context truncated to token budget]"
+            truncated_overall = True
+        markdown = f"{body_md}\n\n{footer}"
+        return web.json_response(
+            {
+                "flow_id": flow_id,
+                "seq_id": seq_id,
+                "redacted": True,
+                "truncated": truncated_overall,
+                "markdown": markdown,
+            }
+        )
+
     def _apply_paged_text_redaction(
         base_payload: dict[str, Any],
         *,
@@ -1152,68 +1444,18 @@ def register_routes(
             )
 
         await writer.flush()
-        payload = await asyncio.to_thread(
-            reader.get_flow_body,
+        payload, err = await _load_body_payload(
             flow_id=flow_id,
             side=side,
             view=view,
             offset=offset,
             limit=limit,
+            redact=redact,
         )
+        if err is not None:
+            return err
         if payload is None:
             return web.json_response({"error": "body not found"}, status=404)
-
-        if "total_bytes" not in payload:
-            payload = {**payload, "total_bytes": int(payload.get("decoded_size_bytes") or 0)}
-
-        if redact and payload.get("is_binary"):
-            if view != "text":
-                return web.json_response(
-                    {
-                        "error": f"Binary body view '{view}' cannot be redacted; pass redact=false (requires allow_cli_unredacted=true).",
-                        "code": "REDACTION_ENFORCED",
-                    },
-                    status=403,
-                )
-            total_bin = int(payload.get("total_bytes") or 0)
-            return web.json_response(
-                {
-                    **payload,
-                    "content": f"<{total_bin} bytes binary>",
-                    "returned_bytes": 0,
-                    "has_more": False,
-                    "redacted": True,
-                }
-            )
-
-        if redact and view in ("text", "raw"):
-            raw_full = await asyncio.to_thread(reader.get_flow_body_raw, flow_id=flow_id, side=side, max_bytes=2 * 1024 * 1024)
-            if raw_full is not None and raw_full.get("data"):
-                payload = _apply_paged_text_redaction(
-                    payload,
-                    raw_bytes=raw_full["data"],
-                    total_raw=int(raw_full["total_bytes"]),
-                    raw_truncated=bool(raw_full.get("is_truncated")),
-                    content_type=payload.get("content_type"),
-                    offset=offset,
-                    limit=limit,
-                )
-                if payload["has_more"] or payload.get("is_truncated"):
-                    outline = build_json_outline(raw_full["data"], payload.get("content_type"), redact=True)
-                    if outline is not None:
-                        payload["json_outline"] = outline
-            else:
-                payload = {
-                    **payload,
-                    "content": redact_body_text(str(payload.get("content") or ""), payload.get("content_type")),
-                    "redacted": True,
-                }
-        elif payload.get("has_more") and view in ("text", "raw") and not payload.get("is_binary"):
-            raw_full = await asyncio.to_thread(reader.get_flow_body_raw, flow_id=flow_id, side=side, max_bytes=2 * 1024 * 1024)
-            if raw_full is not None and raw_full.get("data"):
-                outline = build_json_outline(raw_full["data"], payload.get("content_type"), redact=redact)
-                if outline is not None:
-                    payload = {**payload, "json_outline": outline}
 
         return web.json_response(payload)
 
@@ -1791,6 +2033,9 @@ def register_routes(
         side = request.match_info["side"]
         if side not in ("request", "response"):
             return web.json_response({"error": "side must be 'request' or 'response'"}, status=400)
+        redact, reveal_headers, err_resp = _resolve_redaction(request)
+        if err_resp is not None:
+            return err_resp
         qs = request.rel_url.query
         message_type = qs.get("message_type") or None
         force_blind = qs.get("force_blind", "").lower() in ("1", "true", "yes")
@@ -1820,6 +2065,33 @@ def register_routes(
                 "path": detail["path"],
             },
         )
+        if redact and isinstance(res, dict):
+            res = dict(res)
+            schema_applied = bool(res.get("schema_applied"))
+            if isinstance(res.get("trailers"), dict):
+                res["trailers"] = redact_header_mapping(res["trailers"], reveal_headers=reveal_headers)
+            elif isinstance(res.get("trailers"), list):
+                res["trailers"] = redact_headers(res["trailers"], reveal_headers=reveal_headers)
+            if "decoded" in res and res["decoded"] is not None:
+                if schema_applied:
+                    dec = redact_json_value(res["decoded"])
+                    if isinstance(dec, dict) and isinstance(dec.get("trailers"), dict):
+                        dec = dict(dec)
+                        dec["trailers"] = redact_header_mapping(
+                            dec["trailers"], reveal_headers=reveal_headers
+                        )
+                    res["decoded"] = dec
+                else:
+                    res["decoded"] = redact_blind_protobuf_value(
+                        res["decoded"], reveal_headers=reveal_headers
+                    )
+                formatted = json.dumps(res["decoded"], ensure_ascii=False, indent=2)
+                if len(formatted) > 65536:
+                    formatted = formatted[:65536] + "\n... [truncated]"
+                res["formatted_json"] = formatted
+            elif isinstance(res.get("formatted_json"), str):
+                res["formatted_json"] = redact_body_text(res["formatted_json"], "application/json")
+            res["redacted"] = True
         return web.json_response(res)
 
     async def get_proto_schemas(_request: web.Request) -> web.Response:
@@ -2143,6 +2415,8 @@ def register_routes(
 
     app.router.add_get("/api/v1/health", health)
     app.router.add_post("/api/v1/host/agent-access", update_host_agent_access)
+    app.router.add_get("/api/v1/agent/activity", get_agent_activity)
+    app.router.add_delete("/api/v1/agent/activity", clear_agent_activity)
     app.router.add_post("/api/v1/control/recording", set_recording)
     app.router.add_post("/api/v1/control/local-capture", set_local_capture)
     app.router.add_post("/api/v1/control/wireguard", set_wireguard)
@@ -2197,6 +2471,7 @@ def register_routes(
     app.router.add_post("/api/v1/storage/prune", prune_storage)
     app.router.add_put("/api/v1/storage/quotas", update_storage_quotas)
     app.router.add_get("/api/v1/flows/{flow_id}", get_flow_detail)
+    app.router.add_get("/api/v1/flows/{flow_id}/debug-context", get_flow_debug_context)
     app.router.add_get("/api/v1/flows/{flow_id}/body/{side}", get_flow_body)
     app.router.add_get("/api/v1/flows/{flow_id}/attachments/{side}", get_flow_attachments)
     app.router.add_get("/api/v1/flows/{flow_id}/attachments/{side}/{attachment_id}", get_flow_attachment_content)

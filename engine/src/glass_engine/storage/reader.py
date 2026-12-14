@@ -13,7 +13,7 @@ from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
 from ..config import BLOB_THRESHOLD_DEFAULT
-from ..redaction import redact_body_text, redact_header_value, redact_url
+from ..redaction import is_binary_for_redaction, redact_body_text, redact_header_value, redact_url
 from .blob_store import BlobStore
 from .schema import apply_pragmas
 
@@ -697,14 +697,21 @@ class StorageReader:
         if raw_body and raw_body.get("is_truncated"):
             raise ValueError("Cannot export complete cURL command because the stored request body is truncated.")
         if raw_body and raw_body["data"]:
-            if raw_body["is_binary"]:
+            ct = raw_body.get("content_type") or detail.get("req_content_type")
+            if (sanitize and is_binary_for_redaction(bool(raw_body["is_binary"]), ct)) or (
+                not sanitize and raw_body["is_binary"]
+            ):
+                if sanitize:
+                    placeholder = f"<REDACTED_BINARY len={len(raw_body['data'])} bytes>"
+                    parts.extend(["--data-raw", shlex.quote(placeholder)])
+                    return " ".join(parts)
                 b64_payload = base64.b64encode(raw_body["data"]).decode("ascii")
                 return f"printf %s {shlex.quote(b64_payload)} | base64 -d | " + " ".join(
                     [*parts, "--data-binary", "@-"]
                 )
             text_body = raw_body["data"].decode("utf-8", errors="replace")
             if sanitize:
-                text_body = redact_body_text(text_body, raw_body.get("content_type") or detail.get("req_content_type"))
+                text_body = redact_body_text(text_body, ct)
             parts.extend(["--data-raw", shlex.quote(text_body)])
         return " ".join(parts)
 

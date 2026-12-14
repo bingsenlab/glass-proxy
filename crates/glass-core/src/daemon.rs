@@ -8,10 +8,11 @@ use serde::{Deserialize, Serialize};
 use tracing::{error, info, warn};
 
 use crate::config::{
-    normalize_upstream_proxy, AgentAccessMode, AppPaths, EngineLaunchOptions,
+    normalize_upstream_proxy, AgentAccessMode, AppPaths, EngineLaunchOptions, LanMcpAccessMode,
 };
 use crate::error::AppError;
 use crate::instance_lock::{acquire_single_instance_lock, is_instance_lock_held};
+use crate::mcp::{load_or_create_mcp_lan_secret, McpEngineSource, McpHttpManager};
 use crate::platform::default_proxy_provider;
 use crate::proxy_guard::ProxyGuard;
 use crate::runtime::{
@@ -32,6 +33,10 @@ pub struct DaemonStartOptions {
     pub system_proxy: bool,
     pub access_mode: Option<AgentAccessMode>,
     pub allow_cli_unredacted: Option<bool>,
+    pub mcp_lan: Option<bool>,
+    pub mcp_port: Option<u16>,
+    pub mcp_access_mode: Option<LanMcpAccessMode>,
+    pub mcp_allow_unredacted: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -156,15 +161,26 @@ async fn run_headless_daemon_inner(
             Some(trimmed.to_string())
         };
     }
+    let persisted_global_off = launch.agent_access_mode == AgentAccessMode::Off;
     if let Some(mode) = opts.access_mode {
         launch.agent_access_mode = mode;
-    } else if launch.agent_access_mode == AgentAccessMode::Off {
-        // Headless daemon defaults to `debug` when GUI settings had CLI access disabled.
+    } else if persisted_global_off {
+        // Headless daemon defaults local CLI access to `debug` when GUI settings had CLI access disabled.
         launch.agent_access_mode = AgentAccessMode::Debug;
     }
     if let Some(allow) = opts.allow_cli_unredacted {
         launch.allow_cli_unredacted = allow;
     }
+    // Never silently resurrect LAN MCP when persisted global Agent Access was `Off`
+    // unless the caller explicitly passed `--mcp-lan`.
+    let mcp_lan_enabled = opts
+        .mcp_lan
+        .unwrap_or(launch.mcp_lan_enabled && !persisted_global_off);
+    let mcp_lan_port = opts.mcp_port.unwrap_or(launch.mcp_lan_port);
+    let mcp_lan_access_mode = opts.mcp_access_mode.unwrap_or(launch.mcp_lan_access_mode);
+    let mcp_lan_allow_unredacted = opts
+        .mcp_allow_unredacted
+        .unwrap_or(launch.mcp_lan_allow_unredacted);
 
     let engine = Arc::new(
         EngineManager::new(paths.clone(), None)?
@@ -193,6 +209,23 @@ async fn run_headless_daemon_inner(
         engine.toggle_system_proxy(true).await?;
     }
 
+    let mcp_manager = if mcp_lan_enabled {
+        let secret = load_or_create_mcp_lan_secret(&paths.mcp_lan_secret_path)?;
+        let mgr = McpHttpManager::new(
+            McpEngineSource::Embedded {
+                engine: engine.clone(),
+                timeout: Duration::from_secs(30),
+            },
+            secret.token,
+            mcp_lan_access_mode,
+            mcp_lan_allow_unredacted,
+        );
+        mgr.start("0.0.0.0", mcp_lan_port, false).await?;
+        Some(mgr)
+    } else {
+        None
+    };
+
     let runtime = read_runtime(&paths.runtime_path)?.ok_or_else(|| {
         AppError::engine("RUNTIME_WRITE_MISSING", "Headless daemon did not publish runtime.json")
     })?;
@@ -211,6 +244,7 @@ async fn run_headless_daemon_inner(
         engine_pid = runtime.engine_pid,
         proxy = %format!("{}:{}", runtime.proxy_host, runtime.proxy_port),
         system_proxy = runtime.system_proxy_managed,
+        mcp_lan = runtime.mcp_lan.as_ref().map(|m| m.port).unwrap_or(0),
         "GlassProxy headless daemon ready"
     );
 
@@ -226,6 +260,9 @@ async fn run_headless_daemon_inner(
         }
     }
 
+    if let Some(mgr) = mcp_manager {
+        mgr.stop().await;
+    }
     drop(_cleanup_guard);
     Ok(runtime)
 }
@@ -381,6 +418,18 @@ pub fn spawn_background_daemon(
     }
     if opts.allow_cli_unredacted == Some(false) {
         cmd.arg("--forbid-unredacted");
+    }
+    if opts.mcp_lan == Some(true) {
+        cmd.arg("--mcp-lan");
+    }
+    if let Some(p) = opts.mcp_port {
+        cmd.arg("--mcp-port").arg(p.to_string());
+    }
+    if let Some(mode) = opts.mcp_access_mode {
+        cmd.arg("--mcp-access-mode").arg(mode.as_str());
+    }
+    if opts.mcp_allow_unredacted == Some(true) {
+        cmd.arg("--mcp-allow-unredacted");
     }
 
     cmd.stdin(Stdio::null())

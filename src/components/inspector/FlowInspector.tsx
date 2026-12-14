@@ -1,4 +1,4 @@
-import { Check, ChevronDown, Code2, OctagonPause, RotateCw, Send, X } from "lucide-react";
+import { Bot, Check, ChevronDown, Code2, OctagonPause, RotateCw, Send, X } from "lucide-react";
 import { useEffect, useId, useState } from "react";
 import {
   Button,
@@ -67,6 +67,7 @@ export function FlowInspector() {
   const [reqSubTab, setReqSubTab] = useState<ReqSubTab>("body");
   const [resSubTab, setResSubTab] = useState<ResSubTab>("body");
   const [copiedCurl, setCopiedCurl] = useState(false);
+  const [copiedAgentCtx, setCopiedAgentCtx] = useState(false);
   const [repeating, setRepeating] = useState(false);
 
   useEffect(() => {
@@ -123,6 +124,19 @@ export function FlowInspector() {
       setCopiedCurl(true);
       showToast("success", t("toast.copiedCode", { lang: label }));
       window.setTimeout(() => setCopiedCurl(false), 1400);
+    } catch (err) {
+      showToast("error", err instanceof Error ? err.message : t("toast.clipboardDenied"));
+    }
+  };
+
+  const copyAgentContext = async () => {
+    if (!api) return;
+    try {
+      const ctx = await api.getFlowDebugContext(detail.id);
+      await navigator.clipboard.writeText(ctx.markdown);
+      setCopiedAgentCtx(true);
+      showToast("success", t("toast.copiedAgentContext"));
+      window.setTimeout(() => setCopiedAgentCtx(false), 1400);
     } catch (err) {
       showToast("error", err instanceof Error ? err.message : t("toast.clipboardDenied"));
     }
@@ -215,6 +229,19 @@ export function FlowInspector() {
               >
                 <Send className="h-3 w-3" aria-hidden="true" />
                 <span className="gp-inspector-action-label">{t("inspector.compose")}</span>
+              </Button>
+              <Button
+                variant="subtle"
+                size="xs"
+                onClick={() => void copyAgentContext()}
+                title={t("inspector.copyAgentContextTip")}
+              >
+                {copiedAgentCtx ? (
+                  <Check className="h-3 w-3 text-success" aria-hidden="true" />
+                ) : (
+                  <Bot className="h-3 w-3 text-cyan" aria-hidden="true" />
+                )}
+                <span className="gp-inspector-action-label">{t("inspector.copyAgentContext")}</span>
               </Button>
             </>
           )}

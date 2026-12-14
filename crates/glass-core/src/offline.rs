@@ -6,14 +6,47 @@ use rusqlite::{params_from_iter, Connection, OpenFlags, types::Value as SqlValue
 use serde_json::{json, Value};
 
 use crate::client::FlowListQuery;
-use crate::config::AppPaths;
+use crate::config::{AppPaths, EngineLaunchOptions};
 use crate::error::AppError;
 use crate::redaction::{
-    build_json_outline, extract_query_params, redact_body_text, redact_headers, redact_path,
-    redact_url,
+    build_json_outline, extract_query_params, is_binary_for_redaction, redact_body_text,
+    redact_headers, redact_path, redact_url, redact_urls_in_text,
 };
+use crate::runtime::{is_runtime_live, read_runtime};
+use crate::sidecar::process_guard::is_pid_alive;
 
 const MAX_BODY_READ_BYTES: usize = 2 * 1024 * 1024;
+
+/// Enforce the strictest redaction policy across BOTH persisted `settings.json` and any
+/// live running host (`runtime.json`, e.g. a daemon launched with `--forbid-unredacted`).
+/// Uses PID liveness fallback in addition to `is_runtime_live` so read-only sandboxes that cannot
+/// open `.glassproxy.instance.lock` for writing still fail closed when a live host forbids unredacted reads.
+pub fn enforce_offline_redaction_policy(
+    paths: &AppPaths,
+    no_redact: bool,
+    reveal_headers: &[String],
+) -> Result<(), AppError> {
+    if !no_redact && reveal_headers.is_empty() {
+        return Ok(());
+    }
+    let persisted = EngineLaunchOptions::load_or_default(&paths.settings_path);
+    let live_forbids = read_runtime(&paths.runtime_path)
+        .ok()
+        .flatten()
+        .is_some_and(|info| {
+            !info.allow_cli_unredacted
+                && (is_runtime_live(&paths.root_dir, &info)
+                    || (is_pid_alive(info.host_pid) && is_pid_alive(info.engine_pid)))
+        });
+    if !persisted.allow_cli_unredacted || live_forbids {
+        return Err(AppError::coded(
+            "REDACTION_ENFORCED",
+            "Unredacted CLI/Agent responses (--no-redact / --reveal-header) are disabled in GlassProxy settings (allow_cli_unredacted=false).",
+            Some("Re-enable \"Allow --no-redact / --reveal-header\" in GlassProxy Settings to inspect raw credentials.".into()),
+        ));
+    }
+    Ok(())
+}
 
 pub struct OfflineStore {
     db_path: PathBuf,
@@ -210,7 +243,7 @@ impl OfflineStore {
 
         let mut page_where = where_parts;
         let mut page_params = params;
-        if let Some(cursor) = query.cursor_seq {
+        if let Some(cursor) = query.cursor_seq.filter(|&c| c > 0) {
             page_where.push("f.seq_id < ?".to_string());
             page_params.push(SqlValue::Integer(cursor));
         }
@@ -358,7 +391,9 @@ impl OfflineStore {
                     "tls_version": row.get::<_, Option<String>>(25)?,
                     "tls_alpn": row.get::<_, Option<String>>(26)?,
                     "tls_error_category": row.get::<_, Option<String>>(27)?,
-                    "error_message": row.get::<_, Option<String>>(28)?,
+                    "error_message": row
+                        .get::<_, Option<String>>(28)?
+                        .map(|m| if redact { redact_urls_in_text(&m) } else { m }),
                     "is_req_streamed": row.get::<_, i64>(29)? != 0,
                     "is_res_streamed": row.get::<_, i64>(30)? != 0,
                     "event_count": row.get::<_, i64>(31)?,
@@ -465,16 +500,22 @@ impl OfflineStore {
                 Err(e) => return Err(AppError::coded("SQLITE_QUERY_FAILED", e.to_string(), None)),
             };
 
+        let effective_binary = if redact {
+            is_binary_for_redaction(is_binary, content_type.as_deref())
+        } else {
+            is_binary
+        };
+
         let clamped_max = max_bytes.clamp(1, MAX_BODY_READ_BYTES);
         let (raw_bytes, total_raw) = self.read_payload_bytes(
             inline_body.as_deref(),
             blob_rel_path.as_deref(),
-            if redact && !is_binary { 0 } else { offset },
-            if redact && !is_binary { MAX_BODY_READ_BYTES } else { clamped_max },
+            if redact && !effective_binary { 0 } else { offset },
+            if redact && !effective_binary { MAX_BODY_READ_BYTES } else { clamped_max },
         )?;
         let is_blob = blob_rel_path.as_deref().is_some_and(|s| !s.trim().is_empty());
 
-        if is_binary {
+        if effective_binary {
             return Ok(Some(json!({
                 "flow_id": flow_id,
                 "side": side,
@@ -855,6 +896,26 @@ mod tests {
         assert_eq!(first_ev["is_blob"], false);
         assert_eq!(first_ev["is_preview"], false);
         assert_eq!(first_ev["is_truncated"], false);
+
+        // Verify offline binary content-type redaction parity (UTF-8-looking protobuf stored with is_binary=0)
+        let pb_bytes = b"\n\x03bob\x12\x0fproto-secret-pw";
+        let conn3 = Connection::open(&db_path).expect("reopen3");
+        conn3
+            .execute(
+                "INSERT INTO flow_bodies (flow_id, side, content_type, decoded_size_bytes, is_binary, inline_body)
+                 VALUES ('f1', 'request', 'application/x-protobuf', ?1, 0, ?2)",
+                rusqlite::params![pb_bytes.len() as i64, pb_bytes.as_slice()],
+            )
+            .unwrap();
+        drop(conn3);
+
+        let pb_body = store
+            .get_flow_body("f1", "request", 0, 16384, true)
+            .expect("pb body")
+            .expect("some");
+        assert_eq!(pb_body["is_binary"], true);
+        assert!(!pb_body["content"].as_str().unwrap().contains("proto-secret-pw"));
+        assert!(pb_body["content"].as_str().unwrap().contains("bytes binary>"));
 
         // Verify Rust redaction truncated-JSON fallback & numeric secret redaction
         let trunc = crate::redaction::redact_body_text(

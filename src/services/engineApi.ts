@@ -7,6 +7,7 @@ import type {
   FlowsPageResponse,
 } from "@/types/flow";
 import type {
+  AgentActivityEntry,
   BreakpointModifications,
   BreakpointsConfig,
   ComposeRequestPayload,
@@ -16,6 +17,7 @@ import type {
   DecryptHookTestPayload,
   EngineConnectionInfo,
   EngineHealth,
+  FlowDebugContextResult,
   HarImportResult,
   HostMappingConfig,
   NetworkProfileConfig,
@@ -664,5 +666,19 @@ export class EngineApiClient {
         allow_hooks: Boolean(payload.allowHooks),
       }),
     });
+  }
+
+  getAgentActivity(limit = 100): Promise<{ items: AgentActivityEntry[] }> {
+    return this.request<{ items: AgentActivityEntry[] }>(`/agent/activity?limit=${limit}`);
+  }
+
+  clearAgentActivity(): Promise<{ cleared: number }> {
+    return this.request<{ cleared: number }>("/agent/activity", { method: "DELETE" });
+  }
+
+  getFlowDebugContext(flowId: string, maxBytes = 8192): Promise<FlowDebugContextResult> {
+    return this.request<FlowDebugContextResult>(
+      `/flows/${encodeURIComponent(flowId)}/debug-context?max_bytes=${maxBytes}`,
+    );
   }
 }

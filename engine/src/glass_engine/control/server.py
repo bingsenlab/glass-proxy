@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections import deque
 import hmac
 import re
+import time
+import uuid
 from typing import Any
 
 from aiohttp import web
@@ -38,6 +42,7 @@ _CLI_READ_EXACT: frozenset[tuple[str, str]] = frozenset(
 
 _CLI_READ_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("GET", re.compile(r"^/api/v1/flows/[^/]+$")),
+    ("GET", re.compile(r"^/api/v1/flows/[^/]+/debug-context$")),
     ("GET", re.compile(r"^/api/v1/flows/[^/]+/body/(request|response)$")),
     ("GET", re.compile(r"^/api/v1/flows/[^/]+/attachments/(request|response)$")),
     ("GET", re.compile(r"^/api/v1/flows/[^/]+/events$")),
@@ -84,6 +89,15 @@ def is_cli_route_allowed(method: str, path: str, access_mode: str) -> bool:
     return False
 
 
+def _sanitize_audit_header(raw: str | None, max_len: int = 80) -> str:
+    if not raw:
+        return ""
+    cleaned = "".join(ch for ch in raw if 32 <= ord(ch) <= 126).strip()
+    if len(cleaned) > max_len:
+        return cleaned[:max_len]
+    return cleaned
+
+
 class ControlServer:
     """Loopback-only HTTP + WebSocket server sharing mitmproxy's asyncio event loop."""
 
@@ -108,6 +122,7 @@ class ControlServer:
         ws_hub: WsHub,
     ) -> None:
         self._config = config
+        self._controller = controller
         self._allowed_origins = set(config.allowed_origins)
         self._session_token = config.session_token
         self._host_token = config.host_token
@@ -116,11 +131,14 @@ class ControlServer:
             config.agent_access_mode if config.agent_access_mode in ("off", "read", "debug") else "debug"
         )
         self._allow_cli_unredacted = bool(config.allow_cli_unredacted)
+        self._mcp_port: int = 0
+        self._agent_activity: deque[dict[str, Any]] = deque(maxlen=100)
         self._ws_hub = ws_hub
         self._ws_hub.update_cli_auth(
             cli_token=self._cli_token,
             agent_access_mode=self._agent_access_mode,
         )
+        self._ws_hub.set_cli_auth_callback(self._record_cli_ws_activity)
 
         self.app = web.Application(middlewares=[self._security_middleware])
         register_routes(
@@ -143,12 +161,88 @@ class ControlServer:
     def allow_cli_unredacted(self) -> bool:
         return self._allow_cli_unredacted
 
+    @property
+    def mcp_port(self) -> int:
+        return self._mcp_port
+
+    def get_agent_activity(self, limit: int = 100) -> list[dict[str, Any]]:
+        lim = max(1, min(int(limit), 100))
+        items = list(self._agent_activity)
+        items.reverse()
+        return items[:lim]
+
+    def clear_agent_activity(self) -> int:
+        count = len(self._agent_activity)
+        self._agent_activity.clear()
+        return count
+
+    def _record_agent_activity(
+        self,
+        request: web.Request,
+        *,
+        status: int,
+        duration_ms: int,
+    ) -> None:
+        tool = _sanitize_audit_header(request.headers.get("X-Glass-Agent-Tool"), 64)
+        # Skip routine background health probes unless invoked explicitly via a named tool or failing.
+        if request.method == "GET" and request.path == "/api/v1/health" and not tool and status < 400:
+            return
+        transport = _sanitize_audit_header(request.headers.get("X-Glass-Agent-Transport"), 32) or "cli"
+        client = _sanitize_audit_header(request.headers.get("X-Glass-Agent-Client"), 80)
+        peer = _sanitize_audit_header(request.headers.get("X-Glass-Agent-Peer"), 64)
+        operation = tool or f"{request.method} {request.path}"
+        entry: dict[str, Any] = {
+            "id": uuid.uuid4().hex[:12],
+            "ts_ms": int(time.time() * 1000),
+            "transport": transport,
+            "client": client or None,
+            "peer": peer or None,
+            "tool": tool or None,
+            "operation": operation,
+            "method": request.method,
+            "path": request.path,
+            "status": int(status),
+            "duration_ms": max(0, int(duration_ms)),
+            "mutating": request.method.upper() not in ("GET", "HEAD", "OPTIONS"),
+        }
+        self._agent_activity.append(entry)
+        try:
+            asyncio.create_task(self._ws_hub.broadcast_immediate({"type": "agent.activity", "entry": entry}))
+        except RuntimeError:
+            pass
+
+    def _record_cli_ws_activity(self, meta: dict[str, Any]) -> None:
+        tool = _sanitize_audit_header(str(meta.get("tool") or ""), 64) or "tail_flows"
+        transport = _sanitize_audit_header(str(meta.get("transport") or ""), 32) or "cli"
+        client = _sanitize_audit_header(str(meta.get("client") or ""), 80)
+        peer = _sanitize_audit_header(str(meta.get("peer") or ""), 64)
+        entry: dict[str, Any] = {
+            "id": uuid.uuid4().hex[:12],
+            "ts_ms": int(time.time() * 1000),
+            "transport": transport,
+            "client": client or None,
+            "peer": peer or None,
+            "tool": tool,
+            "operation": tool,
+            "method": "WS",
+            "path": "/api/v1/ws",
+            "status": 101,
+            "duration_ms": 0,
+            "mutating": False,
+        }
+        self._agent_activity.append(entry)
+        try:
+            asyncio.create_task(self._ws_hub.broadcast_immediate({"type": "agent.activity", "entry": entry}))
+        except RuntimeError:
+            pass
+
     async def update_agent_access(
         self,
         *,
         access_mode: str | None = None,
         allow_cli_unredacted: bool | None = None,
         cli_token: str | None = None,
+        mcp_port: int | None = None,
     ) -> dict[str, Any]:
         disconnect_cli = False
         if access_mode is not None:
@@ -165,6 +259,13 @@ class ControlServer:
             if new_tok != self._cli_token:
                 self._cli_token = new_tok
                 disconnect_cli = True
+        if mcp_port is not None:
+            if not (0 <= int(mcp_port) <= 65535):
+                raise ValueError("mcp_port must be between 0 and 65535")
+            self._mcp_port = int(mcp_port)
+            setter = getattr(self._controller, "set_mcp_port", None)
+            if callable(setter):
+                setter(self._mcp_port)
 
         self._ws_hub.update_cli_auth(
             cli_token=self._cli_token,
@@ -178,10 +279,12 @@ class ControlServer:
             "allow_cli_unredacted": self._allow_cli_unredacted,
             "has_cli_token": bool(self._cli_token),
             "disconnected_cli_ws": disconnected,
+            "mcp_port": self._mcp_port,
         }
 
     @web.middleware
     async def _security_middleware(self, request: web.Request, handler: Any) -> web.StreamResponse:
+        started_monotonic = time.monotonic()
         origin = request.headers.get("Origin")
         if origin is not None and origin not in self._allowed_origins:
             return web.json_response({"error": "origin not allowed"}, status=403)
@@ -196,6 +299,7 @@ class ControlServer:
             self._apply_cors(resp, origin)
             return resp
 
+        is_cli_request = False
         # WebSocket uses first-frame auth rather than Authorization header
         if request.path != "/api/v1/ws":
             auth = request.headers.get("Authorization", "")
@@ -218,7 +322,9 @@ class ControlServer:
                 return resp
 
             if is_cli:
+                is_cli_request = True
                 if origin is not None:
+                    self._record_agent_activity(request, status=403, duration_ms=0)
                     return web.json_response(
                         {
                             "error": "browser Origin header is not permitted for CLI token",
@@ -227,6 +333,7 @@ class ControlServer:
                         status=403,
                     )
                 if self._agent_access_mode == "off":
+                    self._record_agent_activity(request, status=403, duration_ms=0)
                     return web.json_response(
                         {
                             "error": "CLI/Agent access is currently disabled in GlassProxy settings.",
@@ -235,6 +342,7 @@ class ControlServer:
                         status=403,
                     )
                 if not is_cli_route_allowed(request.method, request.path, self._agent_access_mode):
+                    self._record_agent_activity(request, status=403, duration_ms=0)
                     return web.json_response(
                         {
                             "error": f"Endpoint '{request.method} {request.path}' is not permitted in '{self._agent_access_mode}' CLI access mode.",
@@ -267,8 +375,14 @@ class ControlServer:
         try:
             response = await handler(request)
         except web.HTTPException as exc:
+            if is_cli_request:
+                elapsed = int((time.monotonic() - started_monotonic) * 1000)
+                self._record_agent_activity(request, status=exc.status, duration_ms=elapsed)
             self._apply_cors(exc, origin)
             raise
+        if is_cli_request:
+            elapsed = int((time.monotonic() - started_monotonic) * 1000)
+            self._record_agent_activity(request, status=response.status, duration_ms=elapsed)
         self._apply_cors(response, origin)
         return response
 

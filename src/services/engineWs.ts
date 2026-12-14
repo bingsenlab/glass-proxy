@@ -1,5 +1,6 @@
 import type { FlowEvent, FlowSummary } from "@/types/flow";
 import type {
+  AgentActivityEntry,
   BreakpointsConfig,
   DecryptHooksConfig,
   EngineConnectionInfo,
@@ -51,6 +52,7 @@ export interface EngineWsHandlers {
   onHostMappingChanged?: (config: HostMappingConfig) => void;
   onNetworkProfileChanged?: (config: NetworkProfileConfig) => void;
   onCaCertChanged?: (fingerprintSha256: string) => void;
+  onAgentActivity?: (entry: AgentActivityEntry) => void;
 }
 
 const FLUSH_INTERVAL_MS = 50;
@@ -209,6 +211,9 @@ export class EngineWsClient {
           break;
         case "ca_cert.changed":
           this.handlers.onCaCertChanged?.(msg.fingerprint_sha256);
+          break;
+        case "agent.activity":
+          this.handlers.onAgentActivity?.(msg.entry);
           break;
         case "heartbeat":
         case "pong":

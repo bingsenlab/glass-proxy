@@ -1,19 +1,16 @@
 mod commands;
-mod diff;
-mod duration;
 mod output;
-mod skill;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
 use glass_core::config::{default_app_root, AppPaths};
+use glass_core::duration::parse_duration;
 use glass_core::error::AppError;
 use tracing_subscriber::EnvFilter;
 
 use crate::commands::{dispatch, Commands, GlobalContext};
-use crate::duration::parse_duration;
 use crate::output::{emit_error, exit_code_for_error};
 
 #[derive(Debug, Parser)]

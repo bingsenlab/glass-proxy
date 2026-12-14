@@ -5,29 +5,25 @@ use std::time::{Duration, Instant};
 use clap::{Args, Subcommand, ValueEnum};
 use futures_util::StreamExt;
 use glass_core::client::{EngineClient, FlowListQuery, RedactionQuery};
-use glass_core::config::{AgentAccessMode, AppPaths, EngineLaunchOptions};
+use glass_core::config::{AgentAccessMode, AppPaths, LanMcpAccessMode, DEFAULT_MCP_LAN_PORT};
 use glass_core::daemon::{
     run_headless_daemon, spawn_background_daemon, stop_background_daemon, DaemonStartOptions,
     DAEMON_UPSTREAM_AUTH_ENV,
 };
+use glass_core::diff::{compute_flow_diff, map_diff_body_res};
+use glass_core::doctor::{collect_environment_diagnostics, probe_adb_readonly};
+use glass_core::duration::parse_duration;
 use glass_core::error::AppError;
-use glass_core::mobile::adb::{list_adb_devices_with_sync, AdbProxyGuard};
-use glass_core::mobile::ios_sim::list_ios_simulators;
-use glass_core::offline::OfflineStore;
-use glass_core::platform::{
-    default_cert_provider, default_proxy_provider, pem_cert_sha256_fingerprint,
-};
-use glass_core::proxy_guard::ProxyGuard;
+use glass_core::mcp::bridge::run_stdio_http_bridge;
+use glass_core::mcp::stdio::run_stdio_server;
+use glass_core::mcp::{load_or_create_mcp_lan_secret, McpEngineSource, McpHttpManager};
+use glass_core::offline::{enforce_offline_redaction_policy, OfflineStore};
 use glass_core::runtime::now_epoch_ms;
+use glass_core::skill::{install_skill, skill_status, update_skill, EMBEDDED_SKILL_MD};
 use serde_json::{json, Value};
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::diff::compute_flow_diff;
-use crate::duration::parse_duration;
 use crate::output::{emit_json_ok, print_flows_table};
-use crate::skill::{
-    doctor_skill_summary, install_skill, skill_status, update_skill, EMBEDDED_SKILL_MD,
-};
 
 #[derive(Debug, Clone)]
 pub struct GlobalContext {
@@ -76,6 +72,42 @@ pub enum Commands {
         #[command(subcommand)]
         action: SkillAction,
     },
+    /// Run built-in MCP Server (local stdio by default, LAN Streamable HTTP, or remote stdio bridge)
+    Mcp(McpArgs),
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+pub enum McpTransportArg {
+    Stdio,
+    Http,
+}
+
+#[derive(Debug, Args)]
+pub struct McpArgs {
+    /// MCP transport mode: `stdio` (default, zero ports) or `http` (Streamable HTTP /mcp)
+    #[arg(long, value_enum, default_value_t = McpTransportArg::Stdio)]
+    pub transport: McpTransportArg,
+    /// Shorthand for `--transport http --host 0.0.0.0` (cross-device LAN Streamable HTTP MCP)
+    #[arg(long)]
+    pub lan: bool,
+    /// Bind host when using HTTP transport (default 127.0.0.1, or 0.0.0.0 with --lan)
+    #[arg(long)]
+    pub host: Option<String>,
+    /// Bind port when using HTTP transport (default 8889)
+    #[arg(long, default_value_t = DEFAULT_MCP_LAN_PORT)]
+    pub port: u16,
+    /// Maximum access mode enforced by the HTTP MCP transport (clamped by global agent access mode)
+    #[arg(long, value_enum, default_value_t = CliAccessMode::Debug)]
+    pub access_mode: CliAccessMode,
+    /// Allow unredacted flow reads over HTTP MCP transport (off by default for LAN safety)
+    #[arg(long)]
+    pub allow_unredacted: bool,
+    /// Bearer token for HTTP MCP server or `--connect` remote bridge (also reads GLASSPROXY_MCP_TOKEN)
+    #[arg(long, env = "GLASSPROXY_MCP_TOKEN")]
+    pub token: Option<String>,
+    /// Connect as an offline `stdio` -> Streamable HTTP bridge to a remote LAN GlassProxy host (e.g. http://192.168.1.42:8889/mcp)
+    #[arg(long)]
+    pub connect: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -85,6 +117,15 @@ pub enum CliAccessMode {
 }
 
 impl From<CliAccessMode> for AgentAccessMode {
+    fn from(value: CliAccessMode) -> Self {
+        match value {
+            CliAccessMode::Read => Self::Read,
+            CliAccessMode::Debug => Self::Debug,
+        }
+    }
+}
+
+impl From<CliAccessMode> for LanMcpAccessMode {
     fn from(value: CliAccessMode) -> Self {
         match value {
             CliAccessMode::Read => Self::Read,
@@ -136,6 +177,18 @@ pub struct DaemonStartArgs {
     /// Forbid `--no-redact` and `--reveal-header` on CLI requests
     #[arg(long)]
     pub forbid_unredacted: bool,
+    /// Also expose the isolated LAN Streamable HTTP MCP server (/mcp) on 0.0.0.0
+    #[arg(long)]
+    pub mcp_lan: bool,
+    /// LAN MCP Streamable HTTP port (default 8889)
+    #[arg(long)]
+    pub mcp_port: Option<u16>,
+    /// Maximum access mode for LAN MCP clients (default debug)
+    #[arg(long, value_enum)]
+    pub mcp_access_mode: Option<CliAccessMode>,
+    /// Allow unredacted responses over LAN MCP HTTP (off by default)
+    #[arg(long)]
+    pub mcp_allow_unredacted: bool,
     /// Run in foreground until Ctrl+C / SIGTERM instead of detaching
     #[arg(long)]
     pub foreground: bool,
@@ -479,29 +532,6 @@ fn build_redaction_query(no_redact: bool, reveal_headers: &[String]) -> Redactio
     }
 }
 
-fn probe_adb_readonly(passive: bool) -> glass_core::mobile::AdbDeviceList {
-    // Use a non-existent dummy state file so read-only diagnostics never mutate adb_guard_state.json
-    // or trigger unsolicited device restores.
-    let dummy_path = std::env::temp_dir().join(format!(
-        "glassproxy-readonly-adb-{}-{}.json",
-        std::process::id(),
-        now_epoch_ms()
-    ));
-    let guard = AdbProxyGuard::new(dummy_path);
-    list_adb_devices_with_sync(&guard, None, passive)
-}
-
-fn is_cli_in_path() -> bool {
-    let Some(path_var) = std::env::var_os("PATH") else {
-        return false;
-    };
-    #[cfg(windows)]
-    let name = "glassproxy.exe";
-    #[cfg(not(windows))]
-    let name = "glassproxy";
-    std::env::split_paths(&path_var).any(|dir| dir.join(name).is_file())
-}
-
 pub async fn dispatch(ctx: GlobalContext, cmd: Commands) -> Result<(), AppError> {
     match cmd {
         Commands::Status => cmd_status(&ctx).await,
@@ -514,6 +544,7 @@ pub async fn dispatch(ctx: GlobalContext, cmd: Commands) -> Result<(), AppError>
         Commands::Compose(args) => cmd_compose(&ctx, args).await,
         Commands::Sessions { action } => cmd_sessions(&ctx, action).await,
         Commands::Skill { action } => cmd_skill(&ctx, action),
+        Commands::Mcp(args) => cmd_mcp(&ctx, args).await,
     }
 }
 
@@ -578,6 +609,7 @@ async fn cmd_status(ctx: &GlobalContext) -> Result<(), AppError> {
                 "system_proxy_managed": info.system_proxy_managed,
                 "access_mode": info.access_mode.as_str(),
                 "allow_cli_unredacted": info.allow_cli_unredacted,
+                "mcp_lan": info.mcp_lan,
                 "data_dir": ctx.paths.root_dir.to_string_lossy(),
                 "health": health,
                 "mobile": {
@@ -601,6 +633,14 @@ async fn cmd_status(ctx: &GlobalContext) -> Result<(), AppError> {
                     info.access_mode.as_str(),
                     info.allow_cli_unredacted
                 );
+                if let Some(ref mcp) = info.mcp_lan {
+                    if mcp.enabled {
+                        println!(
+                            "LAN MCP:    http://{}:{}/mcp (mode: {}, unredacted: {})",
+                            mcp.bind_host, mcp.port, mcp.access_mode, mcp.allow_unredacted
+                        );
+                    }
+                }
                 if let Some(ref h) = health {
                     println!(
                         "Session:    {} (recording: {}, flows: {})",
@@ -628,99 +668,33 @@ async fn cmd_status(ctx: &GlobalContext) -> Result<(), AppError> {
 
 async fn cmd_doctor(ctx: &GlobalContext) -> Result<(), AppError> {
     let paths = ctx.paths.clone();
-    let opts = EngineLaunchOptions::load_or_default(&paths.settings_path);
     let rt = EngineClient::inspect_runtime_file(&paths)?;
-    let proxy_port = rt
-        .as_ref()
-        .filter(|(_, alive)| *alive)
-        .map(|(info, _)| info.proxy_port)
-        .unwrap_or(opts.proxy_port);
-
     let health = match EngineClient::attach(&paths, ctx.timeout).await {
         Ok(c) => c.health().await.ok(),
         Err(_) => None,
     };
 
-    let ca_path = paths.ca_cert_pem_path();
-    let proxy_guard_path = paths.proxy_guard_state_path.clone();
-
-    let (ca_exists, ca_trusted, ca_fingerprint, ca_platform, sys_proxy_status, adb_list, ios_sims) =
-        tokio::task::spawn_blocking(move || {
-            let cert_provider = default_cert_provider();
-            let exists = ca_path.exists();
-            let trusted = if exists {
-                cert_provider.is_root_cert_trusted(&ca_path).unwrap_or(false)
-            } else {
-                false
-            };
-            let fp = if exists {
-                pem_cert_sha256_fingerprint(&ca_path).ok()
-            } else {
-                None
-            };
-            let platform = cert_provider.platform_name();
-
-            let proxy_provider = default_proxy_provider();
-            let guard = ProxyGuard::new(proxy_guard_path, proxy_provider);
-            let sys_proxy = guard.status("127.0.0.1", proxy_port).ok();
-
-            let adb = probe_adb_readonly(false);
-            let ios = list_ios_simulators();
-            (exists, trusted, fp, platform, sys_proxy, adb, ios)
-        })
-        .await
-        .map_err(|e| AppError::Platform(format!("Doctor probe task failed: {e}")))?;
-
-    let cli_in_path = is_cli_in_path();
-    let agent_skill = doctor_skill_summary();
-    let mode_label = match &rt {
-        Some((info, true)) => info.mode.as_str(),
-        _ => "stopped",
-    };
-
-    let data = json!({
-        "runtime": {
-            "mode": mode_label,
-            "running": rt.as_ref().is_some_and(|(_, alive)| *alive),
-            "proxy_port": proxy_port,
-            "data_dir": paths.root_dir.to_string_lossy(),
-        },
-        "ca_cert": {
-            "exists": ca_exists,
-            "trusted": ca_trusted,
-            "cert_path": paths.ca_cert_pem_path().to_string_lossy(),
-            "fingerprint_sha256": ca_fingerprint,
-            "platform": ca_platform,
-        },
-        "system_proxy": sys_proxy_status,
-        "cli": {
-            "version": env!("CARGO_PKG_VERSION"),
-            "in_path": cli_in_path,
-            "executable": std::env::current_exe().ok().map(|p| p.to_string_lossy().to_string()),
-        },
-        "agent_skill": agent_skill,
-        "mobile": {
-            "adb": adb_list,
-            "ios_simulators": ios_sims,
-            "wireguard": {
-                "enabled": health.as_ref().map(|h| h.wireguard_enabled).unwrap_or(false),
-                "port": health.as_ref().map(|h| h.wireguard_port).unwrap_or(opts.wireguard_port),
-            }
-        }
-    });
+    let data = collect_environment_diagnostics(&paths, rt.as_ref(), health.as_ref()).await?;
+    let mode_label = data["runtime"]["mode"]
+        .as_str()
+        .unwrap_or("stopped")
+        .to_string();
 
     if ctx.json {
-        emit_json_ok(mode_label, None, data);
+        emit_json_ok(&mode_label, None, data);
     } else {
+        let proxy_port = data["runtime"]["proxy_port"].as_u64().unwrap_or(8888);
+        let ca_exists = data["ca_cert"]["exists"].as_bool().unwrap_or(false);
+        let ca_trusted = data["ca_cert"]["trusted"].as_bool().unwrap_or(false);
+        let cli_in_path = data["cli"]["in_path"].as_bool().unwrap_or(false);
         println!("GlassProxy Doctor");
         println!("  Runtime:      {mode_label} (proxy port {proxy_port})");
         println!("  Root CA:      exists={ca_exists}, trusted={ca_trusted}");
-        if let Some(ref sp) = sys_proxy_status {
-            println!("  System Proxy: enabled={}", sp.enabled);
-            if let Some(ref diag) = sp.diagnostic {
-                if let Some(ref sum) = diag.summary {
-                    println!("  Proxy Diag:   {sum}");
-                }
+        if let Some(sp) = data.get("system_proxy").filter(|v| !v.is_null()) {
+            let enabled = sp["enabled"].as_bool().unwrap_or(false);
+            println!("  System Proxy: enabled={enabled}");
+            if let Some(sum) = sp["diagnostic"]["summary"].as_str() {
+                println!("  Proxy Diag:   {sum}");
             }
         }
         println!("  CLI in PATH:  {cli_in_path}");
@@ -746,16 +720,26 @@ async fn cmd_doctor(ctx: &GlobalContext) -> Result<(), AppError> {
                 }
             }
         }
+        let adb_avail = data["mobile"]["adb"]["available"].as_bool().unwrap_or(false);
+        let adb_len = data["mobile"]["adb"]["devices"]
+            .as_array()
+            .map(|a| a.len())
+            .unwrap_or(0);
+        let ios_sup = data["mobile"]["ios_simulators"]["supported"]
+            .as_bool()
+            .unwrap_or(false);
+        let ios_devs = data["mobile"]["ios_simulators"]["devices"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let ios_booted = ios_devs
+            .iter()
+            .filter(|d| d["isBooted"].as_bool().unwrap_or(false))
+            .count();
+        println!("  Android ADB:  available={adb_avail}, devices={adb_len}");
         println!(
-            "  Android ADB:  available={}, devices={}",
-            adb_list.available,
-            adb_list.devices.len()
-        );
-        println!(
-            "  iOS Sims:     supported={}, devices={} (booted={})",
-            ios_sims.supported,
-            ios_sims.devices.len(),
-            ios_sims.devices.iter().filter(|d| d.is_booted).count()
+            "  iOS Sims:     supported={ios_sup}, devices={} (booted={ios_booted})",
+            ios_devs.len()
         );
     }
     Ok(())
@@ -773,6 +757,14 @@ async fn cmd_daemon(ctx: &GlobalContext, action: DaemonAction) -> Result<(), App
                 access_mode: args.access_mode.map(Into::into),
                 allow_cli_unredacted: if args.forbid_unredacted {
                     Some(false)
+                } else {
+                    None
+                },
+                mcp_lan: if args.mcp_lan { Some(true) } else { None },
+                mcp_port: args.mcp_port,
+                mcp_access_mode: args.mcp_access_mode.map(Into::into),
+                mcp_allow_unredacted: if args.mcp_allow_unredacted {
+                    Some(true)
                 } else {
                     None
                 },
@@ -798,6 +790,7 @@ async fn cmd_daemon(ctx: &GlobalContext, action: DaemonAction) -> Result<(), App
                 "proxy_port": runtime.proxy_port,
                 "system_proxy_managed": runtime.system_proxy_managed,
                 "access_mode": runtime.access_mode.as_str(),
+                "mcp_lan": runtime.mcp_lan,
             });
             if ctx.json {
                 emit_json_ok("headless", None, data);
@@ -843,6 +836,14 @@ async fn cmd_daemon(ctx: &GlobalContext, action: DaemonAction) -> Result<(), App
                 access_mode: args.access_mode.map(Into::into),
                 allow_cli_unredacted: if args.forbid_unredacted {
                     Some(false)
+                } else {
+                    None
+                },
+                mcp_lan: if args.mcp_lan { Some(true) } else { None },
+                mcp_port: args.mcp_port,
+                mcp_access_mode: args.mcp_access_mode.map(Into::into),
+                mcp_allow_unredacted: if args.mcp_allow_unredacted {
+                    Some(true)
                 } else {
                     None
                 },
@@ -975,20 +976,28 @@ async fn cmd_flows(ctx: &GlobalContext, action: FlowsAction) -> Result<(), AppEr
                 } else {
                     None
                 };
-                let want_proto_req = matches!(args.decode, DecodeArg::Protobuf)
-                    || (matches!(args.decode, DecodeArg::Auto)
-                        && (req_ct.contains("protobuf") || req_ct.contains("grpc")));
-                let want_proto_res = matches!(args.decode, DecodeArg::Protobuf)
-                    || (matches!(args.decode, DecodeArg::Auto)
-                        && (res_ct.contains("protobuf") || res_ct.contains("grpc")));
+                let want_proto_req = want_req
+                    && (matches!(args.decode, DecodeArg::Protobuf)
+                        || (matches!(args.decode, DecodeArg::Auto)
+                            && (req_ct.contains("protobuf") || req_ct.contains("grpc"))));
+                let want_proto_res = want_res
+                    && (matches!(args.decode, DecodeArg::Protobuf)
+                        || (matches!(args.decode, DecodeArg::Auto)
+                            && (res_ct.contains("protobuf") || res_ct.contains("grpc"))));
 
                 let protobuf_req = if want_proto_req {
-                    client.decode_protobuf(&args.flow_id, "request").await.ok()
+                    client
+                        .decode_protobuf(&args.flow_id, "request", &redaction)
+                        .await
+                        .ok()
                 } else {
                     None
                 };
                 let protobuf_res = if want_proto_res {
-                    client.decode_protobuf(&args.flow_id, "response").await.ok()
+                    client
+                        .decode_protobuf(&args.flow_id, "response", &redaction)
+                        .await
+                        .ok()
                 } else {
                     None
                 };
@@ -1053,22 +1062,26 @@ async fn cmd_flows(ctx: &GlobalContext, action: FlowsAction) -> Result<(), AppEr
                 let mode = client.runtime().mode.as_str().to_string();
                 let da = client.get_flow_detail(&args.flow_id_a, &redaction).await?;
                 let db = client.get_flow_detail(&args.flow_id_b, &redaction).await?;
-                let rqa = client
-                    .get_flow_body(&args.flow_id_a, "request", "text", 0, 65536, &redaction)
-                    .await
-                    .ok();
-                let rqb = client
-                    .get_flow_body(&args.flow_id_b, "request", "text", 0, 65536, &redaction)
-                    .await
-                    .ok();
-                let rsa = client
-                    .get_flow_body(&args.flow_id_a, "response", "text", 0, 65536, &redaction)
-                    .await
-                    .ok();
-                let rsb = client
-                    .get_flow_body(&args.flow_id_b, "response", "text", 0, 65536, &redaction)
-                    .await
-                    .ok();
+                let rqa = map_diff_body_res(
+                    client
+                        .get_flow_body(&args.flow_id_a, "request", "text", 0, 65536, &redaction)
+                        .await,
+                );
+                let rqb = map_diff_body_res(
+                    client
+                        .get_flow_body(&args.flow_id_b, "request", "text", 0, 65536, &redaction)
+                        .await,
+                );
+                let rsa = map_diff_body_res(
+                    client
+                        .get_flow_body(&args.flow_id_a, "response", "text", 0, 65536, &redaction)
+                        .await,
+                );
+                let rsb = map_diff_body_res(
+                    client
+                        .get_flow_body(&args.flow_id_b, "response", "text", 0, 65536, &redaction)
+                        .await,
+                );
                 (
                     mode,
                     compute_flow_diff(&da, rqa.as_ref(), rsa.as_ref(), &db, rqb.as_ref(), rsb.as_ref()),
@@ -1471,29 +1484,6 @@ async fn cmd_sessions(ctx: &GlobalContext, action: SessionsAction) -> Result<(),
     }
 }
 
-fn enforce_offline_redaction_policy(
-    paths: &AppPaths,
-    no_redact: bool,
-    reveal_headers: &[String],
-) -> Result<(), AppError> {
-    if !no_redact && reveal_headers.is_empty() {
-        return Ok(());
-    }
-    let persisted = EngineLaunchOptions::load_or_default(&paths.settings_path);
-    let live_forbids = EngineClient::inspect_runtime_file(paths)
-        .ok()
-        .flatten()
-        .is_some_and(|(info, alive)| alive && !info.allow_cli_unredacted);
-    if !persisted.allow_cli_unredacted || live_forbids {
-        return Err(AppError::coded(
-            "REDACTION_ENFORCED",
-            "Unredacted CLI responses (--no-redact / --reveal-header) are disabled in GlassProxy settings (allow_cli_unredacted=false).",
-            Some("Re-enable \"Allow --no-redact / --reveal-header\" in GlassProxy Settings to inspect raw credentials.".into()),
-        ));
-    }
-    Ok(())
-}
-
 fn cmd_skill(ctx: &GlobalContext, action: SkillAction) -> Result<(), AppError> {
     match action {
         SkillAction::Show => {
@@ -1589,4 +1579,79 @@ fn cmd_skill(ctx: &GlobalContext, action: SkillAction) -> Result<(), AppError> {
             Ok(())
         }
     }
+}
+
+async fn cmd_mcp(ctx: &GlobalContext, args: McpArgs) -> Result<(), AppError> {
+    // 1. Offline stdio -> Streamable HTTP bridge to a remote LAN GlassProxy host
+    if let Some(remote_url) = args.connect {
+        let token = args.token.unwrap_or_default();
+        return run_stdio_http_bridge(remote_url, token, ctx.timeout).await;
+    }
+
+    let source = McpEngineSource::RuntimeFile {
+        paths: Box::new(ctx.paths.clone()),
+        timeout: ctx.timeout,
+    };
+
+    // 2. Local zero-port stdio MCP server (default)
+    if args.transport == McpTransportArg::Stdio && !args.lan && args.host.is_none() {
+        return run_stdio_server(source).await;
+    }
+
+    // 3. Standalone Streamable HTTP MCP server (local or LAN)
+    let bind_host = if args.lan {
+        args.host.unwrap_or_else(|| "0.0.0.0".to_string())
+    } else {
+        args.host.unwrap_or_else(|| "127.0.0.1".to_string())
+    };
+    let (token, using_shared_secret) = match args.token.filter(|t| !t.trim().is_empty()) {
+        Some(t) => (t, false),
+        None => (
+            load_or_create_mcp_lan_secret(&ctx.paths.mcp_lan_secret_path)?.token,
+            true,
+        ),
+    };
+
+    let mut manager = McpHttpManager::new(
+        source,
+        token,
+        args.access_mode.into(),
+        args.allow_unredacted,
+    );
+    if using_shared_secret {
+        manager = manager.with_secret_file(ctx.paths.mcp_lan_secret_path.clone());
+    }
+    let bound_port = manager.start(&bind_host, args.port, false).await?;
+    eprintln!(
+        "GlassProxy MCP Streamable HTTP server listening on http://{bind_host}:{bound_port}/mcp (access_mode={}, unredacted={})",
+        LanMcpAccessMode::from(args.access_mode).as_str(),
+        args.allow_unredacted
+    );
+    eprintln!(
+        "Auth token loaded from {} (or --token / GLASSPROXY_MCP_TOKEN). Press Ctrl+C to stop.",
+        ctx.paths.mcp_lan_secret_path.display()
+    );
+
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+
+    manager.stop().await;
+    Ok(())
 }

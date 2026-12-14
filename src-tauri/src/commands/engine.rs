@@ -6,11 +6,14 @@ use tauri::State;
 use tokio::net::TcpStream;
 use url::Url;
 
-use crate::config::{normalize_upstream_proxy, AgentAccessMode, AppPaths, EngineLaunchOptions};
+use crate::config::{
+    normalize_upstream_proxy, AgentAccessMode, AppPaths, EngineLaunchOptions, LanMcpAccessMode,
+};
 use crate::error::AppError;
 use crate::mobile::adb::{self, AdbProxyGuard};
 use crate::sidecar::handshake::EngineConnectionInfo;
 use crate::sidecar::{AgentAccessUpdateResult, EngineManager};
+use glass_core::mcp::McpHttpManager;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -27,6 +30,10 @@ pub struct AppSettingsView {
     pub adb_auto_reverse: bool,
     pub agent_access_mode: AgentAccessMode,
     pub allow_cli_unredacted: bool,
+    pub mcp_lan_enabled: bool,
+    pub mcp_lan_port: u16,
+    pub mcp_lan_access_mode: LanMcpAccessMode,
+    pub mcp_lan_allow_unredacted: bool,
     pub data_dir: String,
 }
 
@@ -45,6 +52,10 @@ impl AppSettingsView {
             adb_auto_reverse: opts.adb_auto_reverse,
             agent_access_mode: opts.agent_access_mode,
             allow_cli_unredacted: opts.allow_cli_unredacted,
+            mcp_lan_enabled: opts.mcp_lan_enabled,
+            mcp_lan_port: opts.mcp_lan_port,
+            mcp_lan_access_mode: opts.mcp_lan_access_mode,
+            mcp_lan_allow_unredacted: opts.mcp_lan_allow_unredacted,
             data_dir: paths.root_dir.to_string_lossy().to_string(),
         }
     }
@@ -129,6 +140,7 @@ pub async fn update_app_settings(
     paths: State<'_, AppPaths>,
     instance_lock: State<'_, crate::ManagedInstanceLock>,
     adb_guard: State<'_, Arc<AdbProxyGuard>>,
+    mcp: State<'_, Arc<McpHttpManager>>,
     args: UpdateAppSettingsArgs,
 ) -> Result<UpdateAppSettingsResult, AppError> {
     instance_lock.ensure_held()?;
@@ -233,6 +245,10 @@ pub async fn update_app_settings(
         )
         .await?;
 
+    if restarted {
+        let _ = super::agent::reconcile_mcp_lan_listener_locked(&engine, &paths, &mcp, true).await;
+    }
+
     Ok(UpdateAppSettingsResult {
         settings: AppSettingsView::from_opts(&saved, &paths),
         restarted,
@@ -245,12 +261,14 @@ pub async fn update_agent_access(
     engine: State<'_, EngineManager>,
     paths: State<'_, AppPaths>,
     instance_lock: State<'_, crate::ManagedInstanceLock>,
+    mcp: State<'_, Arc<McpHttpManager>>,
     args: UpdateAgentAccessArgs,
 ) -> Result<UpdateAgentAccessResponse, AppError> {
     instance_lock.ensure_held()?;
     let result = engine
         .update_agent_access(args.agent_access_mode, args.allow_cli_unredacted, false)
         .await?;
+    let _ = super::agent::reconcile_mcp_lan_listener_locked(&engine, &paths, &mcp, true).await;
     Ok(UpdateAgentAccessResponse {
         settings: AppSettingsView::from_opts(&engine.current_options(), &paths),
         result,
@@ -433,10 +451,14 @@ pub fn install_cli_to_path() -> Result<InstallCliResult, AppError> {
 #[tauri::command]
 pub async fn get_engine_connection(
     engine: State<'_, EngineManager>,
+    paths: State<'_, AppPaths>,
     instance_lock: State<'_, crate::ManagedInstanceLock>,
+    mcp: State<'_, Arc<McpHttpManager>>,
 ) -> Result<EngineConnectionInfo, AppError> {
     instance_lock.ensure_held()?;
-    engine.start_or_get(None).await
+    let conn = engine.start_or_get(None).await?;
+    let _ = super::agent::reconcile_mcp_lan_listener_locked(&engine, &paths, &mcp, true).await;
+    Ok(conn)
 }
 
 #[tauri::command]
@@ -445,6 +467,7 @@ pub async fn restart_engine(
     paths: State<'_, AppPaths>,
     instance_lock: State<'_, crate::ManagedInstanceLock>,
     adb_guard: State<'_, Arc<AdbProxyGuard>>,
+    mcp: State<'_, Arc<McpHttpManager>>,
     args: RestartEngineArgs,
 ) -> Result<EngineConnectionInfo, AppError> {
     // Ensure this GUI still owns the data-directory instance lock (e.g., recovering after a
@@ -515,6 +538,11 @@ pub async fn restart_engine(
         )
         .await?;
 
+    if let Err(err) =
+        super::agent::reconcile_mcp_lan_listener_locked(&engine, &paths, &mcp, true).await
+    {
+        tracing::warn!(error = %err, "Failed to reconcile LAN MCP listener after engine restart");
+    }
     conn.ok_or_else(|| AppError::engine("RESTART_FAILED", "Engine restart returned no connection"))
 }
 

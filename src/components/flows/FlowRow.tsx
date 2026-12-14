@@ -157,6 +157,11 @@ export const FlowRow = memo(function FlowRow({
             MOD
           </span>
         )}
+        {tags.includes("agent") && (
+          <span className="shrink-0 rounded bg-accent-soft px-1 text-[9px] font-semibold text-accent">
+            AGENT
+          </span>
+        )}
         {tags.includes("replay") && (
           <span className="shrink-0 rounded bg-success-soft px-1 text-[9px] font-semibold text-success">
             REPLAY

@@ -2,6 +2,19 @@ use std::collections::BTreeMap;
 
 use serde_json::{json, Value};
 
+use crate::error::AppError;
+
+/// Convert a body-fetch `Result` into the `Option<Value>` expected by `compute_flow_diff`.
+/// `NOT_FOUND` (flow genuinely has no body) becomes `None`; any transport/engine/redaction
+/// error is preserved as `{"fetch_error": ...}` so `diff_body` marks `partial: true, equal: null`.
+pub fn map_diff_body_res(res: Result<Value, AppError>) -> Option<Value> {
+    match res {
+        Ok(v) => Some(v),
+        Err(AppError::Coded { ref code, .. }) if code == "NOT_FOUND" => None,
+        Err(e) => Some(json!({ "fetch_error": e.to_string() })),
+    }
+}
+
 fn headers_to_map(detail: &Value, key: &str) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     let Some(arr) = detail.get(key).and_then(|v| v.as_array()) else {
@@ -114,7 +127,36 @@ fn diff_json_values(path: &str, a: &Value, b: &Value, diffs: &mut Vec<Value>, li
     }
 }
 
+fn body_is_partial(body: Option<&Value>) -> bool {
+    let Some(v) = body else {
+        return false;
+    };
+    v.get("has_more").and_then(|b| b.as_bool()).unwrap_or(false)
+        || v.get("is_truncated")
+            .and_then(|b| b.as_bool())
+            .unwrap_or(false)
+        || v.get("is_binary")
+            .and_then(|b| b.as_bool())
+            .unwrap_or(false)
+}
+
+fn body_fetch_error(body: Option<&Value>) -> Option<&str> {
+    body.and_then(|v| v.get("fetch_error"))
+        .and_then(|e| e.as_str())
+}
+
 fn diff_body(body_a: Option<&Value>, body_b: Option<&Value>) -> Value {
+    if body_fetch_error(body_a).is_some() || body_fetch_error(body_b).is_some() {
+        return json!({
+            "equal": Value::Null,
+            "partial": true,
+            "error_a": body_fetch_error(body_a),
+            "error_b": body_fetch_error(body_b),
+            "note": "One or both bodies could not be loaded; equality could not be verified.",
+        });
+    }
+
+    let partial = body_is_partial(body_a) || body_is_partial(body_b);
     let text_a = body_a
         .and_then(|v| v.get("content"))
         .and_then(|v| v.as_str())
@@ -125,7 +167,14 @@ fn diff_body(body_a: Option<&Value>, body_b: Option<&Value>) -> Value {
         .unwrap_or("");
 
     if text_a == text_b {
-        return json!({ "equal": true });
+        if partial {
+            return json!({
+                "equal": Value::Null,
+                "partial": true,
+                "note": "Buffered previews are identical, but one or both bodies are truncated or binary.",
+            });
+        }
+        return json!({ "equal": true, "partial": false });
     }
 
     if let (Ok(ja), Ok(jb)) = (
@@ -134,8 +183,14 @@ fn diff_body(body_a: Option<&Value>, body_b: Option<&Value>) -> Value {
     ) {
         let mut diffs = Vec::new();
         diff_json_values("", &ja, &jb, &mut diffs, 64);
+        let equal_val = if diffs.is_empty() && partial {
+            Value::Null
+        } else {
+            Value::Bool(diffs.is_empty())
+        };
         return json!({
-            "equal": diffs.is_empty(),
+            "equal": equal_val,
+            "partial": partial,
             "format": "json",
             "diff_count": diffs.len(),
             "diffs": diffs,
@@ -160,6 +215,7 @@ fn diff_body(body_a: Option<&Value>, body_b: Option<&Value>) -> Value {
     }
     json!({
         "equal": false,
+        "partial": partial,
         "format": "text",
         "diff_count": line_diffs.len(),
         "diffs": line_diffs,
@@ -240,5 +296,25 @@ mod tests {
         assert_eq!(d["request_headers"]["changed"]["x-env"]["b"], "prod");
         assert_eq!(d["response_body"]["format"], "json");
         assert_eq!(d["response_body"]["diff_count"], 2);
+
+        // Truncated identical previews must NOT claim equal: true
+        let partial_same = diff_body(
+            Some(&json!({"content": "same-prefix", "has_more": true})),
+            Some(&json!({"content": "same-prefix", "has_more": true})),
+        );
+        assert_eq!(partial_same["equal"], Value::Null);
+        assert_eq!(partial_same["partial"], true);
+
+        // Fetch error must NOT claim equal: true
+        let failed = diff_body(Some(&json!({"fetch_error": "boom"})), None);
+        assert_eq!(failed["equal"], Value::Null);
+        assert_eq!(failed["partial"], true);
+
+        // map_diff_body_res must distinguish NOT_FOUND from real transport/engine errors
+        assert!(map_diff_body_res(Err(AppError::coded("NOT_FOUND", "missing", None))).is_none());
+        let mapped_err = map_diff_body_res(Err(AppError::coded("TIMEOUT", "timed out", None)));
+        let both_failed = diff_body(mapped_err.as_ref(), mapped_err.as_ref());
+        assert_eq!(both_failed["equal"], Value::Null);
+        assert_eq!(both_failed["partial"], true);
     }
 }
