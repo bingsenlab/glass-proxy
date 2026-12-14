@@ -42,7 +42,7 @@ pub struct DaemonStartOptions {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "lowercase")]
 enum ReadyHandshakeFile {
-    Ready { runtime: RuntimeInfo },
+    Ready { runtime: Box<RuntimeInfo> },
     Error { code: String, message: String },
 }
 
@@ -234,7 +234,7 @@ async fn run_headless_daemon_inner(
         write_ready_file(
             rf,
             &ReadyHandshakeFile::Ready {
-                runtime: runtime.clone(),
+                runtime: Box::new(runtime.clone()),
             },
         );
     }
@@ -471,7 +471,7 @@ pub fn spawn_background_daemon(
                 AppError::engine("DAEMON_HANDSHAKE_INVALID", format!("Invalid ready payload: {e}"))
             })?;
             return match parsed {
-                ReadyHandshakeFile::Ready { runtime } => Ok(runtime),
+                ReadyHandshakeFile::Ready { runtime } => Ok(*runtime),
                 ReadyHandshakeFile::Error { code, message } => {
                     let _ = child.wait();
                     Err(AppError::coded(code, message, None))

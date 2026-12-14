@@ -1589,7 +1589,7 @@ async fn cmd_mcp(ctx: &GlobalContext, args: McpArgs) -> Result<(), AppError> {
     }
 
     let source = McpEngineSource::RuntimeFile {
-        paths: Box::new(ctx.paths.clone()),
+        paths: ctx.paths.clone(),
         timeout: ctx.timeout,
     };
 

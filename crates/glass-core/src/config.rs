@@ -1,6 +1,8 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use rand::Rng;
 use serde::{Deserialize, Serialize};
@@ -120,8 +122,13 @@ impl LanMcpAccessMode {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct AppPaths {
+/// Resolved filesystem paths for a GlassProxy data root.
+///
+/// Wrapped behind `Arc<AppPathsInner>` inside [`AppPaths`] so cloning is O(1)
+/// and `std::mem::size_of::<AppPaths>()` stays pointer-sized (8 bytes on 64-bit
+/// macOS/Linux/Windows) regardless of how many derived paths are added over time.
+#[derive(Debug)]
+pub struct AppPathsInner {
     pub root_dir: PathBuf,
     pub data_dir: PathBuf,
     pub certs_dir: PathBuf,
@@ -130,6 +137,17 @@ pub struct AppPaths {
     pub settings_path: PathBuf,
     pub runtime_path: PathBuf,
     pub mcp_lan_secret_path: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+pub struct AppPaths(Arc<AppPathsInner>);
+
+impl Deref for AppPaths {
+    type Target = AppPathsInner;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
 impl AppPaths {
@@ -142,7 +160,7 @@ impl AppPaths {
         let settings_path = root_dir.join("settings.json");
         let runtime_path = root_dir.join("runtime.json");
         let mcp_lan_secret_path = root_dir.join("mcp_lan_secret.json");
-        Self {
+        Self(Arc::new(AppPathsInner {
             root_dir,
             data_dir,
             certs_dir,
@@ -151,7 +169,7 @@ impl AppPaths {
             settings_path,
             runtime_path,
             mcp_lan_secret_path,
-        }
+        }))
     }
 
     pub fn ensure_dirs(&self) -> Result<(), AppError> {
@@ -482,5 +500,10 @@ mod tests {
             LanMcpAccessMode::Debug.clamp_with_global(AgentAccessMode::Off),
             AgentAccessMode::Off
         );
+    }
+
+    #[test]
+    fn app_paths_is_pointer_sized() {
+        assert_eq!(std::mem::size_of::<AppPaths>(), std::mem::size_of::<usize>());
     }
 }

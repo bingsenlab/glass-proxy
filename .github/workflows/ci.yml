@@ -41,9 +41,17 @@ jobs:
         with:
           enable-cache: true
 
+      - name: Read pinned Rust toolchain
+        id: rust-toolchain
+        shell: bash
+        run: |
+          CHANNEL=$(node -e 'const m = require("fs").readFileSync("rust-toolchain.toml", "utf8").match(/^\s*channel\s*=\s*"([^"]+)"/m); if (!m) process.exit(1); console.log(m[1]);')
+          echo "channel=${CHANNEL}" >> "$GITHUB_OUTPUT"
+
       - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
           components: clippy
 
       - name: Cache Cargo artifacts
