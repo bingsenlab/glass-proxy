@@ -5,7 +5,7 @@ Thank you for your interest in contributing to **GlassProxy**!
 ## Development Prerequisites
 
 - **Node.js** >= 22 and **pnpm** >= 10
-- **Rust** >= 1.90 (`cargo`, `clippy`)
+- **Rust** pinned via `rust-toolchain.toml` (`cargo`, `clippy`, `rustfmt`; managed automatically by `rustup`)
 - **uv** (manages the isolated Python 3.12 environment in `engine/.venv`)
 
 ## Getting Started
@@ -46,9 +46,13 @@ pnpm build
 # Python sidecar test suite
 pnpm engine:test
 
-# Rust tests and strict clippy check
-cargo test --manifest-path src-tauri/Cargo.toml
-cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+# Rust workspace tests and strict clippy check
+cargo test --workspace
+pnpm rust:check
+
+# Optional on macOS (after `brew install mingw-w64 && rustup target add x86_64-pc-windows-gnu`):
+# verify Windows #[cfg(windows)] branches and type layouts locally before pushing
+pnpm rust:check:win
 ```
 
 If your changes touch PyInstaller packaging (`engine/packaging/` or `scripts/build-engine.mjs`), also run:

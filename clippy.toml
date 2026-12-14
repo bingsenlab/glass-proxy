@@ -1,0 +1,4 @@
+# Tighten enum variant size threshold below the 200-byte default so borderline
+# enums (e.g. structs with multiple PathBuf fields that are larger on Windows)
+# get caught locally on macOS before hitting Windows CI.
+enum-variant-size-threshold = 128
