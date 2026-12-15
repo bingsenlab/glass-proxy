@@ -65,11 +65,14 @@ jobs:
       - name: Verify cross-manifest version sync
         run: pnpm version:check
 
-      - name: Frontend typecheck, unit tests, and build
-        run: |
-          pnpm typecheck
-          pnpm test
-          pnpm build
+      - name: Run frontend typecheck
+        run: pnpm typecheck
+
+      - name: Run frontend unit tests
+        run: pnpm test
+
+      - name: Build frontend bundle
+        run: pnpm build
 
       - name: Sync Python engine environment
         run: uv sync --project engine --group dev

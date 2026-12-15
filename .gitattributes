@@ -1,0 +1,7 @@
+# Enforce LF line endings across all platforms so scripts and tools behave consistently
+# (in particular, Vite SSR transform fails on CRLF shebangs on Windows checkouts).
+* text=auto eol=lf
+
+*.png binary
+*.ico binary
+*.icns binary

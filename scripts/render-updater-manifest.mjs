@@ -1,4 +1,3 @@
-#!/usr/bin/env node
 /**
  * Generate Tauri v2 static updater manifest (`latest.json`) by combining:
  *   - Exact version-matched multi-platform signed updater bundles & `.sig` files
