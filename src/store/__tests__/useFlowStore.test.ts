@@ -1,35 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import type { FlowSummary } from "@/types/flow";
+import { makeFlow } from "./makeFlow";
 import { useFlowStore } from "../useFlowStore";
 
-function makeFlow(seq: number, id: string, host = "api.example.com"): FlowSummary {
-  return {
-    seq_id: seq,
-    id,
-    protocol: "https",
-    http_version: "HTTP/2",
-    method: "GET",
-    scheme: "https",
-    host,
-    port: 443,
-    path: `/item/${seq}`,
-    url: `https://${host}/item/${seq}`,
-    status_code: 200,
-    state: "completed",
-    req_content_type: null,
-    res_content_type: "application/json",
-    req_size_bytes: 0,
-    res_size_bytes: 64,
-    started_at_ms: 1_700_000_000_000 + seq * 10,
-    duration_ms: 12,
-    client_ip: "127.0.0.1",
-    tls_error_category: null,
-    is_req_streamed: false,
-    is_res_streamed: false,
-    event_count: 0,
-    tags: [],
-  };
-}
 
 describe("useFlowStore", () => {
   beforeEach(() => {
@@ -55,5 +27,70 @@ describe("useFlowStore", () => {
     useFlowStore.getState().applyLiveBatch([makeFlow(11, "live-1", "live.example.com")]);
     expect(useFlowStore.getState().items.map((f) => f.id)).toEqual(["har-1"]);
     expect(useFlowStore.getState().totalMatched).toBe(1);
+  });
+});
+
+describe("live batch reduction", () => {
+  const store = useFlowStore.getState();
+  beforeEach(() => {
+    store.setViewingSessionId(null);
+    store.resetFilters();
+    store.setHostFilter("api.example.com");
+  });
+
+  it("uses the final upsert per ID, preserves references and compacts before sorting", () => {
+    const first = makeFlow(1);
+    const third = makeFlow(3);
+    const miss = makeFlow(1, "1", "other.test");
+    store.applyLiveBatch([first, third]);
+    const before = useFlowStore.getState();
+    store.applyLiveBatch([]);
+    store.applyLiveBatch([miss, first, makeFlow(4), makeFlow(4, "4", "other.test")]);
+    expect(useFlowStore.getState()).toBe(before);
+    store.applyLiveBatch([miss, makeFlow(5), makeFlow(2)]);
+    const after = useFlowStore.getState();
+    expect(after.items.map((f) => f.seq_id)).toEqual([2, 3, 5]);
+    expect(after.items[1]).toBe(third);
+    expect(after.totalMatched).toBe(3);
+    expect(before.items).toEqual([first, third]);
+    store.applyLiveBatch([first]);
+    expect(useFlowStore.getState().totalMatched).toBe(4);
+  });
+
+  it("leaves membership and count to FTS and isolates clear and reconnect", () => {
+    store.setQuery("needle");
+    store.setServerResults([makeFlow(1)], 8);
+    const changed = makeFlow(1, "1", "other.test");
+    store.applyLiveBatch([changed, makeFlow(2)]);
+    expect(useFlowStore.getState()).toMatchObject({ items: [changed], totalMatched: 8 });
+    store.clearAll();
+    store.mergeServerResults([makeFlow(4)], 1);
+    expect(useFlowStore.getState().items).toEqual([makeFlow(4)]);
+  });
+
+  it("bounds scans and preserves the newest window including late updates", () => {
+    let reads = 0;
+    const rows = Array.from({ length: 49_999 }, (_, i) => ({
+      ...makeFlow(i + 1),
+      get id() {
+        reads++;
+        return String(i + 1);
+      },
+    }));
+    store.setServerResults(rows.reverse(), rows.length);
+    store.applyLiveBatch([makeFlow(50_000)]);
+    expect(useFlowStore.getState().items).toHaveLength(50_000);
+    store.applyLiveBatch([makeFlow(50_001)]);
+    expect(useFlowStore.getState().totalMatched).toBe(50_001);
+    store.applyLiveBatch([makeFlow(1)]);
+    const before = useFlowStore.getState();
+    expect(before.items).toHaveLength(50_000);
+    expect(before.items[0].seq_id).toBe(2);
+    store.applyLiveBatch([makeFlow(55_000, "x", "other.test")]);
+    expect(useFlowStore.getState()).toBe(before);
+    reads = 0;
+    store.applyLiveBatch(Array.from({ length: 20 }, (_, i) => makeFlow(i + 2, String(i + 2), "other.test")));
+    expect(reads).toBeLessThanOrEqual(150_000);
+    expect(useFlowStore.getState().items[0].seq_id).toBe(22);
   });
 });

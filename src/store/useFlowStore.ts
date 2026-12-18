@@ -13,12 +13,32 @@ const EMPTY_FACETS: FlowFacets = {
 
 const MAX_IN_MEMORY_SUMMARIES = 50_000;
 
+// Retain only changes received during an outstanding REST snapshot, so an
+// older page cannot overwrite a WS completion or drop a just-arrived row.
+let duringRead: Map<string, FlowSummary> | undefined;
+
+export function trackLiveUpdates() {
+  const updates = new Map<string, FlowSummary>();
+  duringRead = updates;
+  const stop = () => {
+    if (duringRead === updates) duringRead = undefined;
+  };
+  return {
+    stop,
+    finish() {
+      stop();
+      return Array.from(updates.values());
+    },
+  };
+}
+
 interface FlowStoreState {
   /** Lightweight summaries ONLY — never store request/response bodies here. */
   items: FlowSummary[];
   totalMatched: number;
   facets: FlowFacets;
   selectedFlowId: string | null;
+  viewRevision: number;
   /** When non-null, viewing a read-only archived or imported HAR session instead of live capture. */
   viewingSessionId: string | null;
   filter: FlowFilterState;
@@ -35,7 +55,6 @@ interface FlowStoreState {
   setViewingSessionId: (sessionId: string | null) => void;
   applyLiveBatch: (upserts: FlowSummary[]) => void;
   appendLiveEvents: (flowId: string, events: FlowEvent[]) => void;
-  setLiveEventsSnapshot: (flowId: string, events: FlowEvent[]) => void;
   mergeLiveEvents: (flowId: string, events: FlowEvent[]) => void;
   clearAll: () => void;
   selectFlow: (flowId: string | null) => void;
@@ -54,6 +73,7 @@ export const useFlowStore = create<FlowStoreState>((set) => ({
   totalMatched: 0,
   facets: EMPTY_FACETS,
   selectedFlowId: null,
+  viewRevision: 0,
   viewingSessionId: null,
   filter: {
     protocol: "all",
@@ -95,7 +115,8 @@ export const useFlowStore = create<FlowStoreState>((set) => ({
   setFacets: (facets) => set({ facets }),
 
   setViewingSessionId: (sessionId) =>
-    set({
+    set((state) => ({
+      viewRevision: state.viewRevision + 1,
       viewingSessionId: sessionId,
       items: [],
       totalMatched: 0,
@@ -104,50 +125,58 @@ export const useFlowStore = create<FlowStoreState>((set) => ({
       liveEventsFlowId: null,
       liveEvents: [],
       autoScroll: sessionId === null,
-    }),
+    })),
 
   applyLiveBatch: (upserts) =>
     set((state) => {
       if (state.viewingSessionId !== null) return state;
       if (upserts.length === 0) return state;
 
-      // When user has an FTS free-text search active, update existing visible items in-place
-      // and let debounced server query reconcile newly matching body hits.
-      const ftsActive = hasFreeTextQuery(state.filter.query);
-      const nextItems = [...state.items];
-      const indexById = new Map<string, number>();
-      for (let i = 0; i < nextItems.length; i++) {
-        indexById.set(nextItems[i].id, i);
+      // Match EngineWsClient: the last upsert wins, including filter transitions.
+      const pending = new Map<string, FlowSummary>();
+      for (const item of upserts) {
+        pending.set(item.id, item);
+        duringRead?.set(item.id, item);
       }
 
-      let deltaMatched = 0;
+      const ftsActive = hasFreeTextQuery(state.filter.query);
+      const previous = state.items;
+      let nextItems: FlowSummary[] | undefined;
+      let removed = 0;
       let needsSort = false;
-      for (const summary of upserts) {
-        const existingIdx = indexById.get(summary.id);
-        const matches = !ftsActive && matchesStructuredFilter(summary, state.filter);
-
-        if (existingIdx !== undefined) {
-          if (ftsActive || matches) {
-            nextItems[existingIdx] = summary;
-          } else {
-            nextItems.splice(existingIdx, 1);
-            deltaMatched -= 1;
-            indexById.clear();
-            for (let i = 0; i < nextItems.length; i++) {
-              indexById.set(nextItems[i].id, i);
+      for (let i = 0; i < previous.length; i++) {
+        const current = previous[i];
+        const update = pending.get(current.id);
+        if (update) {
+          pending.delete(current.id);
+          if (update !== current) {
+            nextItems ??= previous.slice();
+            if (ftsActive || matchesStructuredFilter(update, state.filter)) {
+              nextItems[i - removed] = update;
+              if (update.seq_id !== current.seq_id) needsSort = true;
+            } else {
+              removed++;
             }
+            if (!pending.size && !removed) break;
+            continue;
           }
-        } else if (matches) {
+        }
+        if (removed && nextItems) nextItems[i - removed] = current;
+      }
+      if (nextItems) nextItems.length -= removed;
+
+      // Only server queries can determine membership for body searches.
+      if (!ftsActive) {
+        for (const summary of pending.values()) {
+          if (!matchesStructuredFilter(summary, state.filter)) continue;
+          nextItems ??= previous.slice();
           const last = nextItems[nextItems.length - 1];
-          if (last && summary.seq_id < last.seq_id) {
-            needsSort = true;
-          }
-          indexById.set(summary.id, nextItems.length);
+          if (last && summary.seq_id < last.seq_id) needsSort = true;
           nextItems.push(summary);
-          deltaMatched += 1;
         }
       }
-
+      if (!nextItems) return state;
+      const deltaMatched = nextItems.length - previous.length;
       if (needsSort) {
         nextItems.sort((a, b) => a.seq_id - b.seq_id);
       }
@@ -171,7 +200,7 @@ export const useFlowStore = create<FlowStoreState>((set) => ({
       for (const e of base) bySeq.set(e.seq, e);
       let added = false;
       for (const evt of events) {
-        if (!bySeq.has(evt.seq)) {
+        if (evt.flow_id === flowId && !bySeq.has(evt.seq)) {
           bySeq.set(evt.seq, evt);
           added = true;
         }
@@ -181,12 +210,6 @@ export const useFlowStore = create<FlowStoreState>((set) => ({
       return { liveEventsFlowId: flowId, liveEvents: merged };
     }),
 
-  setLiveEventsSnapshot: (flowId, events) =>
-    set((state) => {
-      if (state.selectedFlowId !== flowId) return state;
-      return { liveEventsFlowId: flowId, liveEvents: events };
-    }),
-
   mergeLiveEvents: (flowId, events) =>
     set((state) => {
       if (state.selectedFlowId !== flowId) return state;
@@ -194,13 +217,12 @@ export const useFlowStore = create<FlowStoreState>((set) => ({
       const bySeq = new Map<number, FlowEvent>();
       for (const e of base) bySeq.set(e.seq, e);
       for (const evt of events) {
+        if (evt.flow_id !== flowId) continue;
         // Server snapshots include DB `id` and fuller inline payload than WS 4 KiB previews
         const existing = bySeq.get(evt.seq);
-        if (
-          !existing ||
-          (evt.id !== undefined && existing.id === undefined) ||
-          (evt.id !== undefined && evt.payload_text.length >= existing.payload_text.length)
-        ) {
+        if (existing && evt.id === undefined) continue;
+        if (existing?.id !== undefined && evt.is_preview && !existing.is_preview) continue;
+        if (!existing || existing.id === undefined || evt.payload_text.length >= existing.payload_text.length) {
           bySeq.set(evt.seq, evt);
         }
       }
@@ -209,14 +231,15 @@ export const useFlowStore = create<FlowStoreState>((set) => ({
     }),
 
   clearAll: () =>
-    set({
+    set((state) => ({
+      viewRevision: state.viewRevision + 1,
       items: [],
       totalMatched: 0,
       facets: EMPTY_FACETS,
       selectedFlowId: null,
       liveEventsFlowId: null,
       liveEvents: [],
-    }),
+    })),
 
   selectFlow: (flowId) =>
     set((state) => ({
