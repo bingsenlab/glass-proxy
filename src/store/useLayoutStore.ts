@@ -172,7 +172,7 @@ export const useLayoutStore = create<LayoutState>((set) => ({
       diffBaseFlowId: leftId !== undefined ? leftId : s.diffBaseFlowId,
       diffCompareFlowId: rightId !== undefined ? rightId : s.diffCompareFlowId,
     })),
-  closeDiffModal: () => set({ diffModalOpen: false }),
+  closeDiffModal: () => set({ diffModalOpen: false, diffCompareFlowId: null }),
   setProtoModalOpen: (open) => set({ protoModalOpen: open }),
   setHooksModalOpen: (open) => set({ hooksModalOpen: open }),
 

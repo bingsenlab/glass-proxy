@@ -1,4 +1,4 @@
-import type { FlowSummary } from "@/types/flow";
+import type { FlowDetail, FlowSummary } from "@/types/flow";
 
 export function makeFlow(seq: number, id = String(seq), host = "api.example.com"): FlowSummary {
   return {
@@ -26,5 +26,26 @@ export function makeFlow(seq: number, id = String(seq), host = "api.example.com"
     is_res_streamed: false,
     event_count: 0,
     tags: [],
+  };
+}
+
+export function makeDetail(seq: number, id = String(seq)): FlowDetail {
+  return {
+    ...makeFlow(seq, id),
+    port: 443,
+    url: "https://api.example.com/item/" + seq,
+    res_size_bytes: 0,
+    reason: null,
+    ended_at_ms: null,
+    req_headers: [],
+    res_headers: [],
+    query_params: [],
+    server_ip: null,
+    tls_version: null,
+    tls_alpn: null,
+    error_message: null,
+    app_name: null,
+    request_body_meta: null,
+    response_body_meta: null,
   };
 }

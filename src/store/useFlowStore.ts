@@ -42,6 +42,7 @@ interface FlowStoreState {
   /** When non-null, viewing a read-only archived or imported HAR session instead of live capture. */
   viewingSessionId: string | null;
   filter: FlowFilterState;
+  appliedFilter: FlowFilterState | null;
   autoScroll: boolean;
   isQueryLoading: boolean;
 
@@ -50,7 +51,7 @@ interface FlowStoreState {
   liveEvents: FlowEvent[];
 
   setServerResults: (items: FlowSummary[], totalMatched: number) => void;
-  mergeServerResults: (items: FlowSummary[], totalMatched: number) => void;
+  mergeServerResults: (items: FlowSummary[], totalMatched: number, base?: FlowSummary[]) => void;
   setFacets: (facets: FlowFacets) => void;
   setViewingSessionId: (sessionId: string | null) => void;
   applyLiveBatch: (upserts: FlowSummary[]) => void;
@@ -75,6 +76,7 @@ export const useFlowStore = create<FlowStoreState>((set) => ({
   selectedFlowId: null,
   viewRevision: 0,
   viewingSessionId: null,
+  appliedFilter: null,
   filter: {
     protocol: "all",
     statusGroup: "all",
@@ -90,16 +92,16 @@ export const useFlowStore = create<FlowStoreState>((set) => ({
   setServerResults: (items, totalMatched) => {
     // Server returns newest-first (seq_id DESC); display chronological order (seq_id ASC)
     const chronological = [...items].reverse();
-    set({ items: chronological, totalMatched, isQueryLoading: false });
+    set((s) => ({ items: chronological, totalMatched, appliedFilter: s.filter, isQueryLoading: false }));
   },
 
-  mergeServerResults: (items, totalMatched) =>
+  mergeServerResults: (items, totalMatched, base) =>
     set((state) => {
       if (items.length === 0) {
-        return { totalMatched, isQueryLoading: false };
+        return { items: base ?? state.items, totalMatched, isQueryLoading: false };
       }
       const byId = new Map<string, FlowSummary>();
-      for (const existing of state.items) {
+      for (const existing of base ?? state.items) {
         byId.set(existing.id, existing);
       }
       for (const incoming of items) {
@@ -249,23 +251,25 @@ export const useFlowStore = create<FlowStoreState>((set) => ({
     })),
 
   setProtocolFilter: (protocol) =>
-    set((s) => ({ filter: { ...s.filter, protocol } })),
+    set((s) => s.filter.protocol === protocol ? s : { filter: { ...s.filter, protocol } }),
 
   setStatusGroupFilter: (statusGroup) =>
-    set((s) => ({ filter: { ...s.filter, statusGroup } })),
+    set((s) => s.filter.statusGroup === statusGroup ? s : { filter: { ...s.filter, statusGroup } }),
 
   setHostFilter: (host) =>
-    set((s) => ({ filter: { ...s.filter, host } })),
+    set((s) => s.filter.host === host ? s : { filter: { ...s.filter, host } }),
 
   setClientIpFilter: (clientIp) =>
-    set((s) => ({ filter: { ...s.filter, clientIp } })),
+    set((s) => s.filter.clientIp === clientIp ? s : { filter: { ...s.filter, clientIp } }),
 
   setQuery: (query) =>
-    set((s) => ({ filter: { ...s.filter, query } })),
+    set((s) => s.filter.query === query ? s : { filter: { ...s.filter, query } }),
 
   resetFilters: () =>
-    set({
-      filter: { protocol: "all", statusGroup: "all", host: null, clientIp: null, query: "" },
+    set((s) => {
+      const { protocol, statusGroup, host, clientIp, query } = s.filter;
+      if (protocol === "all" && statusGroup === "all" && !host && !clientIp && !query) return s;
+      return { filter: { protocol: "all", statusGroup: "all", host: null, clientIp: null, query: "" } };
     }),
 
   setAutoScroll: (enabled) => set({ autoScroll: enabled }),

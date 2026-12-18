@@ -388,6 +388,15 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     }));
   };
 
+  // HTTP may complete after a WS confirmation or an engine replacement.
+  const finishSessionChange = (api: EngineApiClient, previous: string | undefined, next: string) => {
+    const current = get().connection?.sessionId;
+    if (get().api !== api || (current !== previous && current !== next)) return false;
+    if (useFlowStore.getState().viewingSessionId !== null) get().openSession(null);
+    applySessionCleared(api, next);
+    return true;
+  };
+
   const attachEngineConnection = async (conn: EngineConnectionInfo) => {
     if (activeWsClient) {
       activeWsClient.disconnect();
@@ -1816,13 +1825,11 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     },
 
     clearSession: async () => {
-      const { api } = get();
+      const { api, connection } = get();
       if (!api) return;
       try {
         const res = await api.clearSession();
-        if (get().api !== api) return;
-        if (useFlowStore.getState().viewingSessionId !== null) get().openSession(null);
-        applySessionCleared(api, res.session_id);
+        if (!finishSessionChange(api, connection?.sessionId, res.session_id)) return;
         void get().refreshSessions();
       } catch (err) {
         get().showToast("error", extractErrorMessage(err));
@@ -1834,6 +1841,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       if (!api) return;
       try {
         const res = await api.listSessions();
+        if (get().api !== api) return;
         set({ sessions: res.sessions, storageStats: res.storage });
       } catch {
         // Ignore transient refresh failure
@@ -1841,14 +1849,12 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     },
 
     createNewSession: async (name) => {
-      const { api, busySessions } = get();
+      const { api, busySessions, connection } = get();
       if (!api || busySessions) return false;
       set({ busySessions: true });
       try {
         const res = await api.createSession(name);
-        if (get().api !== api) return false;
-        if (useFlowStore.getState().viewingSessionId !== null) get().openSession(null);
-        applySessionCleared(api, res.active_session_id);
+        if (!finishSessionChange(api, connection?.sessionId, res.active_session_id)) return false;
         await get().refreshSessions();
         return true;
       } catch (err) {

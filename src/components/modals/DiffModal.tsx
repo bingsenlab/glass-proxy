@@ -8,7 +8,7 @@ import { useLayoutStore } from "@/store/useLayoutStore";
 import type { FlowBodyPayload, FlowDetail, FlowSummary } from "@/types/flow";
 import { computeHeaderDiff, computeLineDiff, prettyFormatForDiff } from "@/utils/diff";
 import { formatBytes, formatDuration } from "@/utils/format";
-import { DiffPicker, flowLabel } from "./DiffPicker";
+import { DiffPicker, flowLabel, isComparableFlow } from "./DiffPicker";
 
 type DiffTab = "overview" | "request" | "response";
 const DIFF_TAB_ORDER: readonly DiffTab[] = ["overview", "request", "response"];
@@ -88,14 +88,13 @@ export function DiffModal() {
       return;
     }
     const { items } = useFlowStore.getState();
-    const eligible = (flow: FlowSummary) => flow.state !== "passthrough";
-    const base = baseId ? items.find((f) => f.id === baseId && eligible(f)) : undefined;
-    const compare = compareId ? items.find((f) => f.id === compareId && eligible(f)) : undefined;
+    const base = baseId ? items.find((f) => f.id === baseId && isComparableFlow(f)) : undefined;
+    const compare = compareId ? items.find((f) => f.id === compareId && isComparableFlow(f)) : undefined;
     const needed = 2 - Number(Boolean(base)) - Number(Boolean(compare));
     const recent: string[] = [];
     for (let i = items.length - 1; i >= 0 && recent.length < needed; i--) {
       const flow = items[i];
-      if (eligible(flow) && flow.id !== base?.id && flow.id !== compare?.id) recent.push(flow.id);
+      if (isComparableFlow(flow) && flow.id !== base?.id && flow.id !== compare?.id) recent.push(flow.id);
     }
     if (base || compare) {
       setLeftId(base?.id ?? recent[0] ?? "");
@@ -252,7 +251,7 @@ export function DiffModal() {
   const renderSide = (side: Side, id: string, row?: FlowSummary) => {
     const isBase = side === "A";
     const badge = t(isBase ? "diff.baseBadge" : "diff.compareBadge");
-    const label = row && row.state !== "passthrough"
+    const label = row && isComparableFlow(row)
       ? flowLabel(row)
       : id ? t("diff.unavailable") : t(isBase ? "diff.selectBasePlaceholder" : "diff.selectComparePlaceholder");
     return (

@@ -90,3 +90,34 @@ it("queues a single FTS refresh behind a slow first query even on failure", asyn
   expect(read).toHaveBeenCalledTimes(2);
   expect(useFlowStore.getState().items).toEqual([makeFlow(7)]);
 });
+
+it("counts new WS rows exactly once during backfill and ignores same-filter clicks", async () => {
+  const read = vi.spyOn(api, "listFlows").mockResolvedValueOnce(page(1)).mockImplementation(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    return page(2);
+  });
+  await tick();
+  act(() => useAppStore.setState((s) => ({ reconnectRevision: s.reconnectRevision + 1 })));
+  store.applyLiveBatch([makeFlow(3)]);
+  await tick(200);
+  expect(useFlowStore.getState().totalMatched).toBe(3);
+  expect(useFlowStore.getState().items.map((f) => f.seq_id)).toEqual([1, 2, 3]);
+  act(() => store.setProtocolFilter("all"));
+  act(() => store.resetFilters());
+  await tick();
+  expect(read).toHaveBeenCalledTimes(2);
+});
+
+it("remembers the gap start when reconnect is queued behind a slow read", async () => {
+  store.setServerResults([makeFlow(1)], 1);
+  const read = vi.spyOn(api, "listFlows").mockImplementationOnce(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    return page(1);
+  }).mockResolvedValueOnce(page(3, 2)).mockResolvedValueOnce({ ...page(2), total_matched: 3 });
+  await tick();
+  act(() => useAppStore.setState((s) => ({ reconnectRevision: s.reconnectRevision + 1 })));
+  store.applyLiveBatch([makeFlow(3)]);
+  await tick(200);
+  expect(read).toHaveBeenCalledTimes(3);
+  expect(useFlowStore.getState().items.map((f) => f.seq_id)).toEqual([1, 2, 3]);
+});

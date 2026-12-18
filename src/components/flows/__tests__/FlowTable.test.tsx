@@ -39,6 +39,10 @@ it("anchors by sequence, distinguishes manual pause and resumes on demand", () =
     expect(viewport.scrollTop).toBe(307);
     act(() => store.setServerResults(page(23), 122));
     expect(viewport.scrollTop).toBe(0);
+    scroll(307);
+    act(() => store.setProtocolFilter("http"));
+    act(() => store.setServerResults(page(1), 100));
+    expect(viewport.scrollTop).toBe(0);
     scroll(2690);
     expect(useFlowStore.getState().autoScroll).toBe(true);
     act(() => toggle().click());

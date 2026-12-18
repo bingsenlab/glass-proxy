@@ -1,7 +1,9 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, expect, it } from "vitest";
-import { makeFlow } from "@/store/__tests__/makeFlow";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { EngineApiClient } from "@/services/engineApi";
+import { useAppStore } from "@/store/useAppStore";
+import { makeDetail, makeFlow } from "@/store/__tests__/makeFlow";
 import { useFlowStore } from "@/store/useFlowStore";
 import { useLayoutStore } from "@/store/useLayoutStore";
 import { DiffModal } from "../DiffModal";
@@ -35,6 +37,7 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount());
   layout.closeDiffModal();
+  useAppStore.setState({ api: null });
   div.remove();
 });
 
@@ -96,4 +99,42 @@ it("excludes passthrough even on reopen", () => {
   act(() => layout.openDiffModal());
   expect(side("A").dataset.flow).toBe("2");
   expect(side("B").dataset.flow).toBe("3");
+});
+
+it("keeps late details out of a new pair, including across session switches", async () => {
+  const api = new EngineApiClient({ controlBaseUrl: "http://localhost", sessionToken: "" });
+  useAppStore.setState({ api });
+  store.setServerResults([makeFlow(3), makeFlow(2), makeFlow(1)], 3);
+  let rejectOld!: (reason: Error) => void;
+  const details = vi.spyOn(api, "getFlowDetail")
+    .mockImplementationOnce(() => new Promise((_, reject) => { rejectOld = reject; }))
+    .mockImplementation(async (id) => makeDetail(Number(id)));
+  await act(async () => root.render(<DiffModal />));
+  click(side("A"));
+  search("GET");
+  expect(details).toHaveBeenCalledTimes(2);
+  search("/ITEM/1");
+  expect(options()).toHaveLength(1);
+  key("Enter");
+  await act(async () => rejectOld(new Error("stale detail")));
+  expect(div.textContent).not.toContain("stale detail");
+  expect(side("A").dataset.flow).toBe("1");
+  expect(side("B").dataset.flow).toBe("3");
+  act(() => store.setViewingSessionId("har"));
+  expect(useLayoutStore.getState().diffModalOpen).toBe(false);
+  expect(side("A")).toBeNull();
+});
+
+it("reaches a middle page in the full window without building more than 50 rows", () => {
+  store.setServerResults(Array.from({ length: 50_000 }, (_, i) => makeFlow(50_000 - i)), 50_000);
+  act(() => root.render(<DiffModal />));
+  click(side("B"));
+  for (let i = 0; i < 4; i++) click(find("[data-next]"));
+  expect(options()).toHaveLength(50);
+  key("Enter");
+  expect(side("B").dataset.flow).toBe("201");
+  click(side("B"));
+  search("#50000");
+  key("Enter");
+  expect(side("B").dataset.flow).toBe("50000");
 });

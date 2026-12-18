@@ -22,22 +22,24 @@ export function useSearchQuerySync(): void {
     let disposed = false;
     let running = true;
     let pendingRefresh = false;
-    let pendingBackfill = false;
+    let pendingBackfill: number | null = null;
     let tracking: ReturnType<typeof trackLiveUpdates> | undefined;
     const current = () =>
       !disposed && useAppStore.getState().api === api &&
       useFlowStore.getState().viewRevision === viewRevision &&
       useFlowStore.getState().filter === filter;
 
-    const read = async (backfill: boolean) => {
+    const read = async (gapStart: number | null) => {
       if (!current()) return;
       if (running) {
-        pendingBackfill ||= backfill;
-        pendingRefresh ||= !backfill;
+        if (gapStart === null) pendingRefresh = true;
+        else pendingBackfill ??= gapStart;
         return;
       }
       running = true;
-      const highest = useFlowStore.getState().items.at(-1)?.seq_id ?? 0;
+      // Merge against the pre-request table, then replay WS changes once.
+      const base = useFlowStore.getState().items;
+      const backfill = gapStart !== null;
       const collected: FlowSummary[] = [];
       let cursorSeq: number | null = null;
       let total = 0;
@@ -49,10 +51,10 @@ export function useSearchQuerySync(): void {
           total = page.total_matched;
           collected.push(...page.items);
           cursorSeq = page.next_cursor;
-          if (!cursorSeq || !highest || (page.items.at(-1)?.seq_id ?? 0) <= highest) break;
+          if (!cursorSeq || !gapStart || (page.items.at(-1)?.seq_id ?? 0) <= gapStart) break;
         }
         const updates = tracking?.finish();
-        if (backfill && !fts) store.mergeServerResults(collected, total);
+        if (backfill && !fts) store.mergeServerResults(collected, total, base);
         else store.setServerResults(collected, total);
         if (updates?.length) store.applyLiveBatch(updates);
       } catch {
@@ -61,9 +63,10 @@ export function useSearchQuerySync(): void {
         tracking?.stop();
         tracking = undefined;
         running = false;
-        if (current() && (pendingRefresh || pendingBackfill)) {
+        if (current() && (pendingRefresh || pendingBackfill !== null)) {
           const reconnect = pendingBackfill;
-          pendingRefresh = pendingBackfill = false;
+          pendingRefresh = false;
+          pendingBackfill = null;
           void read(reconnect);
         }
       }
@@ -75,12 +78,15 @@ export function useSearchQuerySync(): void {
       running = false;
       pendingRefresh = false;
       useAppStore.getState().refreshFacets();
-      void read(false);
+      void read(null);
     }, fts ? 220 : 0);
     const unsubscribe = useAppStore.subscribe((next, prev) => {
       if (sessionId !== null || !current()) return;
-      if (next.reconnectRevision !== prev.reconnectRevision) void read(true);
-      else if (fts && next.liveFtsTick !== prev.liveFtsTick) void read(false);
+      if (next.reconnectRevision !== prev.reconnectRevision) {
+        void read(useFlowStore.getState().items.at(-1)?.seq_id ?? 0);
+      } else if (fts && next.liveFtsTick !== prev.liveFtsTick) {
+        void read(null);
+      }
     });
     return () => {
       disposed = true;

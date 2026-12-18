@@ -6,6 +6,10 @@ import type { FlowSummary } from "@/types/flow";
 
 const PAGE_SIZE = 50;
 
+export function isComparableFlow(flow: FlowSummary) {
+  return flow.state !== "passthrough";
+}
+
 export function flowLabel(flow: FlowSummary) {
   return `#${flow.seq_id} [${flow.status_code ?? flow.state}] ${flow.method} ${flow.host}${flow.path}`;
 }
@@ -28,7 +32,7 @@ export function DiffPicker({ onSelect, selected }: {
     const q = query.trim().toLowerCase();
     const exact = /^#\d+$/.test(q);
     return snapshot.filter((flow) => {
-      if (flow.state === "passthrough") return false;
+      if (!isComparableFlow(flow)) return false;
       if (exact) return String(flow.seq_id) === q.slice(1);
       return !q || flow.method.toLowerCase().includes(q) ||
         flow.host.toLowerCase().includes(q) || flow.path.toLowerCase().includes(q);
@@ -53,7 +57,7 @@ export function DiffPicker({ onSelect, selected }: {
 
   function choose(id: string) {
     const current = useFlowStore.getState().items.find((row) => row.id === id);
-    if (!current || current.state === "passthrough") {
+    if (!current || !isComparableFlow(current)) {
       setStale(true);
       return;
     }

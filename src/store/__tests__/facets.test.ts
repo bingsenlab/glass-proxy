@@ -98,3 +98,31 @@ it("reconciles replayed rows outside the window only after the final snapshot", 
   expect(count).toHaveBeenCalledWith(expect.objectContaining({ limit: 1, host: "example.test" }));
   expect(useFlowStore.getState().totalMatched).toBe(23);
 });
+
+it.each(["clear", "create"])("ignores a stale %s completion after engine replacement", async (kind) => {
+  const api = useAppStore.getState().api!;
+  vi.spyOn(api, "clearSession").mockResolvedValue({ session_id: "late", cleared: true });
+  vi.spyOn(api, "createSession").mockResolvedValue({
+    active_session_id: "late",
+    session: {
+      id: "late", name: "s", created_at_ms: 0, closed_at_ms: null, source: "live",
+      pinned: false, is_active: true, flow_count: 0, total_bytes: 0,
+    },
+  });
+  const app = useAppStore.getState();
+  const operation = kind === "clear" ? app.clearSession() : app.createNewSession();
+  useAppStore.setState({ api: client() });
+  app.openSession("har");
+  await operation;
+  expect(useFlowStore.getState().viewingSessionId).toBe("har");
+  expect(useAppStore.getState().busySessions).toBe(false);
+});
+
+it("returns from archive on a confirmed local clear", async () => {
+  const app = useAppStore.getState();
+  vi.spyOn(app.api!, "clearSession").mockResolvedValue({ session_id: "new", cleared: true });
+  vi.spyOn(app.api!, "listSessions").mockRejectedValue(new Error("offline"));
+  app.openSession("har");
+  await app.clearSession();
+  expect(useFlowStore.getState().viewingSessionId).toBeNull();
+});

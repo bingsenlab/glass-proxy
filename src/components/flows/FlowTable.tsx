@@ -86,7 +86,7 @@ export function FlowTable() {
 
   const archive = useFlowStore((s) => s.viewingSessionId !== null);
   const viewRevision = useFlowStore((s) => s.viewRevision);
-  const filter = useFlowStore((s) => s.filter);
+  const filter = useFlowStore((s) => s.appliedFilter);
   const anchor = useRef<{ index: number; id: string; seq: number; offset: number; height: number } | null>(null);
   const pausedByScroll = useRef(false);
   const lastId = items.at(-1)?.id;
@@ -103,7 +103,6 @@ export function FlowTable() {
 
   useLayoutEffect(() => {
     anchor.current = null;
-    pausedByScroll.current = false;
     if (parentRef.current && !autoScroll) parentRef.current.scrollTop = 0;
   }, [viewRevision, filter]);
 

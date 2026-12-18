@@ -1,3 +1,5 @@
+import { makeDetail } from "@/store/__tests__/makeFlow";
+import { FlowInspector } from "../FlowInspector";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, expect, it, vi } from "vitest";
@@ -67,6 +69,39 @@ it("filters WS direction, loads a selected frame and copies only filtered SSE da
     expect(el.querySelectorAll("pre")).toHaveLength(1);
     await act(async () => el.querySelectorAll("button")[1].click());
     expect(writeText).toHaveBeenCalledWith("full 2");
+  } finally {
+    act(() => root.unmount());
+  }
+});
+
+it("resumes from the REST cursor on reconnect and resets the inspector on selection", async () => {
+  const api = new EngineApiClient({ controlBaseUrl: "http://localhost", sessionToken: "" });
+  vi.spyOn(api, "getFlowDetail").mockImplementation(async (id) => ({
+    ...makeDetail(1, id), protocol: "sse", event_count: 3,
+  }));
+  const read = vi.spyOn(api, "getFlowEvents").mockResolvedValueOnce([event(1, "sse")])
+    .mockResolvedValueOnce([event(2, "sse"), event(3, "sse")])
+    .mockResolvedValueOnce([{ ...event(1, "sse"), flow_id: "b", payload_text: "different" }]);
+  useAppStore.setState({ api });
+  const s = useFlowStore.getState();
+  s.selectFlow("a");
+  const div = document.createElement("div");
+  const root = createRoot(div);
+  try {
+    await act(async () => root.render(<FlowInspector />));
+    act(() => s.appendLiveEvents("a", [event(3, "sse")]));
+    await act(async () => {
+      useAppStore.setState((state) => ({ reconnectRevision: state.reconnectRevision + 1 }));
+    });
+    expect(read).toHaveBeenLastCalledWith("a", { afterSeq: 1, limit: 500 });
+    expect(useFlowStore.getState().liveEvents.map((e) => e.seq)).toEqual([1, 2, 3]);
+    const search = div.querySelector('input[type="search"]');
+    expect(search).toBeTruthy();
+    await act(async () => s.selectFlow("b"));
+    expect(read).toHaveBeenLastCalledWith("b", { afterSeq: 0, limit: 500 });
+    expect(div.querySelector('input[type="search"]')).not.toBe(search);
+    expect(div.textContent).toContain("different");
+    expect(div.textContent).not.toContain("preview 3");
   } finally {
     act(() => root.unmount());
   }
