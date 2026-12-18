@@ -121,3 +121,29 @@ it("remembers the gap start when reconnect is queued behind a slow read", async 
   expect(read).toHaveBeenCalledTimes(3);
   expect(useFlowStore.getState().items.map((f) => f.seq_id)).toEqual([1, 2, 3]);
 });
+
+it("does not skip a reconnect gap while the first page is still empty", async () => {
+  const read = vi.spyOn(api, "listFlows").mockImplementationOnce(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    return page(1);
+  }).mockResolvedValueOnce(page(3, 3)).mockResolvedValueOnce({ ...page(2), total_matched: 3 });
+  await tick();
+  act(() => useAppStore.setState((s) => ({ reconnectRevision: s.reconnectRevision + 1 })));
+  store.applyLiveBatch([makeFlow(3)]);
+  await tick(200);
+  expect(read).toHaveBeenCalledTimes(3);
+  expect(useFlowStore.getState().items.map((f) => f.seq_id)).toEqual([1, 2, 3]);
+});
+
+it("uses the first page count when a new flow arrives between cursor reads", async () => {
+  vi.spyOn(api, "listFlows").mockResolvedValueOnce(page(1)).mockResolvedValueOnce(page(3, 3))
+    .mockImplementationOnce(async () => {
+      store.applyLiveBatch([makeFlow(4)]);
+      return { ...page(2), total_matched: 4 };
+    });
+  await tick();
+  act(() => useAppStore.setState((s) => ({ reconnectRevision: s.reconnectRevision + 1 })));
+  await tick();
+  expect(useFlowStore.getState().totalMatched).toBe(4);
+  expect(useFlowStore.getState().items.map((f) => f.seq_id)).toEqual([1, 2, 3, 4]);
+});

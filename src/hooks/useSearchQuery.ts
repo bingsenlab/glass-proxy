@@ -48,15 +48,20 @@ export function useSearchQuerySync(): void {
         for (let i = 0; i < (backfill ? 5 : 1); i++) {
           const page = await api.listFlows({ ...params, cursorSeq });
           if (!current()) return;
-          total = page.total_matched;
+          // Every cursor page counts the entire session. Later counts can
+          // already include arrivals that will be replayed below.
+          if (i === 0) total = page.total_matched;
           collected.push(...page.items);
           cursorSeq = page.next_cursor;
-          if (!cursorSeq || !gapStart || (page.items.at(-1)?.seq_id ?? 0) <= gapStart) break;
+          if (!cursorSeq || gapStart === null || (page.items.at(-1)?.seq_id ?? 0) <= gapStart) break;
         }
         const updates = tracking?.finish();
         if (backfill && !fts) store.mergeServerResults(collected, total, base);
         else store.setServerResults(collected, total);
-        if (updates?.length) store.applyLiveBatch(updates);
+        if (updates?.length) {
+          store.applyLiveBatch(updates);
+          if (!fts) useAppStore.getState().refreshFacets(true, true);
+        }
       } catch {
         if (current()) store.setQueryLoading(false);
       } finally {

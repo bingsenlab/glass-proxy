@@ -140,7 +140,13 @@ export function FlowTable() {
       }
       const offset = items[index]?.id === saved.id ? Math.min(saved.offset, rowHeight - 1) : 0;
       const top = index * rowHeight + offset;
-      if (el.scrollTop !== top) el.scrollTop = top;
+      // Reading scrollTop after replacing virtual rows forces synchronous
+      // layout. If only the anchor identity changed, no scroll is needed.
+      if (top === saved.index * saved.height + saved.offset) {
+        rememberPosition(top);
+        return;
+      }
+      el.scrollTop = top;
     }
     rememberPosition(el.scrollTop);
   }, [archive, autoScroll, items, rowHeight, rememberPosition, filter, viewRevision]);
