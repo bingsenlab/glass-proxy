@@ -364,7 +364,7 @@ export function FlowTable() {
                           : t("table.stepCaptureIdleDesc")}
                       </p>
                     </div>
-                    <div className="flex flex-wrap items-center gap-2 border-t border-border-subtle pt-3">
+                    <div className="flex flex-col items-start gap-2 border-t border-border-subtle pt-3">
                       {!systemProxy?.enabled && (
                         <Button
                           variant="primary"

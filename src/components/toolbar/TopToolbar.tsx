@@ -38,7 +38,7 @@ import {
 import { useEffect, useRef } from "react";
 import { Badge, Button, PopoverPanel, Switch } from "@/components/ui";
 import { useT } from "@/i18n";
-import { isTauriRuntime, toggleWindowMaximize } from "@/services/tauriBridge";
+import { isTauriRuntime } from "@/services/tauriBridge";
 import { useAppStore } from "@/store/useAppStore";
 import { useLayoutStore } from "@/store/useLayoutStore";
 import { usePreferencesStore } from "@/store/usePreferencesStore";
@@ -317,18 +317,11 @@ export function TopToolbar() {
             ? `LAN :${connection?.proxyPort ?? 8888}`
             : t("toolbar.captureModeIdle");
 
-  const handleTitlebarDoubleClick = (e: React.MouseEvent<HTMLElement>) => {
-    const target = e.target as HTMLElement;
-    if (target.closest("button, input, a, [popover], [data-popover-panel]")) return;
-    void toggleWindowMaximize();
-  };
-
   return (
     <header
-      data-tauri-drag-region
+      data-tauri-drag-region="deep"
       data-overlay-titlebar={platformInfo.overlayTitlebar}
-      onDoubleClick={handleTitlebarDoubleClick}
-      className={`gp-toolbar flex shrink-0 items-center gap-2 border-b border-border bg-surface/92 pe-3 backdrop-blur-md shadow-[var(--gp-highlight)] select-none ${
+      className={`gp-toolbar relative flex shrink-0 items-center gap-2 border-b border-border bg-surface/92 pe-3 backdrop-blur-md shadow-[var(--gp-highlight)] select-none ${
         platformInfo.overlayTitlebar ? "h-12 ps-[86px]" : "h-11 ps-3"
       }`}
     >
@@ -336,7 +329,6 @@ export function TopToolbar() {
         ref={toolbarRef}
         role="toolbar"
         aria-label={t("toolbar.ariaLabel")}
-        data-tauri-drag-region
         className="flex flex-1 min-w-0 items-center gap-2"
         {...({ focusgroup: "toolbar wrap" } as Record<string, string>)}
       >

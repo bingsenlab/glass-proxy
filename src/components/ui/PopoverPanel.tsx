@@ -331,6 +331,7 @@ export function PopoverPanel({
       popover={nativePopover ? "auto" : undefined}
       tabIndex={nativePopover ? undefined : -1}
       data-popover-panel="true"
+      data-tauri-drag-region="false"
       data-fallback-open={nativePopover ? undefined : open ? "true" : "false"}
       hidden={!nativePopover && !open}
       onDoubleClick={(e) => e.stopPropagation()}

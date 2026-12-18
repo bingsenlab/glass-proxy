@@ -279,6 +279,8 @@ export function AppShell() {
       onDrop={handleDrop}
       className="gp-shell relative flex h-screen w-screen flex-col bg-canvas text-fg overflow-hidden"
     >
+      {/* Cover the margins around the floating macOS toolbar, behind its controls. */}
+      {overlayTitlebar && <div data-tauri-drag-region className="absolute inset-x-0 top-0 h-12" />}
       <TopToolbar />
 
       {/* Screen reader status live region (always mounted) */}
