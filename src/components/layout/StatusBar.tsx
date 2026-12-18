@@ -18,6 +18,7 @@ export function StatusBar() {
   const itemsCount = useFlowStore((s) => s.items.length);
   const totalMatched = useFlowStore((s) => s.totalMatched);
   const totalAll = useFlowStore((s) => s.facets.total);
+  const live = useFlowStore((s) => s.viewingSessionId === null);
   const autoScroll = useFlowStore((s) => s.autoScroll);
   const setAutoScroll = useFlowStore((s) => s.setAutoScroll);
   const setUpdateModalOpen = useLayoutStore((s) => s.setUpdateModalOpen);
@@ -100,16 +101,18 @@ export function StatusBar() {
             total: formatLocalizedNumber(totalAll, locale),
           })}
         </span>
-        <button
-          type="button"
-          aria-pressed={autoScroll}
-          onClick={() => setAutoScroll(!autoScroll)}
-          title={t("status.followTip")}
-          className="gp-statusbar-pill flex cursor-pointer items-center gap-1 rounded-[var(--gp-radius-control)] border border-transparent px-1.5 py-0.5 text-[10px] transition-colors bg-surface-subtle text-fg-muted hover:text-fg aria-pressed:border-border aria-pressed:bg-accent-soft aria-pressed:text-fg"
-        >
-          <ArrowDownToLine className="h-3 w-3" aria-hidden="true" />
-          <span>{t("status.follow")}</span>
-        </button>
+        {live && (
+          <button
+            type="button"
+            aria-pressed={autoScroll}
+            onClick={() => setAutoScroll(!autoScroll)}
+            title={t(autoScroll ? "status.followTip" : "status.latest")}
+            className="gp-statusbar-pill flex cursor-pointer items-center gap-1 rounded-[var(--gp-radius-control)] border border-transparent px-1.5 py-0.5 text-[10px] transition-colors bg-surface-subtle text-fg-muted hover:text-fg aria-pressed:border-border aria-pressed:bg-accent-soft aria-pressed:text-fg"
+          >
+            <ArrowDownToLine className="h-3 w-3" aria-hidden="true" />
+            <span>{t(autoScroll ? "status.follow" : "status.latest")}</span>
+          </button>
+        )}
       </div>
     </footer>
   );
