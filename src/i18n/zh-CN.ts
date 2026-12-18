@@ -210,6 +210,7 @@ export const zhCN: Record<TranslationKey, string> = {
   // Status bar
   "status.engineStarting": "引擎启动中...",
   "status.showing": "显示 {shown} / 匹配 {matched}（共 {total} 条）",
+  "status.latest": "回到最新",
   "status.follow": "自动滚动",
   "status.followTip": "有新流量时自动滚动到底部",
 
@@ -837,6 +838,12 @@ export const zhCN: Record<TranslationKey, string> = {
   "diff.errCompareResBody": "对比 (B) 响应正文：{error}",
   "diff.errBaseDetail": "基准 (A)：{error}",
   "diff.errCompareDetail": "对比 (B)：{error}",
+  "diff.search": "搜索已加载的请求，输入 #序号、方法、主机或路径",
+  "diff.clear": "清空",
+  "diff.matches": "匹配 {count} 条",
+  "diff.empty": "没有可比较的请求",
+  "diff.stale": "该请求已不可用，请刷新后重新选择。",
+  "diff.unavailable": "请求已不在列表中",
   "diff.baseBadge": "基准 (A)",
   "diff.compareBadge": "对比 (B)",
   "diff.selectBasePlaceholder": "-- 选择基准请求 --",

@@ -63,7 +63,6 @@ export function AppShell() {
 
   const selectedFlowId = useFlowStore((s) => s.selectedFlowId);
   const viewingSessionId = useFlowStore((s) => s.viewingSessionId);
-  const items = useFlowStore((s) => s.items);
   const sessions = useAppStore((s) => s.sessions);
   const openSession = useAppStore((s) => s.openSession);
   const importHarFile = useAppStore((s) => s.importHarFile);
@@ -80,9 +79,9 @@ export function AppShell() {
   const resumeAllBreakpoints = useAppStore((s) => s.resumeAllBreakpoints);
   const refreshProxyStatus = useAppStore((s) => s.refreshProxyStatus);
 
-  const diffBaseFlow = diffBaseFlowId
-    ? items.find((f) => f.id === diffBaseFlowId) ?? null
-    : null;
+  const diffBaseFlow = useFlowStore((s) =>
+    diffBaseFlowId ? s.items.find((f) => f.id === diffBaseFlowId) ?? null : null,
+  );
   const recoverFromCrash = useAppStore((s) => s.recoverFromCrash);
   const switchToLocalCaptureFromConflict = useAppStore((s) => s.switchToLocalCaptureFromConflict);
   const toast = useAppStore((s) => s.toast);

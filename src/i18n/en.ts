@@ -208,6 +208,7 @@ export const en = {
   // Status bar
   "status.engineStarting": "Engine starting...",
   "status.showing": "Showing {shown} / {matched} (Total {total})",
+  "status.latest": "Jump to latest",
   "status.follow": "Follow",
   "status.followTip": "Auto-scroll to latest flow",
 
@@ -835,6 +836,12 @@ export const en = {
   "diff.errCompareResBody": "Compare (B) response body: {error}",
   "diff.errBaseDetail": "Base (A): {error}",
   "diff.errCompareDetail": "Compare (B): {error}",
+  "diff.search": "Search loaded flows by #number, method, host or path",
+  "diff.clear": "Clear",
+  "diff.matches": "{count} matches",
+  "diff.empty": "No comparable flows found",
+  "diff.stale": "Flow unavailable. Refresh and choose another flow.",
+  "diff.unavailable": "Flow no longer in list",
   "diff.baseBadge": "BASE (A)",
   "diff.compareBadge": "COMPARE (B)",
   "diff.selectBasePlaceholder": "-- Select Base Flow --",

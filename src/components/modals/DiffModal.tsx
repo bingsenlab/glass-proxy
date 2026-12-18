@@ -1,13 +1,14 @@
 import { AlertTriangle, ArrowLeftRight, Columns2, GitCompare, Loader2, RefreshCw, Rows2 } from "lucide-react";
-import { useEffect, useId, useMemo, useRef, useState } from "react";
-import { Badge, Button, ModalDialog, Select, TabPanel, Tabs } from "@/components/ui";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Badge, Button, ModalDialog, TabPanel, Tabs } from "@/components/ui";
 import { useT } from "@/i18n";
 import { useAppStore } from "@/store/useAppStore";
 import { useFlowStore } from "@/store/useFlowStore";
 import { useLayoutStore } from "@/store/useLayoutStore";
-import type { FlowBodyPayload, FlowDetail } from "@/types/flow";
+import type { FlowBodyPayload, FlowDetail, FlowSummary } from "@/types/flow";
 import { computeHeaderDiff, computeLineDiff, prettyFormatForDiff } from "@/utils/diff";
 import { formatBytes, formatDuration } from "@/utils/format";
+import { DiffPicker, flowLabel } from "./DiffPicker";
 
 type DiffTab = "overview" | "request" | "response";
 const DIFF_TAB_ORDER: readonly DiffTab[] = ["overview", "request", "response"];
@@ -19,6 +20,12 @@ interface LoadedSide {
   detailError: string | null;
   reqBodyError: string | null;
   resBodyError: string | null;
+}
+
+type Side = "A" | "B";
+
+function revision(row?: FlowSummary) {
+  return row ? `${row.state}:${row.status_code ?? ""}:${row.res_size_bytes}` : "";
 }
 
 const EMPTY_SIDE: LoadedSide = {
@@ -39,7 +46,24 @@ export function DiffModal() {
   const closeDiffModal = useLayoutStore((s) => s.closeDiffModal);
 
   const api = useAppStore((s) => s.api);
-  const items = useFlowStore((s) => s.items);
+  const [picker, setPicker] = useState<Side | null>(null);
+  const trigger = useRef<HTMLButtonElement | null>(null);
+  const dismissPicker = () => {
+    setPicker(null);
+    trigger.current?.focus();
+  };
+
+  // Escape belongs to the picker even after Tab moves to the dialog header.
+  useEffect(() => {
+    if (!picker) return;
+    const escape = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.isComposing || e.keyCode === 229) return;
+      e.preventDefault();
+      dismissPicker();
+    };
+    document.addEventListener("keydown", escape);
+    return () => document.removeEventListener("keydown", escape);
+  }, [picker]);
 
   const [leftId, setLeftId] = useState<string>("");
   const [rightId, setRightId] = useState<string>("");
@@ -51,42 +75,48 @@ export function DiffModal() {
   const [reloadNonce, setReloadNonce] = useState(0);
   const [leftData, setLeftData] = useState<LoadedSide>(EMPTY_SIDE);
   const [rightData, setRightData] = useState<LoadedSide>(EMPTY_SIDE);
-  const wasOpenRef = useRef(false);
+  const left = useFlowStore((s) => open && leftId ? s.items.find((f) => f.id === leftId) : undefined);
+  const right = useFlowStore((s) => open && rightId ? s.items.find((f) => f.id === rightId) : undefined);
+  const leftRev = revision(left);
+  const rightRev = revision(right);
 
-  const eligibleItems = useMemo(
-    () => items.filter((f) => f.state !== "passthrough"),
-    [items],
-  );
-
-  // Initialize left/right selection ONLY on modal open (or explicit baseId/compareId change),
-  // never on every incoming WS traffic batch.
-  useEffect(() => {
+  useLayoutEffect(() => {
+    setPicker(null);
     if (!open) {
-      wasOpenRef.current = false;
+      setLeftId("");
+      setRightId("");
       return;
     }
-    const currentEligible = useFlowStore.getState().items.filter((f) => f.state !== "passthrough");
-    const fallbackLeft = baseId ?? currentEligible[Math.max(0, currentEligible.length - 2)]?.id ?? "";
-    const fallbackRight = compareId ?? currentEligible[currentEligible.length - 1]?.id ?? "";
-    if (!wasOpenRef.current || baseId !== null || compareId !== null) {
-      setLeftId(fallbackLeft);
-      setRightId(fallbackRight);
+    const { items } = useFlowStore.getState();
+    const eligible = (flow: FlowSummary) => flow.state !== "passthrough";
+    const base = baseId ? items.find((f) => f.id === baseId && eligible(f)) : undefined;
+    const compare = compareId ? items.find((f) => f.id === compareId && eligible(f)) : undefined;
+    const needed = 2 - Number(Boolean(base)) - Number(Boolean(compare));
+    const recent: string[] = [];
+    for (let i = items.length - 1; i >= 0 && recent.length < needed; i--) {
+      const flow = items[i];
+      if (eligible(flow) && flow.id !== base?.id && flow.id !== compare?.id) recent.push(flow.id);
     }
-    wasOpenRef.current = true;
-  }, [open, baseId, compareId]);
+    if (base || compare) {
+      setLeftId(base?.id ?? recent[0] ?? "");
+      setRightId(compare?.id ?? recent[0] ?? "");
+    } else {
+      setLeftId(recent[1] ?? recent[0] ?? "");
+      setRightId(recent.length === 2 ? recent[0] : "");
+    }
+    return useFlowStore.subscribe((next, prev) => {
+      if (next.viewRevision !== prev.viewRevision) closeDiffModal();
+    });
+  }, [open, baseId, compareId, closeDiffModal]);
 
-  const leftRev = useMemo(() => {
-    const s = items.find((f) => f.id === leftId);
-    return s ? `${s.state}:${s.status_code ?? ""}:${s.res_size_bytes}` : "";
-  }, [items, leftId]);
-
-  const rightRev = useMemo(() => {
-    const s = items.find((f) => f.id === rightId);
-    return s ? `${s.state}:${s.status_code ?? ""}:${s.res_size_bytes}` : "";
-  }, [items, rightId]);
+  useLayoutEffect(() => {
+    setLeftData(EMPTY_SIDE);
+    setRightData(EMPTY_SIDE);
+    setLoading(false);
+  }, [api, leftId, rightId]);
 
   useEffect(() => {
-    if (!open || !api) return;
+    if (!open || !api || (!leftId && !rightId)) return;
     let cancelled = false;
     setLoading(true);
 
@@ -95,6 +125,7 @@ export function DiffModal() {
       let detail: FlowDetail;
       try {
         detail = await api.getFlowDetail(id);
+        if (cancelled) return EMPTY_SIDE;
       } catch (err) {
         return {
           ...EMPTY_SIDE,
@@ -213,8 +244,38 @@ export function DiffModal() {
   }, [leftData.detailError, rightData.detailError, t]);
 
   const swapSides = () => {
+    setPicker(null);
     setLeftId(rightId);
     setRightId(leftId);
+  };
+
+  const renderSide = (side: Side, id: string, row?: FlowSummary) => {
+    const isBase = side === "A";
+    const badge = t(isBase ? "diff.baseBadge" : "diff.compareBadge");
+    const label = row && row.state !== "passthrough"
+      ? flowLabel(row)
+      : id ? t("diff.unavailable") : t(isBase ? "diff.selectBasePlaceholder" : "diff.selectComparePlaceholder");
+    return (
+      <div className="flex min-w-0 flex-1 items-center gap-2">
+        <Badge tone={isBase ? "danger" : "success"} className="shrink-0">{badge}</Badge>
+        <Button
+          size="xs"
+          data-side={side}
+          data-flow={id}
+          title={label}
+          aria-label={badge + " " + label}
+          aria-expanded={picker === side}
+          pressed={picker === side}
+          className="h-7 min-w-0 flex-1 font-mono-code"
+          onClick={(e) => {
+            trigger.current = e.currentTarget;
+            setPicker(picker === side ? null : side);
+          }}
+        >
+          <span className="w-full truncate text-left">{label}</span>
+        </Button>
+      </div>
+    );
   };
 
   const visibleLines = onlyDiffs
@@ -231,57 +292,31 @@ export function DiffModal() {
       bodyClassName="p-0 flex flex-col h-[78vh]"
     >
       <div className="flex flex-1 min-h-0 flex-col overflow-hidden">
-
-        {/* Flow Selectors */}
         <div className="flex shrink-0 items-center gap-2 border-b border-border bg-surface-subtle px-4 py-2.5 text-xs">
-          <div className="flex flex-1 items-center gap-2 min-w-0">
-            <Badge tone="danger" className="shrink-0">
-              {t("diff.baseBadge")}
-            </Badge>
-            <Select
-              value={leftId}
-              onChange={(e) => setLeftId(e.target.value)}
-              className="h-7 min-w-0 flex-1 font-mono-code text-[11px]"
-            >
-              <option value="">{t("diff.selectBasePlaceholder")}</option>
-              {eligibleItems.map((f) => (
-                <option key={f.id} value={f.id}>
-                  #{f.seq_id} [{f.status_code ?? f.state}] {f.method} {f.host}
-                  {f.path.slice(0, 60)}
-                </option>
-              ))}
-            </Select>
-          </div>
-
+          {renderSide("A", leftId, left)}
           <Button
-            variant="secondary"
             size="xs"
+            data-swap=""
             onClick={swapSides}
             title={t("diff.swapTitle")}
+            aria-label={t("diff.swapTitle")}
             className="min-h-0 h-7 w-7 shrink-0 px-0"
           >
             <ArrowLeftRight className="h-3.5 w-3.5" aria-hidden="true" />
           </Button>
-
-          <div className="flex flex-1 items-center gap-2 min-w-0">
-            <Badge tone="success" className="shrink-0">
-              {t("diff.compareBadge")}
-            </Badge>
-            <Select
-              value={rightId}
-              onChange={(e) => setRightId(e.target.value)}
-              className="h-7 min-w-0 flex-1 font-mono-code text-[11px]"
-            >
-              <option value="">{t("diff.selectComparePlaceholder")}</option>
-              {eligibleItems.map((f) => (
-                <option key={f.id} value={f.id}>
-                  #{f.seq_id} [{f.status_code ?? f.state}] {f.method} {f.host}
-                  {f.path.slice(0, 60)}
-                </option>
-              ))}
-            </Select>
-          </div>
+          {renderSide("B", rightId, right)}
         </div>
+        {picker && (
+          <DiffPicker
+            key={picker}
+            selected={picker === "A" ? leftId : rightId}
+            onSelect={(id) => {
+              if (picker === "A") setLeftId(id);
+              else setRightId(id);
+              dismissPicker();
+            }}
+          />
+        )}
 
         {/* Sub-toolbar */}
         <div className="flex h-9 shrink-0 items-center justify-between border-b border-border bg-canvas px-4 text-xs">
