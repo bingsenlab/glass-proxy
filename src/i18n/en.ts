@@ -838,7 +838,7 @@ export const en = {
   "diff.errCompareDetail": "Compare (B): {error}",
   "diff.search": "Search loaded flows by #number, method, host or path",
   "diff.clear": "Clear",
-  "diff.matches": "{count} matches",
+  "diff.matches": "Found {count}",
   "diff.empty": "No comparable flows found",
   "diff.stale": "Flow unavailable. Refresh and choose another flow.",
   "diff.unavailable": "Flow no longer in list",
