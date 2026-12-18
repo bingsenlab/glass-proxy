@@ -17,7 +17,7 @@ import {
   Wifi,
   Wrench,
 } from "lucide-react";
-import { useCallback, useEffect, useId, useMemo, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { Badge, Button, Input, ModalDialog, Select, Switch, TabPanel, Tabs } from "@/components/ui";
 import { useT } from "@/i18n";
 import {
@@ -120,6 +120,7 @@ export function AgentHubModal() {
   const [showToken, setShowToken] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
+  const setupRequest = useRef(0);
   const [cliStatus, setCliStatus] = useState<CliInstallStatus | null>(null);
   const [skillStatus, setSkillStatus] = useState<SkillStatusSummary | null>(null);
   const [busySkill, setBusySkill] = useState(false);
@@ -156,8 +157,10 @@ export function AgentHubModal() {
 
   const refreshSetupStatus = useCallback(async () => {
     if (!isTauriRuntime()) return;
+    const request = ++setupRequest.current;
     const [cliRes, skillRes] = await Promise.allSettled([getCliInstallStatus(), getSkillStatus()]);
-    if (cliRes.status === "fulfilled") setCliStatus(cliRes.value);
+    if (request !== setupRequest.current) return;
+    setCliStatus(cliRes.status === "fulfilled" ? cliRes.value : null);
     if (skillRes.status === "fulfilled") setSkillStatus(skillRes.value);
   }, []);
 
@@ -198,6 +201,7 @@ export function AgentHubModal() {
       ? `${localHostname}.local`
       : selectedLanIp || primaryLanIp || "127.0.0.1";
   const lanEndpointUrl = buildLanMcpEndpoint(effectiveEndpointHost, lanPort);
+  const cliPath = cliStatus?.pathResolved ?? cliStatus?.installedPath ?? cliStatus?.bundledPath;
   const suggestedCliCmd = cliStatus?.suggestedCommand || "glassproxy";
 
   const localSnippet = useMemo(
@@ -1008,15 +1012,19 @@ export function AgentHubModal() {
                       <p className="flex items-center gap-1.5 text-xs font-medium text-fg">
                         <Terminal className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
                         <span>{t("agentHub.cliTitle")}</span>
-                        <Badge tone={cliStatus?.inPath ? "success" : "warning"}>
-                          {cliStatus?.inPath
-                            ? t("agentHub.cliInPath")
-                            : t("agentHub.cliNotInPath")}
-                        </Badge>
+                        {cliStatus && (
+                          <Badge tone={cliStatus.inPath || cliStatus.installedPath ? "success" : "warning"}>
+                            {cliStatus.inPath
+                              ? t("agentHub.cliInPath")
+                              : cliStatus.installedPath
+                                ? t("agentHub.cliInstalled")
+                                : t("agentHub.cliNotInPath")}
+                          </Badge>
+                        )}
                       </p>
-                      {(cliStatus?.pathResolved || cliStatus?.bundledPath) && (
+                      {cliPath && (
                         <p className="font-mono-code text-[11px] text-fg-muted break-all">
-                          {cliStatus.pathResolved ?? cliStatus.bundledPath}
+                          {cliPath}
                         </p>
                       )}
                     </div>
@@ -1029,6 +1037,9 @@ export function AgentHubModal() {
                       <span>{t("agentHub.cliInstallBtn")}</span>
                     </Button>
                   </div>
+                  {cliStatus?.installedPath && !cliStatus.inPath && (
+                    <p className="text-[11px] text-fg-muted">{t("agentHub.cliPathHint")}</p>
+                  )}
                 </div>
 
                 {/* Official Agent SKILL Setup */}

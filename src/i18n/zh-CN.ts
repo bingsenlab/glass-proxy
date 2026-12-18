@@ -1161,6 +1161,8 @@ export const zhCN: Record<TranslationKey, string> = {
   "agentHub.cliTitle": "glassproxy 命令行工具",
   "agentHub.cliInPath": "已加入 PATH",
   "agentHub.cliNotInPath": "未加入 PATH",
+  "agentHub.cliInstalled": "已安装",
+  "agentHub.cliPathHint": "当前应用未在 PATH 中找到命令。请在新终端运行 glassproxy --version 验证，或直接使用上方路径。",
   "agentHub.cliInstallBtn": "一键安装 CLI 到 PATH",
   "agentHub.skillTitle": "官方 Agent SKILL（glass-proxy）",
   "agentHub.skillDesc": "为 Coding Agent 内置标准抓包排错工作流（当前随包内置 v{version}）。",

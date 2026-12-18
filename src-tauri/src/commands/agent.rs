@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use glass_core::config::{AgentAccessMode, AppPaths, LanMcpAccessMode};
-use glass_core::doctor::find_cli_in_path;
+use glass_core::doctor::{find_cli_in_path, is_cli_executable};
 use glass_core::error::AppError;
 use glass_core::mcp::{
     load_or_create_mcp_lan_secret, rotate_mcp_lan_secret, McpHttpManager, McpHttpStatus,
@@ -51,6 +51,7 @@ pub struct RotateMcpLanTokenResponse {
 pub struct CliInstallStatus {
     pub in_path: bool,
     pub path_resolved: Option<String>,
+    pub installed_path: Option<String>,
     pub bundled_path: Option<String>,
     pub bundled_exists: bool,
     pub suggested_command: String,
@@ -207,6 +208,35 @@ pub async fn disconnect_mcp_lan_session(
         .await)
 }
 
+// A GUI launched outside a shell can have a much narrower PATH.
+#[cfg(unix)]
+fn linked_cli(
+    bundled: &std::path::Path,
+    dirs: &[std::path::PathBuf],
+) -> Option<std::path::PathBuf> {
+    if !is_cli_executable(bundled) {
+        return None;
+    }
+    let target = bundled.canonicalize().ok()?;
+    dirs.iter()
+        .map(|dir| dir.join("glassproxy"))
+        .find(|link| link.is_symlink() && link.canonicalize().is_ok_and(|p| p == target))
+}
+
+#[cfg(windows)]
+fn registered_cli(bundled: &std::path::Path) -> Option<std::path::PathBuf> {
+    use winreg::{enums::HKEY_CURRENT_USER, RegKey};
+    let dir = bundled.parent()?.to_str()?;
+    let path: String = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey("Environment")
+        .ok()?
+        .get_value("Path")
+        .ok()?;
+    path.split(';')
+        .any(|entry| entry.trim().eq_ignore_ascii_case(dir))
+        .then(|| bundled.to_path_buf())
+}
+
 #[tauri::command]
 pub fn get_cli_install_status() -> CliInstallStatus {
     let path_resolved = find_cli_in_path();
@@ -220,7 +250,14 @@ pub fn get_cli_install_status() -> CliInstallStatus {
     let bundled = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(|dir| dir.join(cli_name)));
-    let bundled_exists = bundled.as_ref().is_some_and(|p| p.is_file());
+    let bundled_exists = bundled.as_deref().is_some_and(is_cli_executable);
+    let installed_path = path_resolved.clone().or_else(|| {
+        let binary = bundled.as_deref()?;
+        #[cfg(unix)]
+        return linked_cli(binary, &super::engine::cli_install_dirs());
+        #[cfg(windows)]
+        return bundled_exists.then(|| registered_cli(binary)).flatten();
+    });
 
     let suggested_command = if in_path {
         "glassproxy".to_string()
@@ -235,6 +272,7 @@ pub fn get_cli_install_status() -> CliInstallStatus {
 
     CliInstallStatus {
         in_path,
+        installed_path: installed_path.map(|p| p.to_string_lossy().to_string()),
         path_resolved: path_resolved.map(|p| p.to_string_lossy().to_string()),
         bundled_path: bundled.map(|p| p.to_string_lossy().to_string()),
         bundled_exists,
@@ -255,4 +293,37 @@ pub fn install_agent_skill(target: String, force: Option<bool>) -> Result<Value,
 #[tauri::command]
 pub fn update_agent_skill(target: Option<String>, force: Option<bool>) -> Result<Value, AppError> {
     update_skill(target.as_deref(), None, force.unwrap_or(false))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    #[test]
+    fn cli_link_is_detected_without_gui_path_only_while_valid() {
+        let dir = std::env::temp_dir().join(format!("glass-cli-test-{}", rand::random::<u64>()));
+        std::fs::create_dir(&dir).unwrap();
+        let bundled = dir.join("bundled");
+        let link = dir.join("glassproxy");
+        let detect = || linked_cli(&bundled, std::slice::from_ref(&dir));
+        std::fs::write(&bundled, b"test").unwrap();
+        std::fs::set_permissions(&bundled, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(detect(), None);
+        symlink("bundled", &link).unwrap();
+        assert_eq!(detect(), Some(link.clone()));
+        assert_eq!(
+            linked_cli(
+                &std::env::current_exe().unwrap(),
+                std::slice::from_ref(&dir)
+            ),
+            None
+        );
+        std::fs::set_permissions(&bundled, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(detect(), None);
+        std::fs::remove_file(&bundled).unwrap();
+        assert_eq!(detect(), None);
+        std::fs::remove_file(link).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
 }

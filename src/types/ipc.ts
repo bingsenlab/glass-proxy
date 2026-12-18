@@ -573,6 +573,7 @@ export interface RotateMcpLanTokenResponse {
 export interface CliInstallStatus {
   inPath: boolean;
   pathResolved: string | null;
+  installedPath: string | null;
   bundledPath: string | null;
   bundledExists: boolean;
   suggestedCommand: string;

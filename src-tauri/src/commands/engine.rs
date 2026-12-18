@@ -289,6 +289,15 @@ pub async fn rotate_cli_token(
     })
 }
 
+#[cfg(unix)]
+pub(super) fn cli_install_dirs() -> Vec<std::path::PathBuf> {
+    let mut dirs = vec!["/opt/homebrew/bin".into(), "/usr/local/bin".into()];
+    if let Some(home) = std::env::var_os("HOME") {
+        dirs.push(std::path::PathBuf::from(home).join(".local/bin"));
+    }
+    dirs
+}
+
 #[tauri::command]
 pub fn install_cli_to_path() -> Result<InstallCliResult, AppError> {
     let exe = std::env::current_exe()?;
@@ -302,13 +311,13 @@ pub fn install_cli_to_path() -> Result<InstallCliResult, AppError> {
     let cli_name = "glassproxy";
 
     let cli_binary = exe_dir.join(cli_name);
-    if !cli_binary.exists() {
+    if !glass_core::doctor::is_cli_executable(&cli_binary) {
         return Ok(InstallCliResult {
             installed: false,
             cli_path: cli_binary.to_string_lossy().to_string(),
             target_path: String::new(),
             message: format!(
-                "Bundled CLI binary not found at {}. In development mode, run `cargo build -p glass-cli` or install via Homebrew Cask.",
+                "Bundled CLI binary missing or not executable at {}. In development mode, run `cargo build -p glass-cli` or install via Homebrew Cask.",
                 cli_binary.display()
             ),
         });
@@ -317,13 +326,7 @@ pub fn install_cli_to_path() -> Result<InstallCliResult, AppError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;
-        let preferred_dirs = [
-            std::path::PathBuf::from("/opt/homebrew/bin"),
-            std::path::PathBuf::from("/usr/local/bin"),
-            std::env::var("HOME")
-                .map(|h| std::path::PathBuf::from(h).join(".local").join("bin"))
-                .unwrap_or_else(|_| std::path::PathBuf::from("/usr/local/bin")),
-        ];
+        let preferred_dirs = cli_install_dirs();
         for dir in &preferred_dirs {
             if !dir.exists() && dir.ends_with(".local/bin") {
                 let _ = std::fs::create_dir_all(dir);

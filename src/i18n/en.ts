@@ -1159,6 +1159,8 @@ export const en = {
   "agentHub.cliTitle": "glassproxy CLI Binary",
   "agentHub.cliInPath": "Installed in PATH",
   "agentHub.cliNotInPath": "Not in PATH",
+  "agentHub.cliInstalled": "Installed",
+  "agentHub.cliPathHint": "GlassProxy could not find the command in its PATH. Run glassproxy --version in a new terminal to check, or use the path above.",
   "agentHub.cliInstallBtn": "Install CLI to PATH",
   "agentHub.skillTitle": "Official Agent SKILL (glass-proxy)",
   "agentHub.skillDesc": "Teaches Coding Agents the optimal check → narrow → inspect → verify → clean workflow (bundled v{version}).",

@@ -33,6 +33,18 @@ pub fn is_cli_in_path() -> bool {
     find_cli_in_path().is_some()
 }
 
+/// Ignore directories, dangling links and files without execute permission.
+pub fn is_cli_executable(path: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        path.metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    path.is_file()
+}
+
 /// Return the resolved path of `glassproxy` on `PATH` if present.
 pub fn find_cli_in_path() -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
@@ -42,7 +54,7 @@ pub fn find_cli_in_path() -> Option<PathBuf> {
     let name = "glassproxy";
     std::env::split_paths(&path_var)
         .map(|dir| dir.join(name))
-        .find(|p| p.is_file())
+        .find(|p| is_cli_executable(p))
 }
 
 /// Run read-only environment & mobile diagnostics (CA trust, OS proxy/TUN conflict, ADB devices,
