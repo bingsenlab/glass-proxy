@@ -209,6 +209,9 @@ export const zhCN: Record<TranslationKey, string> = {
 
   // Status bar
   "status.engineStarting": "引擎启动中...",
+  "status.proxyPort": "端口 {port}",
+  "status.lanAllowed": "允许局域网",
+  "status.localOnly": "仅本机",
   "status.showing": "显示 {shown} / 匹配 {matched}（共 {total} 条）",
   "status.latest": "回到最新",
   "status.follow": "自动滚动",

@@ -328,8 +328,8 @@ export function TopToolbar() {
       data-tauri-drag-region
       data-overlay-titlebar={platformInfo.overlayTitlebar}
       onDoubleClick={handleTitlebarDoubleClick}
-      className={`gp-toolbar flex h-11 shrink-0 items-center gap-2 border-b border-border bg-surface/92 pe-3 backdrop-blur-md shadow-[var(--gp-highlight)] select-none ${
-        platformInfo.overlayTitlebar ? "ps-[86px]" : "ps-3"
+      className={`gp-toolbar flex shrink-0 items-center gap-2 border-b border-border bg-surface/92 pe-3 backdrop-blur-md shadow-[var(--gp-highlight)] select-none ${
+        platformInfo.overlayTitlebar ? "h-12 ps-[86px]" : "h-11 ps-3"
       }`}
     >
       <div

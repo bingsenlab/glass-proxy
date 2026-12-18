@@ -210,6 +210,7 @@ interface AppStoreState {
   exportCaBundle: () => Promise<ExportCaBundleResult | null>;
   importCaBundle: () => Promise<ImportCaBundleActionResult>;
   refreshPlatformState: () => Promise<void>;
+  refreshLanInterfaces: () => Promise<void>;
   refreshProxyStatus: (opts?: { notify?: boolean }) => Promise<void>;
   setListenLan: (listenLan: boolean, proxyPort?: number) => Promise<void>;
   setUpstreamProxy: (opts: {
@@ -227,6 +228,7 @@ let inflightBootstrap: Promise<void> | null = null;
 let crashListenerRegistered = false;
 let toastSeq = 1;
 let caStatusSeq = 0;
+let lanInterfacesSeq = 0;
 let appSettingsReadSeq = 0;
 let appSettingsMutationSeq = 0;
 let appSettingsMutationsInFlight = 0;
@@ -840,6 +842,20 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       }
     },
 
+    refreshLanInterfaces: async () => {
+      if (!isTauriRuntime()) return;
+      const seq = ++lanInterfacesSeq;
+      try {
+        const interfaces = await getNetworkInterfaces();
+        if (seq === lanInterfacesSeq) {
+          set({ lanInterfaces: interfaces.filter(({ ip }) => ip && ip !== "0.0.0.0" && !ip.startsWith("127.")) });
+        }
+      } catch {
+        // Don't advertise an address from a previous network after a failed lookup.
+        if (seq === lanInterfacesSeq) set({ lanInterfaces: [] });
+      }
+    },
+
     refreshPlatformState: async () => {
       if (!isTauriRuntime()) return;
       const certSeq = ++caStatusSeq;
@@ -847,12 +863,12 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       const settingsMutSeq = appSettingsMutationSeq;
       const mcpReadSeq = ++mcpLanReadSeq;
       const mcpMutSeq = mcpLanMutationSeq;
-      const [proxyRes, certRes, netRes, settingsRes, mcpRes] = await Promise.allSettled([
+      const [proxyRes, certRes, settingsRes, mcpRes] = await Promise.allSettled([
         getSystemProxyStatus(),
         getCaCertStatus(),
-        getNetworkInterfaces(),
         getAppSettings(),
         ipcGetMcpLanStatus(),
+        get().refreshLanInterfaces(),
       ]);
       set({
         systemProxy: proxyRes.status === "fulfilled" ? proxyRes.value : get().systemProxy,
@@ -860,7 +876,6 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           certRes.status === "fulfilled" && certSeq === caStatusSeq
             ? certRes.value
             : get().caCert,
-        lanInterfaces: netRes.status === "fulfilled" ? netRes.value : get().lanInterfaces,
         appSettings:
           settingsRes.status === "fulfilled" &&
           settingsReadSeq === appSettingsReadSeq &&

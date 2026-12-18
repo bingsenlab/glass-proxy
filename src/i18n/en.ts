@@ -207,6 +207,9 @@ export const en = {
 
   // Status bar
   "status.engineStarting": "Engine starting...",
+  "status.proxyPort": "Port {port}",
+  "status.lanAllowed": "LAN allowed",
+  "status.localOnly": "Local only",
   "status.showing": "Showing {shown} / {matched} (Total {total})",
   "status.latest": "Jump to latest",
   "status.follow": "Follow",
