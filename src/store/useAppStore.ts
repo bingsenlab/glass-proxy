@@ -83,13 +83,15 @@ export type ImportCaBundleActionResult =
   | { ok: true; result: ImportCaBundleResult; trusted: boolean }
   | { ok: false; code?: string; error: string };
 
+type FacetRefresh = "now" | "live" | "recount";
+
 interface AppStoreState {
   booting: boolean;
   bootError: string | null;
   engineCrash: EngineCrashInfo | null;
   connection: EngineConnectionInfo | null;
   api: EngineApiClient | null;
-  refreshFacets: (live?: boolean, recount?: boolean) => void;
+  refreshFacets: (mode?: FacetRefresh) => void;
   reconnectRevision: number;
   liveFtsTick: number;
   wsConnected: boolean;
@@ -302,7 +304,8 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     recount: boolean;
   } | undefined;
 
-  const refreshFacets = (live = false, recount = false) => {
+  const refreshFacets = (mode: FacetRefresh = "now") => {
+    const live = mode !== "now";
     const { api, connection } = get();
     const { viewingSessionId, viewRevision } = useFlowStore.getState();
     if (!api || (live && viewingSessionId !== null)) return;
@@ -312,7 +315,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       queue = { api, sessionId, revision: viewRevision, running: false, pending: false, recount: false };
     }
     const current = queue;
-    current.recount ||= recount;
+    current.recount ||= mode === "recount";
     const valid = () =>
       current === queue && get().api === api && get().connection?.sessionId === sessionId &&
       useFlowStore.getState().viewRevision === viewRevision;
@@ -328,13 +331,12 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       try {
         const facets = await api.getFacets(viewingSessionId);
         if (!valid()) return;
-        const store = useFlowStore.getState();
-        store.setFacets(facets);
+        useFlowStore.getState().setFacets(facets);
 
-        // A row older than the loaded window may already be counted. Reconcile
+        // A row missing from the loaded window may already be counted. Reconcile
         // once traffic settles, without keeping an unbounded membership index.
         if (!current.recount || current.pending || current.timer !== undefined) return;
-        const { filter } = store;
+        const { filter } = useFlowStore.getState();
         if (hasFreeTextQuery(filter.query)) return;
         const { host, clientIp, protocol, statusGroup, query } = filter;
         const filtered = host || clientIp || protocol !== "all" || statusGroup !== "all" || query;
@@ -477,7 +479,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           ...(isReconnect && !sessionChanged ? { reconnectRevision: prev.reconnectRevision + 1 } : {}),
         }));
         if (isReconnect) {
-          refreshFacets(true);
+          refreshFacets("live");
         }
       },
       onDisconnected: () => {
@@ -488,10 +490,8 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         if (activeWsClient !== ws) return;
         const flowStore = useFlowStore.getState();
         if (flowStore.viewingSessionId !== null) return;
-        const outsideWindow = flowStore.totalMatched > flowStore.items.length &&
-          upserts.some((row) => row.seq_id < flowStore.items[0]?.seq_id);
-        flowStore.applyLiveBatch(upserts);
-        refreshFacets(true, outsideWindow);
+        const recount = flowStore.applyLiveBatch(upserts);
+        refreshFacets(recount ? "recount" : "live");
         if (hasFreeTextQuery(flowStore.filter.query)) {
           scheduleLiveFtsSync();
         }

@@ -44,6 +44,7 @@ export type CodeExportLang =
   | "httpie";
 
 export interface FlowsQueryParams {
+  signal?: AbortSignal;
   sessionId?: string | null;
   cursorSeq?: number | null;
   limit?: number;
@@ -212,7 +213,7 @@ export class EngineApiClient {
     }
     if (params.method) qs.set("method", params.method);
     const suffix = qs.toString() ? `?${qs.toString()}` : "";
-    return this.request<FlowsPageResponse>(`/flows${suffix}`);
+    return this.request<FlowsPageResponse>(`/flows${suffix}`, { signal: params.signal });
   }
 
   getFacets(sessionId?: string | null): Promise<FlowFacets> {

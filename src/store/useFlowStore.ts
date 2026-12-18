@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { shallow } from "zustand/vanilla/shallow";
 import type { FlowFilterState, ProtocolFilter, StatusGroupFilter } from "@/types/filter";
 import type { FlowEvent, FlowFacets, FlowSummary } from "@/types/flow";
 import { hasFreeTextQuery, matchesStructuredFilter } from "@/utils/format";
@@ -15,19 +16,29 @@ const MAX_IN_MEMORY_SUMMARIES = 50_000;
 
 // Retain only changes received during an outstanding REST snapshot, so an
 // older page cannot overwrite a WS completion or drop a just-arrived row.
-let duringRead: Map<string, FlowSummary> | undefined;
+let duringRead: ((row: FlowSummary) => void) | undefined;
 
-export function trackLiveUpdates() {
+export function trackLiveUpdates(onOverflow: () => void) {
   const updates = new Map<string, FlowSummary>();
-  duringRead = updates;
-  const stop = () => {
-    if (duringRead === updates) duringRead = undefined;
+  const record = (row: FlowSummary) => {
+    if (updates.size === MAX_IN_MEMORY_SUMMARIES && !updates.has(row.id)) {
+      stop();
+      onOverflow();
+      return;
+    }
+    updates.set(row.id, row);
   };
+  const stop = () => {
+    if (duringRead === record) duringRead = undefined;
+    updates.clear();
+  };
+  duringRead = record;
   return {
     stop,
     finish() {
+      const rows = Array.from(updates.values());
       stop();
-      return Array.from(updates.values());
+      return rows;
     },
   };
 }
@@ -42,19 +53,22 @@ interface FlowStoreState {
   /** When non-null, viewing a read-only archived or imported HAR session instead of live capture. */
   viewingSessionId: string | null;
   filter: FlowFilterState;
-  appliedFilter: FlowFilterState | null;
+  appliedFilter: FlowFilterState;
   autoScroll: boolean;
-  isQueryLoading: boolean;
+  queryStatus: "idle" | "loading" | "error";
 
   /** Live SSE/WS events strictly for the currently selected flow only. */
   liveEventsFlowId: string | null;
   liveEvents: FlowEvent[];
 
   setServerResults: (items: FlowSummary[], totalMatched: number) => void;
-  mergeServerResults: (items: FlowSummary[], totalMatched: number, base?: FlowSummary[]) => void;
+  mergeServerResults: (
+    items: FlowSummary[], totalMatched: number, base?: FlowSummary[], coveredFrom?: number,
+  ) => void;
   setFacets: (facets: FlowFacets) => void;
   setViewingSessionId: (sessionId: string | null) => void;
-  applyLiveBatch: (upserts: FlowSummary[]) => void;
+  /** True if a historical update may have changed membership beyond the loaded rows. */
+  applyLiveBatch: (upserts: FlowSummary[]) => boolean;
   appendLiveEvents: (flowId: string, events: FlowEvent[]) => void;
   mergeLiveEvents: (flowId: string, events: FlowEvent[]) => void;
   clearAll: () => void;
@@ -66,7 +80,26 @@ interface FlowStoreState {
   setQuery: (query: string) => void;
   resetFilters: () => void;
   setAutoScroll: (enabled: boolean) => void;
-  setQueryLoading: (loading: boolean) => void;
+}
+
+const DEFAULT_FILTER: FlowFilterState = {
+  protocol: "all", statusGroup: "all", host: null, clientIp: null, query: "",
+};
+
+function changeFilter(patch: Partial<FlowFilterState>) {
+  return (state: FlowStoreState) => {
+    const filter = { ...state.filter, ...patch };
+    // A repeated selection retries a failed read without resetting a healthy table.
+    if (shallow(state.filter, filter)) return state.queryStatus === "error" ? { filter } : state;
+    // Structured filters apply to WS batches immediately, before the REST
+    // timer runs. Free text stays debounced until the server query starts.
+    if (hasFreeTextQuery(filter.query)) return { filter };
+    return { filter, appliedFilter: filter, items: [], totalMatched: 0, queryStatus: "loading" as const };
+  };
+}
+
+function isFinished(row: FlowSummary) {
+  return row.state === "completed" || row.state === "error" || row.state === "passthrough";
 }
 
 export const useFlowStore = create<FlowStoreState>((set) => ({
@@ -76,42 +109,43 @@ export const useFlowStore = create<FlowStoreState>((set) => ({
   selectedFlowId: null,
   viewRevision: 0,
   viewingSessionId: null,
-  appliedFilter: null,
-  filter: {
-    protocol: "all",
-    statusGroup: "all",
-    host: null,
-    clientIp: null,
-    query: "",
-  },
+  appliedFilter: DEFAULT_FILTER,
+  filter: DEFAULT_FILTER,
   autoScroll: true,
-  isQueryLoading: false,
+  queryStatus: "idle",
   liveEventsFlowId: null,
   liveEvents: [],
 
   setServerResults: (items, totalMatched) => {
     // Server returns newest-first (seq_id DESC); display chronological order (seq_id ASC)
     const chronological = [...items].reverse();
-    set((s) => ({ items: chronological, totalMatched, appliedFilter: s.filter, isQueryLoading: false }));
+    set((s) => ({ items: chronological, totalMatched, appliedFilter: s.filter, queryStatus: "idle" }));
   },
 
-  mergeServerResults: (items, totalMatched, base) =>
+  mergeServerResults: (items, totalMatched, base, coveredFrom) =>
     set((state) => {
-      if (items.length === 0) {
-        return { items: base ?? state.items, totalMatched, isQueryLoading: false };
-      }
       const byId = new Map<string, FlowSummary>();
-      for (const existing of base ?? state.items) {
-        byId.set(existing.id, existing);
-      }
-      for (const incoming of items) {
-        byId.set(incoming.id, incoming);
+      for (const row of items) byId.set(row.id, row);
+      for (const live of base ?? state.items) {
+        const server = byId.get(live.id);
+        if (!server) {
+          // Missing within a fetched range means the row left the filter.
+          if (coveredFrom === undefined || live.seq_id < coveredFrom) byId.set(live.id, live);
+        } else if (!isFinished(server) && (isFinished(live) || live.event_count > server.event_count)) {
+          // WS can finish a response before SQLite commits the corresponding write.
+          byId.set(live.id, live);
+        }
       }
       const merged = Array.from(byId.values()).sort((a, b) => a.seq_id - b.seq_id);
       if (merged.length > MAX_IN_MEMORY_SUMMARIES) {
         merged.splice(0, merged.length - MAX_IN_MEMORY_SUMMARIES);
       }
-      return { items: merged, totalMatched, isQueryLoading: false };
+      return {
+        items: merged,
+        totalMatched: Math.max(totalMatched, merged.length),
+        appliedFilter: state.filter,
+        queryStatus: "idle",
+      };
     }),
 
   setFacets: (facets) => set({ facets }),
@@ -119,6 +153,8 @@ export const useFlowStore = create<FlowStoreState>((set) => ({
   setViewingSessionId: (sessionId) =>
     set((state) => ({
       viewRevision: state.viewRevision + 1,
+      appliedFilter: state.filter,
+      queryStatus: "idle",
       viewingSessionId: sessionId,
       items: [],
       totalMatched: 0,
@@ -129,7 +165,8 @@ export const useFlowStore = create<FlowStoreState>((set) => ({
       autoScroll: sessionId === null,
     })),
 
-  applyLiveBatch: (upserts) =>
+  applyLiveBatch: (upserts) => {
+    let recount = false;
     set((state) => {
       if (state.viewingSessionId !== null) return state;
       if (upserts.length === 0) return state;
@@ -138,7 +175,7 @@ export const useFlowStore = create<FlowStoreState>((set) => ({
       const pending = new Map<string, FlowSummary>();
       for (const item of upserts) {
         pending.set(item.id, item);
-        duringRead?.set(item.id, item);
+        duringRead?.(item);
       }
 
       const ftsActive = hasFreeTextQuery(state.filter.query);
@@ -169,7 +206,12 @@ export const useFlowStore = create<FlowStoreState>((set) => ({
 
       // Only server queries can determine membership for body searches.
       if (!ftsActive) {
+        const incomplete = state.totalMatched > previous.length;
+        const newest = previous.at(-1)?.seq_id;
         for (const summary of pending.values()) {
+          // An unseen ID can be in a gap between previously backfilled rows.
+          // Even a nonmatch may have just left a structured filter.
+          if (incomplete && (newest === undefined || summary.seq_id <= newest)) recount = true;
           if (!matchesStructuredFilter(summary, state.filter)) continue;
           nextItems ??= previous.slice();
           const last = nextItems[nextItems.length - 1];
@@ -191,7 +233,9 @@ export const useFlowStore = create<FlowStoreState>((set) => ({
         items: nextItems,
         totalMatched: ftsActive ? state.totalMatched : Math.max(0, state.totalMatched + deltaMatched),
       };
-    }),
+    });
+    return recount;
+  },
 
   appendLiveEvents: (flowId, events) =>
     set((state) => {
@@ -235,6 +279,8 @@ export const useFlowStore = create<FlowStoreState>((set) => ({
   clearAll: () =>
     set((state) => ({
       viewRevision: state.viewRevision + 1,
+      appliedFilter: state.filter,
+      queryStatus: "idle",
       items: [],
       totalMatched: 0,
       facets: EMPTY_FACETS,
@@ -250,28 +296,12 @@ export const useFlowStore = create<FlowStoreState>((set) => ({
       liveEvents: flowId === state.liveEventsFlowId ? state.liveEvents : [],
     })),
 
-  setProtocolFilter: (protocol) =>
-    set((s) => s.filter.protocol === protocol ? s : { filter: { ...s.filter, protocol } }),
-
-  setStatusGroupFilter: (statusGroup) =>
-    set((s) => s.filter.statusGroup === statusGroup ? s : { filter: { ...s.filter, statusGroup } }),
-
-  setHostFilter: (host) =>
-    set((s) => s.filter.host === host ? s : { filter: { ...s.filter, host } }),
-
-  setClientIpFilter: (clientIp) =>
-    set((s) => s.filter.clientIp === clientIp ? s : { filter: { ...s.filter, clientIp } }),
-
-  setQuery: (query) =>
-    set((s) => s.filter.query === query ? s : { filter: { ...s.filter, query } }),
-
-  resetFilters: () =>
-    set((s) => {
-      const { protocol, statusGroup, host, clientIp, query } = s.filter;
-      if (protocol === "all" && statusGroup === "all" && !host && !clientIp && !query) return s;
-      return { filter: { protocol: "all", statusGroup: "all", host: null, clientIp: null, query: "" } };
-    }),
+  setProtocolFilter: (protocol) => set(changeFilter({ protocol })),
+  setStatusGroupFilter: (statusGroup) => set(changeFilter({ statusGroup })),
+  setHostFilter: (host) => set(changeFilter({ host })),
+  setClientIpFilter: (clientIp) => set(changeFilter({ clientIp })),
+  setQuery: (query) => set(changeFilter({ query })),
+  resetFilters: () => set(changeFilter(DEFAULT_FILTER)),
 
   setAutoScroll: (enabled) => set({ autoScroll: enabled }),
-  setQueryLoading: (loading) => set({ isQueryLoading: loading }),
 }));

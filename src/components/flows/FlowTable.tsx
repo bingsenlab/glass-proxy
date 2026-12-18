@@ -36,6 +36,7 @@ export function FlowTable() {
   const rowHeight = rowHeightForDensity(density);
 
   const items = useFlowStore((s) => s.items);
+  const showEmpty = useFlowStore((s) => !s.items.length && s.queryStatus !== "loading");
   const totalAll = useFlowStore((s) => s.facets.total);
   const selectedFlowId = useFlowStore((s) => s.selectedFlowId);
   const autoScroll = useFlowStore((s) => s.autoScroll);
@@ -251,12 +252,12 @@ export function FlowTable() {
 
   return (
     <div
-      data-empty={items.length === 0}
+      data-empty={showEmpty}
       className="gp-table-container flex h-full w-full flex-col bg-canvas overflow-hidden outline-none"
       tabIndex={0}
       onKeyDown={handleKeyDown}
     >
-      {items.length === 0 ? (
+      {showEmpty ? (
         <div className="flex flex-1 flex-col overflow-auto">
           {/* Header row stays visible and aligned */}
           <div className="gp-flow-grid gp-table-header h-7 shrink-0 items-center border-b border-border bg-surface/95 px-2.5 text-[11px] font-medium text-fg-muted select-none">

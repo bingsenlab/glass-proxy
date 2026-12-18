@@ -11,7 +11,7 @@ const snapshot = (total: number) => ({
   hosts: [{ host: "example.test", count: total }],
   clients: [{ ip: "127.0.0.1", count: total }],
 });
-const refresh = (live = false) => useAppStore.getState().refreshFacets(live);
+const refresh = (live = false) => useAppStore.getState().refreshFacets(live ? "live" : "now");
 beforeEach(() => {
   vi.useFakeTimers();
   useFlowStore.getState().setViewingSessionId(null);
@@ -88,12 +88,12 @@ it("reconciles replayed rows outside the window only after the final snapshot", 
   vi.spyOn(api, "getFacets").mockResolvedValue(snapshot(90));
   const count = vi.spyOn(api, "listFlows").mockResolvedValue({ items: [], total_matched: 23, next_cursor: null });
   useFlowStore.setState({ totalMatched: 91 });
-  useAppStore.getState().refreshFacets(true, true);
+  useAppStore.getState().refreshFacets("recount");
   await vi.runAllTimersAsync();
   expect(useFlowStore.getState().totalMatched).toBe(90);
   expect(count).not.toHaveBeenCalled();
   useFlowStore.getState().setHostFilter("example.test");
-  useAppStore.getState().refreshFacets(true, true);
+  useAppStore.getState().refreshFacets("recount");
   await vi.runAllTimersAsync();
   expect(count).toHaveBeenCalledWith(expect.objectContaining({ limit: 1, host: "example.test" }));
   expect(useFlowStore.getState().totalMatched).toBe(23);

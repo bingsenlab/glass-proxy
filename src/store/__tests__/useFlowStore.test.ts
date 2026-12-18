@@ -94,3 +94,17 @@ describe("live batch reduction", () => {
     expect(useFlowStore.getState().items[0].seq_id).toBe(22);
   });
 });
+
+it("requests a recount for unseen historical rows even inside a gap", () => {
+  const store = useFlowStore.getState();
+  store.setViewingSessionId(null);
+  store.resetFilters();
+  store.setHostFilter("api.example.com");
+  store.setServerResults([makeFlow(1000), makeFlow(501)], 1000);
+  expect(store.applyLiveBatch([makeFlow(100)])).toBe(true);
+  useFlowStore.setState({ totalMatched: 1000 });
+  expect(store.applyLiveBatch([makeFlow(200)])).toBe(true);
+  expect(store.applyLiveBatch([makeFlow(200)])).toBe(false);
+  expect(store.applyLiveBatch([makeFlow(1001)])).toBe(false);
+  expect(store.applyLiveBatch([makeFlow(300, "300", "other.test")])).toBe(true);
+});
