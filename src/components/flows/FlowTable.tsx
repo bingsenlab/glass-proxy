@@ -9,7 +9,7 @@ import {
   ShieldCheck,
   Smartphone,
 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui";
 import { useT } from "@/i18n";
 import type { CodeExportLang } from "@/services/engineApi";
@@ -36,6 +36,7 @@ export function FlowTable() {
   const rowHeight = rowHeightForDensity(density);
 
   const items = useFlowStore((s) => s.items);
+  const showEmpty = useFlowStore((s) => !s.items.length && s.queryStatus !== "loading");
   const totalAll = useFlowStore((s) => s.facets.total);
   const selectedFlowId = useFlowStore((s) => s.selectedFlowId);
   const autoScroll = useFlowStore((s) => s.autoScroll);
@@ -84,26 +85,88 @@ export function FlowTable() {
     scrollPaddingStart: HEADER_HEIGHT,
   });
 
-  useEffect(() => {
+  const archive = useFlowStore((s) => s.viewingSessionId !== null);
+  const viewRevision = useFlowStore((s) => s.viewRevision);
+  const filter = useFlowStore((s) => s.appliedFilter);
+  const anchor = useRef<{ index: number; id: string; seq: number; offset: number; height: number } | null>(null);
+  const pausedByScroll = useRef(false);
+  const lastId = items.at(-1)?.id;
+
+  // The sticky header occupies the same space in the viewport and in the
+  // document, so scrollTop is relative to the first unobscured row.
+  const rememberPosition = useCallback((top: number) => {
+    const index = Math.floor(Math.max(0, top) / rowHeight);
+    const row = items[index];
+    anchor.current = row
+      ? { index, id: row.id, seq: row.seq_id, height: rowHeight, offset: Math.max(0, top) % rowHeight }
+      : null;
+  }, [items, rowHeight]);
+
+  useLayoutEffect(() => {
+    anchor.current = null;
+    if (parentRef.current && !autoScroll) parentRef.current.scrollTop = 0;
+  }, [viewRevision, filter]);
+
+  useLayoutEffect(() => {
     rowVirtualizer.measure();
   }, [rowHeight, rowVirtualizer]);
 
-  useEffect(() => {
-    if (autoScroll && items.length > 0) {
+  useLayoutEffect(() => {
+    if (autoScroll && !archive && lastId) {
+      pausedByScroll.current = false;
+      anchor.current = null;
       rowVirtualizer.scrollToIndex(items.length - 1, { align: "end" });
     }
-  }, [items.length, autoScroll, rowVirtualizer]);
+  }, [lastId, items.length, autoScroll, archive, rowHeight, rowVirtualizer]);
 
-  const handleScroll = useCallback(() => {
+  useLayoutEffect(() => {
     const el = parentRef.current;
-    if (!el) return;
-    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    if (distanceFromBottom > 60 && autoScroll) {
-      setAutoScroll(false);
-    } else if (distanceFromBottom < 12 && !autoScroll) {
-      setAutoScroll(true);
+    if (autoScroll || archive || !el) {
+      anchor.current = null;
+      return;
     }
-  }, [autoScroll, setAutoScroll]);
+    const saved = anchor.current;
+    if (saved) {
+      let index = saved.index;
+      if (items[index]?.id === saved.id && saved.height === rowHeight) return;
+      if (items[index]?.id !== saved.id) {
+        let low = 0;
+        let high = items.length;
+        while (low < high) {
+          const mid = Math.floor((low + high) / 2);
+          if (items[mid].seq_id < saved.seq) low = mid + 1;
+          else high = mid;
+        }
+        index = Math.min(low, items.length - 1);
+      }
+      const offset = items[index]?.id === saved.id ? Math.min(saved.offset, rowHeight - 1) : 0;
+      const top = index * rowHeight + offset;
+      // Reading scrollTop after replacing virtual rows forces synchronous
+      // layout. If only the anchor identity changed, no scroll is needed.
+      if (top === saved.index * saved.height + saved.offset) {
+        rememberPosition(top);
+        return;
+      }
+      el.scrollTop = top;
+    }
+    rememberPosition(el.scrollTop);
+  }, [archive, autoScroll, items, rowHeight, rememberPosition, filter, viewRevision]);
+
+  const handleScroll = () => {
+    const el = parentRef.current;
+    if (!el || archive) return;
+    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (autoScroll && distance > 60) {
+      pausedByScroll.current = true;
+      rememberPosition(el.scrollTop);
+      setAutoScroll(false);
+    } else if (!autoScroll) {
+      const saved = anchor.current;
+      if (saved && saved.index * rowHeight + saved.offset === el.scrollTop) return;
+      rememberPosition(el.scrollTop);
+      if (pausedByScroll.current && distance <= 12) setAutoScroll(true);
+    }
+  };
 
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent) => {
@@ -189,12 +252,12 @@ export function FlowTable() {
 
   return (
     <div
-      data-empty={items.length === 0}
+      data-empty={showEmpty}
       className="gp-table-container flex h-full w-full flex-col bg-canvas overflow-hidden outline-none"
       tabIndex={0}
       onKeyDown={handleKeyDown}
     >
-      {items.length === 0 ? (
+      {showEmpty ? (
         <div className="flex flex-1 flex-col overflow-auto">
           {/* Header row stays visible and aligned */}
           <div className="gp-flow-grid gp-table-header h-7 shrink-0 items-center border-b border-border bg-surface/95 px-2.5 text-[11px] font-medium text-fg-muted select-none">
@@ -301,7 +364,7 @@ export function FlowTable() {
                           : t("table.stepCaptureIdleDesc")}
                       </p>
                     </div>
-                    <div className="flex flex-wrap items-center gap-2 border-t border-border-subtle pt-3">
+                    <div className="flex flex-col items-start gap-2 border-t border-border-subtle pt-3">
                       {!systemProxy?.enabled && (
                         <Button
                           variant="primary"
@@ -343,7 +406,7 @@ export function FlowTable() {
         <div
           ref={parentRef}
           onScroll={handleScroll}
-          className="relative flex-1 overflow-auto"
+          className="relative flex-1 overflow-auto [overflow-anchor:none]"
         >
           <div className="flex min-h-full w-full flex-col">
             <div className="gp-flow-grid gp-table-header sticky top-0 z-10 h-7 shrink-0 items-center border-b border-border bg-surface/95 px-2.5 text-[11px] font-medium text-fg-muted select-none backdrop-blur-xs">

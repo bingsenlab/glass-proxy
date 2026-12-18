@@ -16,7 +16,7 @@ export function SearchBar() {
   const { t } = useT();
   const query = useFlowStore((s) => s.filter.query);
   const setQuery = useFlowStore((s) => s.setQuery);
-  const isLoading = useFlowStore((s) => s.isQueryLoading);
+  const isLoading = useFlowStore((s) => s.queryStatus === "loading");
   const inputRef = useRef<HTMLInputElement>(null);
 
   const insertPrefix = (token: string, close: () => void) => {

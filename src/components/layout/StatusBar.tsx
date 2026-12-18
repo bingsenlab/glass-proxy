@@ -1,4 +1,5 @@
 import { ArrowDownToLine, ArrowUpCircle, Circle } from "lucide-react";
+import { useEffect } from "react";
 import { formatLocalizedNumber, useT } from "@/i18n";
 import { useAppStore } from "@/store/useAppStore";
 import { useFlowStore } from "@/store/useFlowStore";
@@ -9,6 +10,9 @@ import { useUpdaterStore } from "@/store/useUpdaterStore";
 export function StatusBar() {
   const { t, locale } = useT();
   const connection = useAppStore((s) => s.connection);
+  const lanIp = useAppStore((s) =>
+    (s.lanInterfaces.find((iface) => iface.isPrimary) ?? s.lanInterfaces[0])?.ip,
+  );
   const wsConnected = useAppStore((s) => s.wsConnected);
   const localCapture = useAppStore((s) => s.localCapture);
   const localCaptureFilter = useAppStore((s) => s.localCaptureFilter);
@@ -18,12 +22,25 @@ export function StatusBar() {
   const itemsCount = useFlowStore((s) => s.items.length);
   const totalMatched = useFlowStore((s) => s.totalMatched);
   const totalAll = useFlowStore((s) => s.facets.total);
+  const live = useFlowStore((s) => s.viewingSessionId === null);
   const autoScroll = useFlowStore((s) => s.autoScroll);
   const setAutoScroll = useFlowStore((s) => s.setAutoScroll);
   const setUpdateModalOpen = useLayoutStore((s) => s.setUpdateModalOpen);
   const skippedUpdateVersion = usePreferencesStore((s) => s.skippedUpdateVersion);
   const currentVersion = useUpdaterStore((s) => s.currentVersion);
   const updateInfo = useUpdaterStore((s) => s.updateInfo);
+
+  useEffect(() => {
+    const refresh = () => void useAppStore.getState().refreshLanInterfaces();
+    window.addEventListener("focus", refresh);
+    window.addEventListener("online", refresh);
+    window.addEventListener("offline", refresh);
+    return () => {
+      window.removeEventListener("focus", refresh);
+      window.removeEventListener("online", refresh);
+      window.removeEventListener("offline", refresh);
+    };
+  }, []);
 
   const showUpdateBadge = Boolean(
     updateInfo?.available &&
@@ -39,11 +56,26 @@ export function StatusBar() {
             aria-hidden="true"
             className={`h-2 w-2 fill-current ${wsConnected ? "text-success" : "text-warning"}`}
           />
-          <span className="text-fg-secondary">
-            {connection
-              ? `${connection.proxyHost}:${connection.proxyPort}`
-              : t("status.engineStarting")}
-          </span>
+          {connection ? (
+            <>
+              <span className="text-fg-secondary" title={lanIp ? undefined : t("mobile.noLan")}>
+                {lanIp
+                  ? `${lanIp}:${connection.proxyPort}`
+                  : t("status.proxyPort", { port: connection.proxyPort })}
+              </span>
+              <span
+                className={`gp-statusbar-pill rounded-[var(--gp-radius-control)] border px-1.5 py-0.5 text-[10px] font-medium ${
+                  connection.listenLan
+                    ? "border-success/35 bg-success-soft text-success"
+                    : "border-border bg-surface-subtle text-fg-muted"
+                }`}
+              >
+                {t(connection.listenLan ? "status.lanAllowed" : "status.localOnly")}
+              </span>
+            </>
+          ) : (
+            <span className="text-fg-secondary">{t("status.engineStarting")}</span>
+          )}
         </span>
         {connection?.upstreamProxy && (
           <span className="truncate text-cyan">→ {connection.upstreamProxy}</span>
@@ -100,16 +132,18 @@ export function StatusBar() {
             total: formatLocalizedNumber(totalAll, locale),
           })}
         </span>
-        <button
-          type="button"
-          aria-pressed={autoScroll}
-          onClick={() => setAutoScroll(!autoScroll)}
-          title={t("status.followTip")}
-          className="gp-statusbar-pill flex cursor-pointer items-center gap-1 rounded-[var(--gp-radius-control)] border border-transparent px-1.5 py-0.5 text-[10px] transition-colors bg-surface-subtle text-fg-muted hover:text-fg aria-pressed:border-border aria-pressed:bg-accent-soft aria-pressed:text-fg"
-        >
-          <ArrowDownToLine className="h-3 w-3" aria-hidden="true" />
-          <span>{t("status.follow")}</span>
-        </button>
+        {live && (
+          <button
+            type="button"
+            aria-pressed={autoScroll}
+            onClick={() => setAutoScroll(!autoScroll)}
+            title={t(autoScroll ? "status.followTip" : "status.latest")}
+            className="gp-statusbar-pill flex cursor-pointer items-center gap-1 rounded-[var(--gp-radius-control)] border border-transparent px-1.5 py-0.5 text-[10px] transition-colors bg-surface-subtle text-fg-muted hover:text-fg aria-pressed:border-border aria-pressed:bg-accent-soft aria-pressed:text-fg"
+          >
+            <ArrowDownToLine className="h-3 w-3" aria-hidden="true" />
+            <span>{t(autoScroll ? "status.follow" : "status.latest")}</span>
+          </button>
+        )}
       </div>
     </footer>
   );

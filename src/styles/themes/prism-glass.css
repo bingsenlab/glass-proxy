@@ -466,8 +466,7 @@
   background-image: var(--pg-backdrop-active);
 }
 
-/* macOS traffic lights sit at x=14..68, y=16..28: let them breathe on the open ambient backdrop
-   while the floating frosted glass toolbar starts right beside them at x=84, vertically aligned */
+/* Center the 38px floating toolbar on the native controls at y=24pt. */
 :root[data-theme="prism-glass"] .gp-shell[data-overlay-titlebar="true"] {
   padding-top: 5px;
 }

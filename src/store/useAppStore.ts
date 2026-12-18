@@ -83,13 +83,15 @@ export type ImportCaBundleActionResult =
   | { ok: true; result: ImportCaBundleResult; trusted: boolean }
   | { ok: false; code?: string; error: string };
 
+type FacetRefresh = "now" | "live" | "recount";
+
 interface AppStoreState {
   booting: boolean;
   bootError: string | null;
   engineCrash: EngineCrashInfo | null;
   connection: EngineConnectionInfo | null;
   api: EngineApiClient | null;
-  sessionRevision: number;
+  refreshFacets: (mode?: FacetRefresh) => void;
   reconnectRevision: number;
   liveFtsTick: number;
   wsConnected: boolean;
@@ -208,6 +210,7 @@ interface AppStoreState {
   exportCaBundle: () => Promise<ExportCaBundleResult | null>;
   importCaBundle: () => Promise<ImportCaBundleActionResult>;
   refreshPlatformState: () => Promise<void>;
+  refreshLanInterfaces: () => Promise<void>;
   refreshProxyStatus: (opts?: { notify?: boolean }) => Promise<void>;
   setListenLan: (listenLan: boolean, proxyPort?: number) => Promise<void>;
   setUpstreamProxy: (opts: {
@@ -220,12 +223,12 @@ interface AppStoreState {
 }
 
 let activeWsClient: EngineWsClient | null = null;
-let facetsRefreshTimer: number | null = null;
 let liveFtsTimer: number | null = null;
 let inflightBootstrap: Promise<void> | null = null;
 let crashListenerRegistered = false;
 let toastSeq = 1;
 let caStatusSeq = 0;
+let lanInterfacesSeq = 0;
 let appSettingsReadSeq = 0;
 let appSettingsMutationSeq = 0;
 let appSettingsMutationsInFlight = 0;
@@ -291,26 +294,76 @@ function extractErrorCode(err: unknown): string | undefined {
 }
 
 export const useAppStore = create<AppStoreState>((set, get) => {
-  const scheduleFacetsSync = (api: EngineApiClient) => {
-    if (facetsRefreshTimer !== null) return;
-    facetsRefreshTimer = window.setTimeout(async () => {
-      facetsRefreshTimer = null;
-      if (get().api !== api) return;
-      if (useFlowStore.getState().viewingSessionId !== null) return;
-      const reqSessionId = get().connection?.sessionId ?? null;
+  // One queue per view. A previous generation can finish, but cannot publish
+  // or release the new queue, even after live → archive → live.
+  let queue: {
+    api: EngineApiClient;
+    sessionId: string | undefined;
+    revision: number;
+    timer?: number;
+    running: boolean;
+    pending: boolean;
+    recount: boolean;
+  } | undefined;
+
+  const refreshFacets = (mode: FacetRefresh = "now") => {
+    const live = mode !== "now";
+    const { api, connection } = get();
+    const { viewingSessionId, viewRevision } = useFlowStore.getState();
+    if (!api || (live && viewingSessionId !== null)) return;
+    const sessionId = connection?.sessionId;
+    if (queue?.api !== api || queue.sessionId !== sessionId || queue.revision !== viewRevision) {
+      window.clearTimeout(queue?.timer);
+      queue = { api, sessionId, revision: viewRevision, running: false, pending: false, recount: false };
+    }
+    const current = queue;
+    current.recount ||= mode === "recount";
+    const valid = () =>
+      current === queue && get().api === api && get().connection?.sessionId === sessionId &&
+      useFlowStore.getState().viewRevision === viewRevision;
+
+    const run = async () => {
+      current.timer = undefined;
+      if (!valid()) return;
+      if (current.running) {
+        current.pending = true;
+        return;
+      }
+      current.running = true;
       try {
-        const facets = await api.getFacets();
-        if (
-          get().api === api &&
-          useFlowStore.getState().viewingSessionId === null &&
-          (get().connection?.sessionId ?? null) === reqSessionId
-        ) {
-          useFlowStore.getState().setFacets(facets);
+        const facets = await api.getFacets(viewingSessionId);
+        if (!valid()) return;
+        useFlowStore.getState().setFacets(facets);
+
+        // A row missing from the loaded window may already be counted. Reconcile
+        // once traffic settles, without keeping an unbounded membership index.
+        if (!current.recount || current.pending || current.timer !== undefined) return;
+        const { filter } = useFlowStore.getState();
+        if (hasFreeTextQuery(filter.query)) return;
+        const { host, clientIp, protocol, statusGroup, query } = filter;
+        const filtered = host || clientIp || protocol !== "all" || statusGroup !== "all" || query;
+        const totalMatched = filtered
+          ? (await api.listFlows({ host, clientIp, protocol, statusGroup, q: query, limit: 1 })).total_matched
+          : facets.total;
+        const latest = useFlowStore.getState();
+        if (valid() && latest.filter === filter && !current.pending && current.timer === undefined) {
+          current.recount = false;
+          if (totalMatched >= latest.items.length) useFlowStore.setState({ totalMatched });
         }
       } catch {
-        // Ignore transient refresh failure
+        // Keep the last snapshot until the next trigger.
+      } finally {
+        current.running = false;
+        if (valid() && current.pending) {
+          current.pending = false;
+          void run();
+        }
       }
-    }, 350);
+    };
+
+    if (current.pending || current.timer !== undefined) return;
+    if (live || current.running) current.timer = window.setTimeout(run, 350);
+    else void run();
   };
 
   const scheduleLiveFtsSync = () => {
@@ -336,8 +389,16 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     resetSessionLocalState();
     set((prev) => ({
       connection: prev.connection ? { ...prev.connection, sessionId: newSessionId } : prev.connection,
-      sessionRevision: prev.sessionRevision + 1,
     }));
+  };
+
+  // HTTP may complete after a WS confirmation or an engine replacement.
+  const finishSessionChange = (api: EngineApiClient, previous: string | undefined, next: string) => {
+    const current = get().connection?.sessionId;
+    if (get().api !== api || (current !== previous && current !== next)) return false;
+    if (useFlowStore.getState().viewingSessionId !== null) get().openSession(null);
+    applySessionCleared(api, next);
+    return true;
   };
 
   const attachEngineConnection = async (conn: EngineConnectionInfo) => {
@@ -417,14 +478,10 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           ...(decryptHooks ? { decryptHooks } : {}),
           ...(hostMapping ? { hostMapping } : {}),
           ...(networkProfile ? { networkProfile } : {}),
-          ...(sessionChanged
-            ? { sessionRevision: prev.sessionRevision + 1 }
-            : isReconnect
-              ? { reconnectRevision: prev.reconnectRevision + 1 }
-              : {}),
+          ...(isReconnect && !sessionChanged ? { reconnectRevision: prev.reconnectRevision + 1 } : {}),
         }));
         if (isReconnect) {
-          scheduleFacetsSync(api);
+          refreshFacets("live");
         }
       },
       onDisconnected: () => {
@@ -435,8 +492,8 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         if (activeWsClient !== ws) return;
         const flowStore = useFlowStore.getState();
         if (flowStore.viewingSessionId !== null) return;
-        flowStore.applyLiveBatch(upserts);
-        scheduleFacetsSync(api);
+        const recount = flowStore.applyLiveBatch(upserts);
+        refreshFacets(recount ? "recount" : "live");
         if (hasFreeTextQuery(flowStore.filter.query)) {
           scheduleLiveFtsSync();
         }
@@ -570,10 +627,8 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     activeWsClient = ws;
     ws.connect();
 
-    // Load initial flows, facets, SSL rules, sessions, and Phase 3/4 configs
+    // useSearchQuerySync owns the initial list and sidebar, including reattachment.
     const [
-      page,
-      facets,
       sslRules,
       rewriteRules,
       breakpointsResp,
@@ -584,8 +639,6 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       networkProfile,
       activityResp,
     ] = await Promise.all([
-      api.listFlows({ limit: 500 }),
-      api.getFacets(),
       api.getSslRules(),
       api.getRewriteRules(),
       api.getBreakpoints(),
@@ -597,10 +650,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       api.getAgentActivity(100).catch(() => ({ items: [] as AgentActivityEntry[] })),
     ]);
     if (get().api !== api) return;
-    useFlowStore.getState().setViewingSessionId(null);
-    useFlowStore.getState().setServerResults(page.items, page.total_matched);
-    useFlowStore.getState().setFacets(facets);
-    set((prev) => ({
+    set({
       sslRules,
       rewriteRules,
       breakpoints: {
@@ -616,8 +666,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       sessions: sessionsResp.sessions,
       storageStats: sessionsResp.storage,
       agentActivity: activityResp.items,
-      sessionRevision: prev.sessionRevision + 1,
-    }));
+    });
   };
 
   return {
@@ -626,7 +675,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     engineCrash: null,
     connection: null,
     api: null,
-    sessionRevision: 0,
+    refreshFacets,
     reconnectRevision: 0,
     liveFtsTick: 0,
     wsConnected: false,
@@ -793,6 +842,20 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       }
     },
 
+    refreshLanInterfaces: async () => {
+      if (!isTauriRuntime()) return;
+      const seq = ++lanInterfacesSeq;
+      try {
+        const interfaces = await getNetworkInterfaces();
+        if (seq === lanInterfacesSeq) {
+          set({ lanInterfaces: interfaces.filter(({ ip }) => ip && ip !== "0.0.0.0" && !ip.startsWith("127.")) });
+        }
+      } catch {
+        // Don't advertise an address from a previous network after a failed lookup.
+        if (seq === lanInterfacesSeq) set({ lanInterfaces: [] });
+      }
+    },
+
     refreshPlatformState: async () => {
       if (!isTauriRuntime()) return;
       const certSeq = ++caStatusSeq;
@@ -800,12 +863,12 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       const settingsMutSeq = appSettingsMutationSeq;
       const mcpReadSeq = ++mcpLanReadSeq;
       const mcpMutSeq = mcpLanMutationSeq;
-      const [proxyRes, certRes, netRes, settingsRes, mcpRes] = await Promise.allSettled([
+      const [proxyRes, certRes, settingsRes, mcpRes] = await Promise.allSettled([
         getSystemProxyStatus(),
         getCaCertStatus(),
-        getNetworkInterfaces(),
         getAppSettings(),
         ipcGetMcpLanStatus(),
+        get().refreshLanInterfaces(),
       ]);
       set({
         systemProxy: proxyRes.status === "fulfilled" ? proxyRes.value : get().systemProxy,
@@ -813,7 +876,6 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           certRes.status === "fulfilled" && certSeq === caStatusSeq
             ? certRes.value
             : get().caCert,
-        lanInterfaces: netRes.status === "fulfilled" ? netRes.value : get().lanInterfaces,
         appSettings:
           settingsRes.status === "fulfilled" &&
           settingsReadSeq === appSettingsReadSeq &&
@@ -1778,12 +1840,11 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     },
 
     clearSession: async () => {
-      const { api } = get();
+      const { api, connection } = get();
       if (!api) return;
       try {
         const res = await api.clearSession();
-        useFlowStore.getState().setViewingSessionId(null);
-        applySessionCleared(api, res.session_id);
+        if (!finishSessionChange(api, connection?.sessionId, res.session_id)) return;
         void get().refreshSessions();
       } catch (err) {
         get().showToast("error", extractErrorMessage(err));
@@ -1795,6 +1856,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       if (!api) return;
       try {
         const res = await api.listSessions();
+        if (get().api !== api) return;
         set({ sessions: res.sessions, storageStats: res.storage });
       } catch {
         // Ignore transient refresh failure
@@ -1802,20 +1864,19 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     },
 
     createNewSession: async (name) => {
-      const { api, busySessions } = get();
+      const { api, busySessions, connection } = get();
       if (!api || busySessions) return false;
       set({ busySessions: true });
       try {
         const res = await api.createSession(name);
-        useFlowStore.getState().setViewingSessionId(null);
-        applySessionCleared(api, res.active_session_id);
+        if (!finishSessionChange(api, connection?.sessionId, res.active_session_id)) return false;
         await get().refreshSessions();
-        set({ busySessions: false });
         return true;
       } catch (err) {
-        set({ busySessions: false });
         get().showToast("error", extractErrorMessage(err));
         return false;
+      } finally {
+        set({ busySessions: false });
       }
     },
 
@@ -1851,7 +1912,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       try {
         await api.deleteSession(sessionId);
         if (useFlowStore.getState().viewingSessionId === sessionId) {
-          useFlowStore.getState().setViewingSessionId(null);
+          get().openSession(null);
         }
         await get().refreshSessions();
         return true;
@@ -1864,6 +1925,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     openSession: (sessionId) => {
       const activeId = get().connection?.sessionId ?? null;
       const target = sessionId && sessionId !== activeId ? sessionId : null;
+      if (target === useFlowStore.getState().viewingSessionId) return;
       clearDetailCache();
       useFlowStore.getState().setViewingSessionId(target);
       useLayoutStore.getState().setDiffBaseFlowId(null);

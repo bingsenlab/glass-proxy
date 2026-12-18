@@ -1,5 +1,4 @@
 import { invoke } from "@tauri-apps/api/core";
-import { getCurrentWindow } from "@tauri-apps/api/window";
 import type {
   AdbCertPushResult,
   AdbDeviceList,
@@ -268,11 +267,6 @@ export async function syncTrayState(args: SyncTrayStateArgs): Promise<void> {
   } catch {
     // Tray may be unavailable on minimal Linux environments
   }
-}
-
-export async function toggleWindowMaximize(): Promise<void> {
-  if (!isTauriRuntime()) return;
-  await getCurrentWindow().toggleMaximize();
 }
 
 export async function getAppVersion(): Promise<AppVersionInfo> {
