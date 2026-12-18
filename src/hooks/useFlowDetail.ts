@@ -32,6 +32,7 @@ export function useSelectedFlowDetail(): {
   error: string | null;
 } {
   const api = useAppStore((s) => s.api);
+  const reconnectRevision = useAppStore((s) => s.reconnectRevision);
   const selectedFlowId = useFlowStore((s) => s.selectedFlowId);
   const selectedSummary = useFlowStore((s) =>
     s.selectedFlowId ? s.items.find((i) => i.id === s.selectedFlowId) ?? null : null,
@@ -123,7 +124,7 @@ export function useSelectedFlowDetail(): {
     return () => {
       cancelled = true;
     };
-  }, [api, selectedFlowId, revisionKey, mergeLiveEvents]);
+  }, [api, selectedFlowId, revisionKey, reconnectRevision, mergeLiveEvents]);
 
   const safeDetail = detail && detail.id === selectedFlowId ? detail : null;
   return { detail: safeDetail, loading, error };

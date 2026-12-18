@@ -397,11 +397,12 @@ export function FlowInspector() {
           )}
 
           {mainTab === "sse" && (
-            <SseStreamTab events={liveEvents} isStreaming={detail.state === "streaming"} />
+            <SseStreamTab key={detail.id} events={liveEvents} isStreaming={detail.state === "streaming"} />
           )}
 
           {mainTab === "ws" && (
             <WsMessagesTab
+              key={detail.id}
               flowId={detail.id}
               events={liveEvents}
               isStreaming={detail.state === "streaming"}
