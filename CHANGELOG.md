@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-18
+
+### Added
+- **Jump to latest** returns you to incoming requests and resumes automatic scrolling. When you scroll up, the table keeps your reading position as new requests arrive, even as older rows leave the 50,000-row window.
+- **Flow Diff** lets you search loaded requests by request number (for example, `#42`), method, host or path. Browse 50 results per page, move with the arrow keys and press Enter to select.
+
+### Changed
+- **Live capture** processes incoming requests in batches with fewer table scans and unnecessary redraws. Sidebar counts refresh without overlapping queries.
+- **The status bar** shows the LAN IPv4 address when available, the proxy port and a separate **Local only** or **LAN allowed** indicator. Displaying a LAN address does not enable LAN access.
+
+### Fixed
+- Limited memory growth while a flow query stalls during heavy traffic. Improved how filtered results and WebSocket and SSE events catch up after a reconnect.
+- Aligned macOS window controls with the toolbar and extended the drag area to the gaps between controls. The capture setup buttons now stack vertically in both English and Simplified Chinese.
+- The Agent hub recognizes an installed CLI even when the desktop app cannot find it on its own PATH. It shows the installation path and explains how to check the command in a new terminal.
+
 ## [0.4.1] - 2026-12-15
 
 ### Changed
