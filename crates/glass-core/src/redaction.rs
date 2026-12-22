@@ -40,6 +40,7 @@ const SENSITIVE_QUERY_KEYS_COMPACT: &[&str] = &[
     "signature",
     "session",
     "sessionid",
+    "sessiontoken",
     "auth",
     "credential",
 ];
@@ -319,7 +320,7 @@ pub fn redact_path(raw: &str) -> String {
 
 pub fn redact_json_value(val: &Value, depth: usize) -> Value {
     if depth > 32 {
-        return val.clone();
+        return Value::String("[REDACTED_MAX_DEPTH]".into());
     }
     match val {
         Value::Object(map) => {
@@ -333,6 +334,14 @@ pub fn redact_json_value(val: &Value, depth: usize) -> Value {
                         }
                         Value::Number(n) => {
                             out.insert(k.clone(), Value::String(placeholder(&n.to_string())));
+                            continue;
+                        }
+                        Value::Array(arr) if !arr.is_empty() => {
+                            out.insert(k.clone(), Value::String(placeholder(&v.to_string())));
+                            continue;
+                        }
+                        Value::Object(obj) if !obj.is_empty() => {
+                            out.insert(k.clone(), Value::String(placeholder(&v.to_string())));
                             continue;
                         }
                         _ => {}
@@ -388,7 +397,15 @@ fn redact_json_text_fallback(text: &str) -> String {
         while k < len && matches!(bytes[k], b' ' | b'\t' | b'\r' | b'\n') {
             k += 1;
         }
-        if k >= len || bytes[k] != b':' || !is_sensitive_json_key(key_inner) {
+        let key_is_sensitive = if key_inner.contains('\\') {
+            match serde_json::from_str::<String>(&text[key_start..=j]) {
+                Ok(unescaped) => is_sensitive_json_key(&unescaped),
+                Err(_) => true,
+            }
+        } else {
+            is_sensitive_json_key(key_inner)
+        };
+        if k >= len || bytes[k] != b':' || !key_is_sensitive {
             out.push_str(&text[key_start..=j]);
             i = j + 1;
             continue;
@@ -444,6 +461,44 @@ fn redact_json_text_fallback(text: &str) -> String {
             out.push('"');
             out.push_str(&placeholder(num_str));
             out.push('"');
+            i = v_end;
+            continue;
+        } else if bytes[v_start] == b'[' || bytes[v_start] == b'{' {
+            let mut v_end = v_start + 1;
+            let mut depth = 1usize;
+            let mut in_str = false;
+            let mut v_esc = false;
+            while v_end < len && depth > 0 {
+                let b = bytes[v_end];
+                if in_str {
+                    if v_esc {
+                        v_esc = false;
+                    } else if b == b'\\' {
+                        v_esc = true;
+                    } else if b == b'"' {
+                        in_str = false;
+                    }
+                } else if b == b'"' {
+                    in_str = true;
+                } else if b == b'[' || b == b'{' {
+                    depth += 1;
+                } else if b == b']' || b == b'}' {
+                    depth -= 1;
+                }
+                v_end += 1;
+            }
+            let raw_compound = &text[v_start..v_end];
+            let inner_empty = depth == 0 && raw_compound[1..raw_compound.len() - 1].trim().is_empty();
+            out.push_str(&text[key_start..v_start]);
+            if inner_empty {
+                out.push_str(raw_compound);
+            } else {
+                out.push('"');
+                out.push_str(&placeholder(raw_compound));
+                if depth == 0 {
+                    out.push('"');
+                }
+            }
             i = v_end;
             continue;
         }
@@ -701,6 +756,20 @@ pub fn redact_body_text(text: &str, content_type: Option<&str>) -> String {
     text.to_string()
 }
 
+/// Strictly parse and redact a decoded binary payload ONLY when it is complete structured JSON.
+pub fn redact_decoded_binary_json(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || (!trimmed.starts_with('{') && !trimmed.starts_with('[')) {
+        return None;
+    }
+    let parsed: Value = serde_json::from_str(trimmed).ok()?;
+    if !matches!(parsed, Value::Object(_) | Value::Array(_)) {
+        return None;
+    }
+    let redacted = redact_json_value(&parsed, 0);
+    serde_json::to_string_pretty(&redacted).ok()
+}
+
 pub fn build_json_outline(raw: &[u8], content_type: Option<&str>, redact: bool) -> Option<Value> {
     if raw.is_empty() {
         return None;
@@ -852,6 +921,32 @@ mod tests {
             Some("application/json"),
         );
         assert!(!trunc_escaped.contains("secret_line_1"));
+
+        // F-01 parity: Sensitive JSON keys holding arrays or objects must be fully redacted,
+        // and session_token query parameter must be redacted.
+        let compound = redact_body_text(
+            r#"{"token":["arr-secret-1"],"api_key":{"_base64":"ZGVtbw==","_len":4},"ok":"visible"}"#,
+            Some("application/json"),
+        );
+        assert!(!compound.contains("arr-secret-1"));
+        assert!(!compound.contains("ZGVtbw=="));
+        assert!(compound.contains("visible"));
+
+        let q = redact_url("https://api.example.com/v1?session_token=sess_secret_9&page=1");
+        assert!(!q.contains("sess_secret_9"));
+        assert!(q.contains("page=1"));
+
+        // F-01b parity: Truncated JSON fallback must redact sensitive arrays & nested objects
+        let trunc_compound = redact_body_text(
+            r#"{"token":["trunc-arr-sec"],"api_key":{"_base64":"ZGVtbw=="},"ok":"keep","pad":"unterminated"#,
+            Some("application/json"),
+        );
+        assert!(!trunc_compound.contains("trunc-arr-sec"));
+        assert!(!trunc_compound.contains("ZGVtbw=="));
+        assert!(trunc_compound.contains("keep"));
+
+        let trunc_open_arr = redact_body_text(r#"{"password":["open-tail-sec"#, Some("application/json"));
+        assert!(!trunc_open_arr.contains("open-tail-sec"));
         assert!(!trunc_escaped.contains("quoted_sec"));
         assert!(trunc_escaped.contains("[REDACTED len="));
 

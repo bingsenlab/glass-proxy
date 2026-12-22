@@ -13,6 +13,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ..config import PREVIEW_CHAR_LIMIT
+from ..ws_decode import try_auto_decode_ws_frame
 from .blob_store import BlobStore
 from .schema import apply_pragmas, init_db
 
@@ -94,11 +96,17 @@ class StorageWriter:
                         op.payload["is_truncated"] = True
                         op.approx_bytes = 0
                     elif op.kind == "insert_event":
-                        remaining = max(0, MAX_PENDING_QUEUE_BYTES - self._pending_bytes)
-                        keep = min(remaining, 4096)
-                        op.payload["payload_bytes"] = op.payload["payload_bytes"][:keep]
-                        op.payload["is_truncated"] = True
-                        op.approx_bytes = len(op.payload["payload_bytes"])
+                        # First shed regenerable preview_text before truncating raw lossless payload bytes.
+                        if op.payload.get("preview_text"):
+                            preview_len = len(str(op.payload["preview_text"]).encode("utf-8"))
+                            op.payload["preview_text"] = None
+                            op.approx_bytes = max(0, op.approx_bytes - preview_len)
+                        if self._pending_bytes + op.approx_bytes > MAX_PENDING_QUEUE_BYTES:
+                            remaining = max(0, MAX_PENDING_QUEUE_BYTES - self._pending_bytes)
+                            keep = min(remaining, 4096)
+                            op.payload["payload_bytes"] = op.payload["payload_bytes"][:keep]
+                            op.payload["is_truncated"] = True
+                            op.approx_bytes = len(op.payload["payload_bytes"])
                 self._pending_bytes += op.approx_bytes
         self._queue.put(op)
 
@@ -170,11 +178,14 @@ class StorageWriter:
         sse_id: str | None = None,
         sse_retry: int | None = None,
         ws_opcode: str | None = None,
+        preview_text: str | None = None,
+        auto_decode_preview: bool = True,
     ) -> None:
+        preview_budget = len(preview_text.encode("utf-8")) if preview_text else 0
         self._enqueue_async(
             _WriteOp(
                 kind="insert_event",
-                approx_bytes=len(payload_bytes),
+                approx_bytes=len(payload_bytes) + preview_budget,
                 payload={
                     "session_id": session_id,
                     "flow_id": flow_id,
@@ -190,6 +201,8 @@ class StorageWriter:
                     "sse_id": sse_id,
                     "sse_retry": sse_retry,
                     "ws_opcode": ws_opcode,
+                    "preview_text": preview_text,
+                    "auto_decode_preview": auto_decode_preview,
                 },
             )
         )
@@ -682,6 +695,8 @@ class StorageWriter:
             req_headers_json = json.dumps(req_headers, ensure_ascii=False)
             res_headers_json = json.dumps(res_headers, ensure_ascii=False)
             tags_json = json.dumps(list(dict.fromkeys(_sanitize_text(t) for t in tags if t)), ensure_ascii=False)
+            timings_val = p.get("timings")
+            timings_json = json.dumps(timings_val, ensure_ascii=False) if isinstance(timings_val, dict) else None
             host_clean = _sanitize_text(p["host"])
             path_clean = _sanitize_text(p["path"])
             url_clean = _sanitize_text(p["url"])
@@ -694,14 +709,14 @@ class StorageWriter:
                     req_size_bytes, res_size_bytes, started_at_ms, ended_at_ms, duration_ms,
                     req_headers_json, res_headers_json, client_ip, server_ip, tls_version,
                     tls_alpn, tls_error_category, error_message, is_req_streamed, is_res_streamed,
-                    event_count, app_name, tags_json
+                    event_count, app_name, tags_json, timings_json
                 ) VALUES (
                     :seq_id, :id, :session_id, :protocol, :http_version, :method, :scheme, :host, :port,
                     :path, :url, :status_code, :reason, :state, :req_content_type, :res_content_type,
                     :req_size_bytes, :res_size_bytes, :started_at_ms, :ended_at_ms, :duration_ms,
                     :req_headers_json, :res_headers_json, :client_ip, :server_ip, :tls_version,
                     :tls_alpn, :tls_error_category, :error_message, :is_req_streamed, :is_res_streamed,
-                    :event_count, :app_name, :tags_json
+                    :event_count, :app_name, :tags_json, :timings_json
                 )
                 ON CONFLICT(id) DO UPDATE SET
                     protocol = excluded.protocol,
@@ -732,7 +747,8 @@ class StorageWriter:
                     is_res_streamed = excluded.is_res_streamed,
                     event_count = excluded.event_count,
                     app_name = COALESCE(excluded.app_name, flows.app_name),
-                    tags_json = excluded.tags_json
+                    tags_json = excluded.tags_json,
+                    timings_json = COALESCE(excluded.timings_json, flows.timings_json)
                 """,
                 {
                     "seq_id": p["seq_id"],
@@ -769,6 +785,7 @@ class StorageWriter:
                     "event_count": p.get("event_count", 0),
                     "app_name": _sanitize_opt_text(p.get("app_name")),
                     "tags_json": tags_json,
+                    "timings_json": timings_json,
                 },
             )
             self._sync_fts_metadata(
@@ -838,6 +855,23 @@ class StorageWriter:
                 extract_fts=False,
             )
             reported_size = int(p.get("raw_size_bytes", stored.size_bytes))
+            preview_text = p.get("preview_text")
+            if preview_text is not None:
+                final_preview: str | None = _sanitize_opt_text(preview_text)
+            elif (
+                p.get("auto_decode_preview", True)
+                and p.get("kind") == "ws"
+                and stored.is_binary
+                and not p.get("is_truncated")
+            ):
+                auto_decoded = try_auto_decode_ws_frame(p["payload_bytes"])
+                final_preview = (
+                    _sanitize_opt_text(auto_decoded.text[:PREVIEW_CHAR_LIMIT])
+                    if auto_decoded is not None
+                    else stored.preview_text
+                )
+            else:
+                final_preview = stored.preview_text
             conn.execute(
                 """
                 INSERT OR REPLACE INTO flow_events (
@@ -857,10 +891,10 @@ class StorageWriter:
                     p["sse_retry"],
                     p["ws_opcode"],
                     reported_size,
-                    1 if stored.is_binary else 0,
+                    1 if (stored.is_binary or p.get("ws_opcode") == "binary") else 0,
                     stored.inline_body,
                     stored.blob_rel_path,
-                    stored.preview_text,
+                    final_preview,
                 ),
             )
             conn.execute(

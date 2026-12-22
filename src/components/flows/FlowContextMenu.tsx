@@ -3,7 +3,9 @@ import {
   Bot,
   Code2,
   Copy,
+  Crosshair,
   Download,
+  EyeOff,
   Filter,
   FolderOpen,
   GitCompare,
@@ -12,10 +14,11 @@ import {
   OctagonPause,
   RotateCw,
   Send,
+  SlidersHorizontal,
   Terminal,
   XCircle,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useT } from "@/i18n";
 import type { CodeExportLang } from "@/services/engineApi";
@@ -37,6 +40,7 @@ interface FlowContextMenuProps {
   y: number;
   flow: FlowSummary;
   isDecrypted: boolean;
+  isFocusedHost?: boolean;
   diffBaseSeqId: number | null;
   onClose: () => void;
   onCopyUrl: (flow: FlowSummary) => void;
@@ -45,6 +49,9 @@ interface FlowContextMenuProps {
   onCopyCode: (flow: FlowSummary, lang: CodeExportLang, label: string) => void;
   onExportHar: (flow: FlowSummary) => void;
   onFilterHost: (host: string) => void;
+  onToggleFocusHost?: (flow: FlowSummary) => void;
+  onExcludeHost?: (flow: FlowSummary) => void;
+  onExcludePath?: (flow: FlowSummary) => void;
   onToggleSsl: (host: string, enable: boolean, wildcard?: boolean, port?: number) => void;
   onRepeat: (flow: FlowSummary) => void;
   onCompose: (flow: FlowSummary) => void;
@@ -52,6 +59,7 @@ interface FlowContextMenuProps {
   onInspectPaused: (flow: FlowSummary) => void;
   onMapLocal: (flow: FlowSummary) => void;
   onMapRemote: (flow: FlowSummary) => void;
+  onRewrite?: (flow: FlowSummary) => void;
   onSetDiffBase: (flow: FlowSummary) => void;
   onCompareWithBase: (flow: FlowSummary) => void;
   onClearSelection: () => void;
@@ -62,6 +70,7 @@ export function FlowContextMenu({
   y,
   flow,
   isDecrypted,
+  isFocusedHost = false,
   diffBaseSeqId,
   onClose,
   onCopyUrl,
@@ -70,6 +79,9 @@ export function FlowContextMenu({
   onCopyCode,
   onExportHar,
   onFilterHost,
+  onToggleFocusHost,
+  onExcludeHost,
+  onExcludePath,
   onToggleSsl,
   onRepeat,
   onCompose,
@@ -77,6 +89,7 @@ export function FlowContextMenu({
   onInspectPaused,
   onMapLocal,
   onMapRemote,
+  onRewrite,
   onSetDiffBase,
   onCompareWithBase,
   onClearSelection,
@@ -114,13 +127,30 @@ export function FlowContextMenu({
   const allowWildcard = canUseWildcardForHost(flow.host);
   const wildcard = wildcardForHost(flow.host);
   const wildcardLabel = targetPort !== 443 ? `${wildcard}:${targetPort}` : wildcard;
-  const left = Math.max(8, Math.min(x, window.innerWidth - 270));
-  const top = Math.max(8, Math.min(y, window.innerHeight - 430));
+  const cleanPath = (flow.path || "/").split("?")[0];
+  const hasSpecificPath = cleanPath.length > 1 && cleanPath !== "/";
+  const [pos, setPos] = useState({
+    left: Math.max(8, Math.min(x, window.innerWidth - 270)),
+    top: Math.max(8, Math.min(y, window.innerHeight - 480)),
+  });
+
+  useLayoutEffect(() => {
+    const el = menuRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const width = rect.width || 256;
+    const height = rect.height || 440;
+    const nextLeft = Math.max(8, Math.min(x, window.innerWidth - width - 8));
+    const nextTop = Math.max(8, Math.min(y, window.innerHeight - height - 8));
+    setPos((prev) =>
+      prev.left === nextLeft && prev.top === nextTop ? prev : { left: nextLeft, top: nextTop },
+    );
+  }, [x, y, showCodeMenu]);
 
   const menuNode = (
     <div
       ref={menuRef}
-      style={{ left, top }}
+      style={{ left: pos.left, top: pos.top }}
       className="gp-glass-floating fixed z-50 w-64 rounded-[12px] p-1.5 text-xs text-fg"
     >
       {flow.state === "paused" && (
@@ -246,6 +276,19 @@ export function FlowContextMenu({
             <ArrowRightLeft className="h-3.5 w-3.5 text-cyan" aria-hidden="true" />
             <span>{t("ctx.mapRemote")}</span>
           </button>
+          {onRewrite && (
+            <button
+              type="button"
+              onClick={() => {
+                onRewrite(flow);
+                onClose();
+              }}
+              className="flex w-full cursor-pointer items-center gap-2.5 rounded-[6px] px-2.5 py-1.5 hover:bg-surface-hover"
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5 text-orange" aria-hidden="true" />
+              <span>{t("ctx.rewrite")}</span>
+            </button>
+          )}
           <div className="my-1.5 mx-1.5 h-px bg-border-subtle" />
           <button
             type="button"
@@ -363,6 +406,49 @@ export function FlowContextMenu({
         <Filter className="h-3.5 w-3.5 text-fg-muted" aria-hidden="true" />
         <span className="truncate">{t("ctx.filterHost", { host: flow.host })}</span>
       </button>
+      {onToggleFocusHost && (
+        <button
+          type="button"
+          onClick={() => {
+            onToggleFocusHost(flow);
+            onClose();
+          }}
+          className={`flex w-full cursor-pointer items-center gap-2.5 rounded-[6px] px-2.5 py-1.5 ${
+            isFocusedHost ? "text-cyan hover:bg-cyan-soft" : "hover:bg-surface-hover"
+          }`}
+        >
+          <Crosshair className="h-3.5 w-3.5 shrink-0 text-cyan" aria-hidden="true" />
+          <span className="truncate">
+            {isFocusedHost ? t("ctx.unfocusHost") : t("ctx.focusHost")}
+          </span>
+        </button>
+      )}
+      {onExcludeHost && (
+        <button
+          type="button"
+          onClick={() => {
+            onExcludeHost(flow);
+            onClose();
+          }}
+          className="flex w-full cursor-pointer items-center gap-2.5 rounded-[6px] px-2.5 py-1.5 text-warning hover:bg-warning-soft"
+        >
+          <EyeOff className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          <span className="truncate">{t("ctx.excludeHost")}</span>
+        </button>
+      )}
+      {onExcludePath && hasSpecificPath && (
+        <button
+          type="button"
+          onClick={() => {
+            onExcludePath(flow);
+            onClose();
+          }}
+          className="flex w-full cursor-pointer items-center gap-2.5 rounded-[6px] px-2.5 py-1.5 text-warning hover:bg-warning-soft"
+        >
+          <EyeOff className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          <span className="truncate">{t("ctx.excludePath")}</span>
+        </button>
+      )}
       <button
         type="button"
         onClick={() => {

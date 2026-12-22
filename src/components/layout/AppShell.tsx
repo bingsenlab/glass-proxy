@@ -2,10 +2,15 @@ import {
   AlertCircle,
   AlertTriangle,
   Archive,
+  BarChart3,
   CheckCircle2,
+  ChevronsDownUp,
+  ChevronsUpDown,
+  FolderTree,
   Gauge,
   GitCompare,
   Info,
+  List,
   OctagonPause,
   Play,
   Radar,
@@ -13,9 +18,12 @@ import {
   Upload,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { FlowStructureTree } from "@/components/flows/FlowStructureTree";
 import { FlowTable } from "@/components/flows/FlowTable";
+import { FocusExcludePopover } from "@/components/flows/FocusExcludePopover";
 import { FlowInspector } from "@/components/inspector/FlowInspector";
+import { FlowSummaryPanel } from "@/components/inspector/FlowSummaryPanel";
 import { AgentHubModal } from "@/components/modals/AgentHubModal";
 import { BreakpointEditorModal } from "@/components/modals/BreakpointEditorModal";
 import { BreakpointsModal } from "@/components/modals/BreakpointsModal";
@@ -44,17 +52,300 @@ import { useAppStore } from "@/store/useAppStore";
 import { useFlowStore } from "@/store/useFlowStore";
 import { useLayoutStore } from "@/store/useLayoutStore";
 import { usePreferencesStore } from "@/store/usePreferencesStore";
+import type { FlowFilterState } from "@/types/filter";
+import {
+  collectExpandableNodeKeys,
+  collectNodeFlows,
+  getCachedStructureTree,
+  OTHER_HOSTS_NODE_KEY,
+} from "@/utils/flowTree";
+import { upsertQueryToken } from "@/utils/format";
 import { StatusBar } from "./StatusBar";
+
+function describeFlowScope(
+  appliedFilter: FlowFilterState,
+  t: ReturnType<typeof useT>["t"],
+): { title: string; subtitle: string | undefined } {
+  const parts: string[] = [];
+  if (appliedFilter.protocol !== "all") parts.push(appliedFilter.protocol.toUpperCase());
+  if (appliedFilter.statusGroup !== "all") parts.push(appliedFilter.statusGroup);
+  if (appliedFilter.host) parts.push(appliedFilter.host);
+  if (appliedFilter.clientIp) parts.push(appliedFilter.clientIp);
+  if (appliedFilter.query.trim()) parts.push(appliedFilter.query.trim());
+
+  if (parts.length === 0) {
+    return { title: t("summary.allFlowsTitle"), subtitle: undefined };
+  }
+  if (parts.length === 1 && appliedFilter.host) {
+    return { title: appliedFilter.host, subtitle: undefined };
+  }
+  return {
+    title: t("summary.filteredFlowsTitle"),
+    subtitle: parts.join(" · "),
+  };
+}
+
+/** Leaf subscriber using primitive boolean selectors so live flow batches never re-render AppShell or this bar. */
+function FlowWorkspaceBar() {
+  const { t } = useT();
+  const hasItems = useFlowStore((s) => s.items.length > 0);
+  const appliedFilter = useFlowStore((s) => s.appliedFilter);
+  const hasSelectedFlow = useFlowStore((s) => s.selectedFlowId !== null);
+  const selectFlow = useFlowStore((s) => s.selectFlow);
+
+  const flowViewMode = usePreferencesStore((s) => s.flowViewMode);
+  const setFlowViewMode = usePreferencesStore((s) => s.setFlowViewMode);
+
+  const summaryPanelOpen = useLayoutStore((s) => s.summaryPanelOpen);
+  const hasSelectedTreeNode = useLayoutStore((s) => s.selectedTreeNodeKey !== null);
+  const setSummaryPanelOpen = useLayoutStore((s) => s.setSummaryPanelOpen);
+  const setSelectedTreeNodeKey = useLayoutStore((s) => s.setSelectedTreeNodeKey);
+  const setTreeExpandedKeys = useLayoutStore((s) => s.setTreeExpandedKeys);
+  const clearTreeExpandedKeys = useLayoutStore((s) => s.clearTreeExpandedKeys);
+
+  const showingTreeSummary = flowViewMode === "structure" && hasSelectedTreeNode && !hasSelectedFlow;
+  const showingSummary = (summaryPanelOpen || showingTreeSummary) && !hasSelectedFlow;
+  const { title, subtitle } = useMemo(() => describeFlowScope(appliedFilter, t), [appliedFilter, t]);
+
+  const handleToggleSummary = () => {
+    if (showingSummary) {
+      setSummaryPanelOpen(false);
+      setSelectedTreeNodeKey(null);
+    } else {
+      selectFlow(null);
+      setSelectedTreeNodeKey(null);
+      setSummaryPanelOpen(true);
+    }
+  };
+
+  const handleSwitchMode = (mode: "sequence" | "structure") => {
+    if (mode === flowViewMode) return;
+    setFlowViewMode(mode);
+    if (mode === "sequence") {
+      setSelectedTreeNodeKey(null);
+    } else {
+      setSummaryPanelOpen(false);
+    }
+  };
+
+  const handleExpandAll = () => {
+    const items = useFlowStore.getState().items;
+    const { focusEnabled, focusPatterns } = usePreferencesStore.getState();
+    const tree = getCachedStructureTree(items, focusEnabled, focusPatterns);
+    setTreeExpandedKeys(collectExpandableNodeKeys(tree));
+  };
+
+  return (
+    <div className="gp-table-header flex h-8 shrink-0 items-center justify-between gap-2 border-b border-border bg-surface/90 px-2.5 text-[11px] select-none">
+      <div className="flex min-w-0 items-center gap-2 text-fg-muted">
+        {/* Sequence / Structure segmented view switcher */}
+        <div
+          role="group"
+          aria-label={t("structure.viewModeAria")}
+          className="gp-view-switch inline-flex h-6 shrink-0 items-center rounded-[var(--gp-radius-control)] border border-border bg-field/85 p-0.5"
+        >
+          <button
+            type="button"
+            data-testid="view-mode-sequence"
+            aria-pressed={flowViewMode === "sequence"}
+            onClick={() => handleSwitchMode("sequence")}
+            title={t("structure.modeSequenceTip")}
+            className={`flex h-full cursor-pointer items-center gap-1 rounded-[4px] px-2 text-[11px] font-medium transition-colors ${
+              flowViewMode === "sequence"
+                ? "bg-accent-soft text-fg shadow-[var(--gp-shadow-low)]"
+                : "text-fg-muted hover:text-fg"
+            }`}
+          >
+            <List className="h-3 w-3 shrink-0" aria-hidden="true" />
+            <span>{t("structure.modeSequence")}</span>
+          </button>
+          <button
+            type="button"
+            data-testid="view-mode-structure"
+            aria-pressed={flowViewMode === "structure"}
+            onClick={() => handleSwitchMode("structure")}
+            title={t("structure.modeStructureTip")}
+            className={`flex h-full cursor-pointer items-center gap-1 rounded-[4px] px-2 text-[11px] font-medium transition-colors ${
+              flowViewMode === "structure"
+                ? "bg-accent-soft text-fg shadow-[var(--gp-shadow-low)]"
+                : "text-fg-muted hover:text-fg"
+            }`}
+          >
+            <FolderTree className="h-3 w-3 shrink-0" aria-hidden="true" />
+            <span>{t("structure.modeStructure")}</span>
+          </button>
+        </div>
+
+        <span className="hidden md:inline truncate font-medium text-fg-secondary">{title}</span>
+        {subtitle && (
+          <span className="hidden lg:inline truncate font-mono-code text-[10px] text-fg-muted">
+            {subtitle}
+          </span>
+        )}
+      </div>
+
+      <div className="flex shrink-0 items-center gap-1.5">
+        {flowViewMode === "structure" && hasItems && (
+          <div className="flex items-center gap-0.5">
+            <button
+              type="button"
+              data-testid="tree-expand-all-btn"
+              onClick={handleExpandAll}
+              title={t("structure.expandAll")}
+              aria-label={t("structure.expandAll")}
+              className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-[var(--gp-radius-control)] border border-border bg-field text-fg-muted transition-colors hover:bg-surface-hover hover:text-fg"
+            >
+              <ChevronsUpDown className="h-3 w-3" aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              data-testid="tree-collapse-all-btn"
+              onClick={clearTreeExpandedKeys}
+              title={t("structure.collapseAll")}
+              aria-label={t("structure.collapseAll")}
+              className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-[var(--gp-radius-control)] border border-border bg-field text-fg-muted transition-colors hover:bg-surface-hover hover:text-fg"
+            >
+              <ChevronsDownUp className="h-3 w-3" aria-hidden="true" />
+            </button>
+          </div>
+        )}
+
+        <FocusExcludePopover />
+
+        <button
+          type="button"
+          data-testid="toggle-summary-panel-btn"
+          aria-pressed={showingSummary}
+          disabled={!hasItems && !showingSummary}
+          onClick={handleToggleSummary}
+          title={t("summary.toggleTip")}
+          className={`flex h-6 cursor-pointer items-center gap-1.5 rounded-[var(--gp-radius-control)] border px-2 text-[11px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+            showingSummary
+              ? "border-border-strong bg-accent-soft text-fg"
+              : "border-border bg-field text-fg-secondary hover:bg-surface-hover hover:text-fg"
+          }`}
+        >
+          <BarChart3 className="h-3 w-3 shrink-0" aria-hidden="true" />
+          <span className="hidden sm:inline">{t("summary.toggleBtn")}</span>
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/** Mounted only when a Structure tree node is selected so normal browsing never subscribes to `items`. */
+function TreeNodeSummaryPane({ nodeKey }: { nodeKey: string }) {
+  const { t } = useT();
+  const items = useFlowStore((s) => s.items);
+  const queryStatus = useFlowStore((s) => s.queryStatus);
+  const selectFlow = useFlowStore((s) => s.selectFlow);
+  const setHostFilter = useFlowStore((s) => s.setHostFilter);
+  const setQuery = useFlowStore((s) => s.setQuery);
+  const focusEnabled = usePreferencesStore((s) => s.focusEnabled);
+  const focusPatterns = usePreferencesStore((s) => s.focusPatterns);
+  const setSelectedTreeNodeKey = useLayoutStore((s) => s.setSelectedTreeNodeKey);
+  const setSummaryPanelOpen = useLayoutStore((s) => s.setSummaryPanelOpen);
+
+  const tree = useMemo(
+    () => getCachedStructureTree(items, focusEnabled, focusPatterns),
+    [items, focusEnabled, focusPatterns],
+  );
+  const node = tree.nodeMap.get(nodeKey) ?? null;
+  const flows = useMemo(() => (node ? collectNodeFlows(node) : []), [node]);
+
+  useEffect(() => {
+    if (queryStatus === "idle" && !node) {
+      setSelectedTreeNodeKey(null);
+    }
+  }, [queryStatus, node, setSelectedTreeNodeKey]);
+
+  if (!node && queryStatus === "idle") {
+    return null;
+  }
+
+  const title = !node
+    ? nodeKey === OTHER_HOSTS_NODE_KEY
+      ? t("structure.otherHosts", { count: 0 })
+      : nodeKey.replace("|", "")
+    : node.kind === "other_group"
+      ? t("structure.otherHosts", { count: node.children.length })
+      : node.kind === "directory"
+        ? `${node.originKey}${node.fullPath}`
+        : node.originKey;
+
+  const subtitle =
+    node?.kind === "other_group" ? t("structure.otherHostsSummarySub") : undefined;
+
+  const onFilterByGroup =
+    node && node.kind !== "other_group" && node.host
+      ? () => {
+          setHostFilter(node.host);
+          if (node.kind === "directory" && node.fullPath) {
+            const curQuery = useFlowStore.getState().filter.query;
+            setQuery(upsertQueryToken(curQuery, "path:", node.fullPath));
+          }
+        }
+      : undefined;
+
+  const filterActionLabel =
+    node?.kind === "origin" ? t("summary.filterByHost") : t("summary.filterByGroup");
+
+  return (
+    <FlowSummaryPanel
+      title={title}
+      subtitle={subtitle}
+      flows={flows}
+      onSelectFlow={(id) => {
+        setSelectedTreeNodeKey(null);
+        setSummaryPanelOpen(false);
+        selectFlow(id);
+      }}
+      onFilterByGroup={onFilterByGroup}
+      filterActionLabel={filterActionLabel}
+      onClose={() => setSelectedTreeNodeKey(null)}
+    />
+  );
+}
+
+/** Mounted only when Summary/Chart is open so closed Summary never subscribes to `items`. */
+function FilteredFlowSummaryPane() {
+  const { t } = useT();
+  const items = useFlowStore((s) => s.items);
+  const totalMatched = useFlowStore((s) => s.totalMatched);
+  const appliedFilter = useFlowStore((s) => s.appliedFilter);
+  const selectFlow = useFlowStore((s) => s.selectFlow);
+  const setSummaryPanelOpen = useLayoutStore((s) => s.setSummaryPanelOpen);
+  const { title, subtitle } = useMemo(() => describeFlowScope(appliedFilter, t), [appliedFilter, t]);
+
+  return (
+    <FlowSummaryPanel
+      title={title}
+      subtitle={subtitle}
+      flows={items}
+      totalMatched={totalMatched}
+      onSelectFlow={(id) => {
+        setSummaryPanelOpen(false);
+        selectFlow(id);
+      }}
+      onClose={() => setSummaryPanelOpen(false)}
+    />
+  );
+}
 
 export function AppShell() {
   const { t, locale } = useT();
   const overlayTitlebar = usePreferencesStore((s) => s.platformInfo.overlayTitlebar);
+  const flowViewMode = usePreferencesStore((s) => s.flowViewMode);
   const sidebarOpen = useLayoutStore((s) => s.sidebarOpen);
   const sidebarWidth = useLayoutStore((s) => s.sidebarWidth);
   const splitDirection = useLayoutStore((s) => s.splitDirection);
   const inspectorRatio = useLayoutStore((s) => s.inspectorRatio);
+  const summaryPanelOpen = useLayoutStore((s) => s.summaryPanelOpen);
+  const selectedTreeNodeKey = useLayoutStore((s) => s.selectedTreeNodeKey);
   const setSidebarWidth = useLayoutStore((s) => s.setSidebarWidth);
   const setInspectorRatio = useLayoutStore((s) => s.setInspectorRatio);
+  const setSummaryPanelOpen = useLayoutStore((s) => s.setSummaryPanelOpen);
+  const setSelectedTreeNodeKey = useLayoutStore((s) => s.setSelectedTreeNodeKey);
   const setActivePausedFlowId = useLayoutStore((s) => s.setActivePausedFlowId);
   const diffBaseFlowId = useLayoutStore((s) => s.diffBaseFlowId);
   const diffModalOpen = useLayoutStore((s) => s.diffModalOpen);
@@ -268,6 +559,18 @@ export function AppShell() {
     },
     [splitDirection, setInspectorRatio],
   );
+
+  useEffect(() => {
+    if (selectedFlowId && (summaryPanelOpen || selectedTreeNodeKey !== null)) {
+      setSummaryPanelOpen(false);
+      setSelectedTreeNodeKey(null);
+    }
+  }, [selectedFlowId, summaryPanelOpen, selectedTreeNodeKey, setSummaryPanelOpen, setSelectedTreeNodeKey]);
+
+  const showingTreeSummary =
+    flowViewMode === "structure" && selectedTreeNodeKey !== null && !selectedFlowId;
+  const showingSummary = summaryPanelOpen && !selectedFlowId && !showingTreeSummary;
+  const showRightPane = Boolean(selectedFlowId) || showingTreeSummary || showingSummary;
 
   const inspectorPercent = `${Math.round(inspectorRatio * 100)}%`;
 
@@ -514,11 +817,14 @@ export function AppShell() {
             splitDirection === "vertical" ? "flex-col" : "flex-row"
           }`}
         >
-          <div className="gp-shell-pane gp-shell-table-pane flex-1 min-w-0 min-h-0 overflow-hidden">
-            <FlowTable />
+          <div className="gp-shell-pane gp-shell-table-pane flex flex-1 flex-col min-w-0 min-h-0 overflow-hidden">
+            <FlowWorkspaceBar />
+            <div className="flex-1 min-h-0 overflow-hidden">
+              {flowViewMode === "structure" ? <FlowStructureTree /> : <FlowTable />}
+            </div>
           </div>
 
-          {selectedFlowId && (
+          {showRightPane && (
             <>
               <div
                 onMouseDown={startSplitResize}
@@ -536,7 +842,13 @@ export function AppShell() {
                 }
                 className="gp-panel-enter gp-shell-pane gp-shell-inspector-pane shrink-0 min-w-0 min-h-0 overflow-hidden"
               >
-                <FlowInspector />
+                {selectedFlowId ? (
+                  <FlowInspector />
+                ) : showingTreeSummary && selectedTreeNodeKey ? (
+                  <TreeNodeSummaryPane nodeKey={selectedTreeNodeKey} />
+                ) : (
+                  <FilteredFlowSummaryPane />
+                )}
               </div>
             </>
           )}

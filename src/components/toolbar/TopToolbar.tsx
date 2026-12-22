@@ -1,6 +1,7 @@
 import {
   AlertTriangle,
   ArrowRightLeft,
+  Ban,
   Binary,
   Bot,
   ChevronDown,
@@ -35,8 +36,8 @@ import {
   Usb,
   Wrench,
 } from "lucide-react";
-import { useEffect, useRef } from "react";
-import { Badge, Button, PopoverPanel, Switch } from "@/components/ui";
+import { useEffect, useRef, useState } from "react";
+import { Badge, Button, PopoverPanel, Switch, Textarea } from "@/components/ui";
 import { useT } from "@/i18n";
 import { isTauriRuntime } from "@/services/tauriBridge";
 import { useAppStore } from "@/store/useAppStore";
@@ -104,6 +105,12 @@ export function TopToolbar() {
   const adbPushCaCert = useAppStore((s) => s.adbPushCaCert);
   const clearSession = useAppStore((s) => s.clearSession);
   const toggleProxy = useAppStore((s) => s.toggleProxy);
+  const updateNoCaching = useAppStore((s) => s.updateNoCaching);
+
+  const [noCachingScopeOpen, setNoCachingScopeOpen] = useState(false);
+  const [noCachingScopeDraft, setNoCachingScopeDraft] = useState<"all" | "patterns">("all");
+  const [noCachingDraftPatterns, setNoCachingDraftPatterns] = useState("");
+  const [busyNoCaching, setBusyNoCaching] = useState(false);
 
   const sidebarOpen = useLayoutStore((s) => s.sidebarOpen);
   const splitDirection = useLayoutStore((s) => s.splitDirection);
@@ -191,12 +198,22 @@ export function TopToolbar() {
   }, []);
 
   const activeRewriteCount =
-    (rewriteRules?.map_local_enabled
-      ? rewriteRules.map_local_rules.filter((r) => r.enabled).length
-      : 0) +
-    (rewriteRules?.map_remote_enabled
-      ? rewriteRules.map_remote_rules.filter((r) => r.enabled).length
+    (rewriteRules?.map_local_rules.filter(
+      (r) => r.enabled && (Boolean(r.ephemeral) || Boolean(rewriteRules.map_local_enabled)),
+    ).length ?? 0) +
+    (rewriteRules?.map_remote_rules.filter(
+      (r) => r.enabled && (Boolean(r.ephemeral) || Boolean(rewriteRules.map_remote_enabled)),
+    ).length ?? 0) +
+    ((rewriteRules?.modify_enabled ?? true)
+      ? (rewriteRules?.modify_rules ?? []).filter((r) => r.enabled).length
       : 0);
+  const noCaching = rewriteRules?.no_caching ?? {
+    enabled: false,
+    scope: "all" as const,
+    patterns: [] as string[],
+  };
+  const noCachingEnabled = Boolean(noCaching.enabled);
+  const noCachingPatternsKey = noCaching.patterns.join("\n");
   const activeBpCount = breakpoints?.enabled
     ? breakpoints.rules.filter((r) => r.enabled).length
     : 0;
@@ -213,10 +230,66 @@ export function TopToolbar() {
   const sslMode = sslRules?.mode ?? "allowlist";
   const totalToolsBadge =
     activeRewriteCount +
+    (noCachingEnabled ? 1 : 0) +
     activeBpCount +
     activeHooksCount +
     activeHostMapCount +
     (networkConditionActive ? 1 : 0);
+
+  useEffect(() => {
+    setNoCachingScopeDraft(noCaching.scope);
+  }, [noCaching.scope]);
+
+  useEffect(() => {
+    setNoCachingDraftPatterns(noCachingPatternsKey);
+  }, [noCachingPatternsKey]);
+
+  const parseNoCachingPatterns = () =>
+    noCachingDraftPatterns
+      .split("\n")
+      .map((line) => line.trim())
+      .filter(Boolean);
+
+  const handleToggleNoCaching = async (nextEnabled: boolean) => {
+    setBusyNoCaching(true);
+    try {
+      // Only toggle `enabled`; backend preserves committed scope/patterns so uncommitted drafts
+      // in the inline scope panel never overwrite saved config or block turning No Caching off.
+      await updateNoCaching({ enabled: nextEnabled });
+    } finally {
+      setBusyNoCaching(false);
+    }
+  };
+
+  const handleSelectNoCachingScope = async (nextScope: "all" | "patterns") => {
+    setNoCachingScopeDraft(nextScope);
+    if (nextScope === "patterns") {
+      return;
+    }
+    setBusyNoCaching(true);
+    try {
+      await updateNoCaching({
+        enabled: noCachingEnabled,
+        scope: "all",
+        patterns: noCaching.patterns,
+      });
+    } finally {
+      setBusyNoCaching(false);
+    }
+  };
+
+  const handleApplyNoCachingPatterns = async () => {
+    setBusyNoCaching(true);
+    try {
+      await updateNoCaching({
+        enabled: noCachingEnabled,
+        scope: "patterns",
+        patterns: parseNoCachingPatterns(),
+      });
+    } finally {
+      setBusyNoCaching(false);
+    }
+  };
 
   const agentAccessMode = appSettings?.agentAccessMode ?? "debug";
   const mcpLanRunning = Boolean(mcpLanStatus?.running && mcpLanStatus.port);
@@ -933,6 +1006,7 @@ export function TopToolbar() {
                 ref={triggerRef}
                 type="button"
                 data-toolbar-item="true"
+                data-testid="debug-tools-trigger"
                 popoverTarget={popoverId}
                 aria-expanded={open}
                 title={t("toolbar.debugToolsTip")}
@@ -999,6 +1073,119 @@ export function TopToolbar() {
                     </span>
                     {activeRewriteCount > 0 && <Badge tone="violet">{activeRewriteCount}</Badge>}
                   </button>
+
+                  {/* One-click No Caching toggle + compact inline scope panel */}
+                  <div className="rounded-[6px] px-2.5 py-[7px] transition-colors hover:bg-surface-hover/60">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex min-w-0 items-center gap-2.5">
+                        <Ban
+                          className={`h-3.5 w-3.5 shrink-0 ${
+                            noCachingEnabled ? "text-orange" : "text-fg-muted"
+                          }`}
+                          aria-hidden="true"
+                        />
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5">
+                            <span className="truncate text-fg">{t("toolbar.noCaching")}</span>
+                            {noCachingEnabled && (
+                              <Badge tone="orange">
+                                {noCaching.scope === "patterns"
+                                  ? t("toolbar.noCachingPatternsBadge", {
+                                      count: noCaching.patterns.length,
+                                    })
+                                  : t("toolbar.noCachingAllBadge")}
+                              </Badge>
+                            )}
+                          </div>
+                          <div className="truncate text-[10px] text-fg-muted">
+                            {t("toolbar.noCachingDesc")}
+                          </div>
+                        </div>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <button
+                          type="button"
+                          data-testid="no-caching-scope-btn"
+                          aria-expanded={noCachingScopeOpen}
+                          title={t("toolbar.noCachingScopeBtn")}
+                          onClick={() => setNoCachingScopeOpen((v) => !v)}
+                          className={`cursor-pointer rounded-[var(--gp-radius-control)] px-1.5 py-0.5 text-[10px] font-medium transition-colors ${
+                            noCachingScopeOpen
+                              ? "bg-accent-soft text-fg"
+                              : "text-fg-muted hover:bg-surface-hover hover:text-fg"
+                          }`}
+                        >
+                          {t("toolbar.noCachingScopeBtn")}
+                        </button>
+                        <Switch
+                          checked={noCachingEnabled}
+                          disabled={busyNoCaching}
+                          ariaLabel={t("toolbar.noCaching")}
+                          onChange={(val) => void handleToggleNoCaching(val)}
+                        />
+                      </div>
+                    </div>
+
+                    {noCachingScopeOpen && (
+                      <div
+                        data-testid="no-caching-scope-panel"
+                        className="mt-2 space-y-2 rounded-[8px] border border-border bg-surface-subtle p-2.5"
+                      >
+                        <div className="grid grid-cols-2 gap-1 rounded-[var(--gp-radius-control)] border border-border bg-surface p-0.5">
+                          <button
+                            type="button"
+                            data-testid="no-caching-scope-all"
+                            disabled={busyNoCaching}
+                            onClick={() => void handleSelectNoCachingScope("all")}
+                            className={`cursor-pointer rounded-[5px] px-2 py-1 text-[11px] font-medium transition-colors ${
+                              noCachingScopeDraft === "all"
+                                ? "bg-accent-soft text-fg"
+                                : "text-fg-muted hover:text-fg"
+                            }`}
+                          >
+                            {t("toolbar.noCachingScopeAll")}
+                          </button>
+                          <button
+                            type="button"
+                            data-testid="no-caching-scope-patterns"
+                            disabled={busyNoCaching}
+                            onClick={() => void handleSelectNoCachingScope("patterns")}
+                            className={`cursor-pointer rounded-[5px] px-2 py-1 text-[11px] font-medium transition-colors ${
+                              noCachingScopeDraft === "patterns"
+                                ? "bg-accent-soft text-fg"
+                                : "text-fg-muted hover:text-fg"
+                            }`}
+                          >
+                            {t("toolbar.noCachingScopePatterns")}
+                          </button>
+                        </div>
+                        {noCachingScopeDraft === "patterns" && (
+                          <div className="space-y-1.5">
+                            <Textarea
+                              technical
+                              rows={3}
+                              data-testid="no-caching-patterns-input"
+                              value={noCachingDraftPatterns}
+                              onChange={(e) => setNoCachingDraftPatterns(e.target.value)}
+                              placeholder={t("toolbar.noCachingPatternsPlaceholder")}
+                              className="text-[11px]"
+                            />
+                            <div className="flex justify-end">
+                              <Button
+                                variant="primary"
+                                size="xs"
+                                data-testid="no-caching-apply-scope-btn"
+                                loading={busyNoCaching}
+                                onClick={() => void handleApplyNoCachingPatterns()}
+                              >
+                                {t("toolbar.noCachingApplyScope")}
+                              </Button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
 
                   <button
                     type="button"

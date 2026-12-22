@@ -222,7 +222,7 @@ class BreakpointManager:
                 "paused_count": len(self._paused),
             }
 
-    def replace(self, *, enabled: bool, rules: list[Any]) -> dict[str, Any]:
+    def _parse_rules(self, rules: list[Any]) -> list[BreakpointRule]:
         parsed: list[BreakpointRule] = []
         for idx, item in enumerate(rules):
             rule = BreakpointRule.from_dict(item)
@@ -234,6 +234,13 @@ class BreakpointManager:
                 except re.error as exc:
                     raise ValueError(f"Breakpoint rule '{rule.name}' has invalid regex: {exc}") from exc
             parsed.append(rule)
+        return parsed
+
+    def validate_replace(self, *, enabled: bool, rules: list[Any]) -> None:
+        self._parse_rules(rules)
+
+    def replace(self, *, enabled: bool, rules: list[Any]) -> dict[str, Any]:
+        parsed = self._parse_rules(rules)
         with self._lock:
             self._enabled = bool(enabled)
             self._rules = parsed

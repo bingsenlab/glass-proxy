@@ -10,7 +10,7 @@ from typing import Any, Callable
 
 from aiohttp import WSMsgType, web
 
-from ..redaction import redact_event_record, redact_flow_summary
+from ..redaction import redact_event_record, redact_flow_summary, redact_rewrite_rules_snapshot
 
 AUTH_TIMEOUT_S = 3.0
 BATCH_INTERVAL_S = 0.03
@@ -140,6 +140,20 @@ class WsHub:
             return
         raw = _safe_json_dumps(payload)
         msg_type = payload.get("type")
+        if msg_type == "rewrite_rules.changed" and isinstance(payload.get("rewrite_rules"), dict):
+            has_cli = any(role == "cli" for role in self._clients.values())
+            cli_raw = (
+                _safe_json_dumps(
+                    {
+                        **payload,
+                        "rewrite_rules": redact_rewrite_rules_snapshot(payload["rewrite_rules"]),
+                    }
+                )
+                if has_cli
+                else ""
+            )
+            await self._send_role_split(session_raw=raw, cli_raw=cli_raw)
+            return
         if isinstance(msg_type, str) and msg_type in _CLI_ALLOWED_IMMEDIATE_TYPES:
             await self._send_raw_to_all(raw)
         else:
@@ -181,6 +195,7 @@ class WsHub:
             return ws
 
         state = self._get_state()
+        rw_state = state.get("rewrite_rules")
         auth_ok_payload: dict[str, Any] = {
             "type": "auth_ok",
             "role": role,
@@ -193,7 +208,11 @@ class WsHub:
             "wireguard_restore_state": state.get("wireguard_restore_state", "idle"),
             "cert_portal_port": state.get("cert_portal_port", 0),
             "ssl_rules": state.get("ssl_rules"),
-            "rewrite_rules": state.get("rewrite_rules"),
+            "rewrite_rules": (
+                redact_rewrite_rules_snapshot(rw_state)
+                if (role == "cli" and isinstance(rw_state, dict))
+                else rw_state
+            ),
             "breakpoints": state.get("breakpoints"),
             "paused_breakpoints": state.get("paused_breakpoints", []) if role == "session" else [],
             "decrypt_hooks": state.get("decrypt_hooks") if role == "session" else None,

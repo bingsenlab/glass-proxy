@@ -278,20 +278,33 @@ def decode_blind_message(buf: bytes, *, depth: int = 0) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def _decompress_bounded(payload: bytes, *, wbits: int, max_bytes: int, multi_member: bool = False) -> bytes:
+def _decompress_bounded(
+    payload: bytes,
+    *,
+    wbits: int,
+    max_bytes: int,
+    multi_member: bool = False,
+    max_members: int = 64,
+) -> bytes:
+    if max_bytes <= 0:
+        raise ValueError("Decompressed gRPC payload exceeds total safety limit")
     out_chunks: list[bytes] = []
     total = 0
-    remaining = payload
-    while remaining:
+    view = memoryview(payload)
+    payload_len = len(payload)
+    cursor = 0
+    members = 0
+    while cursor < payload_len:
+        members += 1
+        if multi_member and members > max_members:
+            raise ValueError(f"Compressed gRPC frame exceeds {max_members} GZIP members")
         decomp = zlib.decompressobj(wbits)
-        pos = 0
-        while pos < len(remaining):
+        member_start = cursor
+        reached_eof = False
+        while cursor < payload_len:
             budget = (max_bytes - total) + 1
-            if budget <= 0:
-                raise ValueError(f"Decompressed gRPC frame exceeds {max_bytes} byte safety limit")
-            slice_end = min(pos + 65536, len(remaining))
-            chunk = decomp.decompress(remaining[pos:slice_end], budget)
-            pos = slice_end
+            slice_end = min(cursor + 65536, payload_len)
+            chunk = decomp.decompress(view[cursor:slice_end], budget)
             if chunk:
                 total += len(chunk)
                 if total > max_bytes:
@@ -300,9 +313,15 @@ def _decompress_bounded(payload: bytes, *, wbits: int, max_bytes: int, multi_mem
             if decomp.unconsumed_tail:
                 raise ValueError(f"Decompressed gRPC frame exceeds {max_bytes} byte safety limit")
             if decomp.eof:
-                remaining = decomp.unused_data + remaining[pos:]
+                unused_len = len(decomp.unused_data)
+                next_cursor = slice_end - unused_len
+                if next_cursor <= member_start:
+                    raise ValueError("Compressed gRPC member made no forward progress")
+                cursor = next_cursor
+                reached_eof = True
                 break
-        else:
+            cursor = slice_end
+        if not reached_eof:
             budget = (max_bytes - total) + 1
             tail = decomp.flush(budget)
             if tail:
@@ -312,16 +331,22 @@ def _decompress_bounded(payload: bytes, *, wbits: int, max_bytes: int, multi_mem
                 out_chunks.append(tail)
             if not decomp.eof:
                 raise ValueError("Truncated or incomplete compressed gRPC frame")
-            remaining = decomp.unused_data
+            break
 
         if not multi_member:
             break
-        if remaining and not remaining.startswith(b"\x1f\x8b"):
+        if cursor + 1 >= payload_len or view[cursor] != 0x1F or view[cursor + 1] != 0x8B:
             break
     return b"".join(out_chunks)
 
 
-def _decompress_grpc_frame(payload: bytes, enc: str, warnings: list[str]) -> tuple[bytes, bool]:
+def _decompress_grpc_frame(
+    payload: bytes,
+    enc: str,
+    warnings: list[str],
+    *,
+    max_bytes: int = _MAX_GRPC_DECOMPRESSED_BYTES,
+) -> tuple[bytes, bool]:
     """Decompress a compressed gRPC/gRPC-Web frame payload. Returns `(bytes, ok)`."""
     try:
         if enc in ("", "gzip"):
@@ -329,7 +354,7 @@ def _decompress_grpc_frame(payload: bytes, enc: str, warnings: list[str]) -> tup
                 _decompress_bounded(
                     payload,
                     wbits=16 + zlib.MAX_WBITS,
-                    max_bytes=_MAX_GRPC_DECOMPRESSED_BYTES,
+                    max_bytes=max_bytes,
                     multi_member=True,
                 ),
                 True,
@@ -340,7 +365,7 @@ def _decompress_grpc_frame(payload: bytes, enc: str, warnings: list[str]) -> tup
                     _decompress_bounded(
                         payload,
                         wbits=zlib.MAX_WBITS,
-                        max_bytes=_MAX_GRPC_DECOMPRESSED_BYTES,
+                        max_bytes=max_bytes,
                     ),
                     True,
                 )
@@ -349,7 +374,7 @@ def _decompress_grpc_frame(payload: bytes, enc: str, warnings: list[str]) -> tup
                     _decompress_bounded(
                         payload,
                         wbits=-zlib.MAX_WBITS,
-                        max_bytes=_MAX_GRPC_DECOMPRESSED_BYTES,
+                        max_bytes=max_bytes,
                     ),
                     True,
                 )
@@ -382,8 +407,9 @@ def unpack_grpc_frames(
     *,
     content_type: str | None = None,
     grpc_encoding: str | None = None,
+    max_total_decompressed_bytes: int = _MAX_GRPC_DECOMPRESSED_BYTES,
 ) -> tuple[bool, list[bytes], dict[str, str], list[str]]:
-    """Unpack gRPC / gRPC-Web length-prefixed frames.
+    """Unpack gRPC / gRPC-Web length-prefixed frames with a shared total decompression budget.
 
     Returns `(is_grpc_framed, data_frames, trailers, warnings)`.
     """
@@ -404,6 +430,7 @@ def unpack_grpc_frames(
     frames: list[bytes] = []
     trailers: dict[str, str] = {}
     enc = (grpc_encoding or "").strip().lower()
+    remaining_decompressed_budget = max(0, int(max_total_decompressed_bytes))
 
     while pos + 5 <= len(raw):
         flag = raw[pos]
@@ -416,9 +443,12 @@ def unpack_grpc_frames(
         if flag & 0x80:
             # gRPC-Web trailer frame (may also have compression bit 0x01 set)
             if flag & 0x01:
-                payload, ok = _decompress_grpc_frame(payload, enc, warnings)
+                payload, ok = _decompress_grpc_frame(
+                    payload, enc, warnings, max_bytes=remaining_decompressed_budget
+                )
                 if not ok:
                     return False, [], trailers, warnings
+                remaining_decompressed_budget -= len(payload)
             text = payload.decode("utf-8", errors="replace")
             for line in text.splitlines():
                 if ":" in line:
@@ -429,9 +459,12 @@ def unpack_grpc_frames(
                 warnings.append(f"gRPC frame count exceeded {_MAX_GRPC_FRAMES}; remaining frames omitted.")
                 break
             if flag & 0x01:
-                payload, ok = _decompress_grpc_frame(payload, enc, warnings)
+                payload, ok = _decompress_grpc_frame(
+                    payload, enc, warnings, max_bytes=remaining_decompressed_budget
+                )
                 if not ok:
                     return False, [], trailers, warnings
+                remaining_decompressed_budget -= len(payload)
             frames.append(payload)
 
     if pos != len(raw) and len(frames) < _MAX_GRPC_FRAMES:
@@ -1279,6 +1312,7 @@ class ProtoSchemaStore:
         message_type: str | None = None,
         force_blind: bool = False,
         flow_context: dict[str, str] | None = None,
+        max_total_decompressed_bytes: int = _MAX_GRPC_DECOMPRESSED_BYTES,
     ) -> dict[str, Any]:
         """Decode HTTP/gRPC body bytes using schema (if matched/selected) or blind wire decoding."""
         if not data:
@@ -1307,17 +1341,18 @@ class ProtoSchemaStore:
                 data,
                 content_type=content_type,
                 grpc_encoding=grpc_encoding,
+                max_total_decompressed_bytes=max_total_decompressed_bytes,
             )
             if framed_ok and (explicit_grpc or unpacked):
                 is_grpc = True
                 frames = unpacked
                 trailers = tr
                 warnings.extend(warns)
-            elif explicit_grpc:
+            elif explicit_grpc or any("safety limit" in w or "GZIP members" in w for w in warns):
                 err_detail = warns[-1] if warns else "Invalid or truncated gRPC 5-byte length-prefixed frame"
                 return {
                     "ok": False,
-                    "is_grpc": True,
+                    "is_grpc": explicit_grpc or True,
                     "frame_count": 0,
                     "schema_applied": False,
                     "message_type": None,

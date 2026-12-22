@@ -1,4 +1,6 @@
 import type {
+  EventDecodeMode,
+  EventPayloadView,
   FlowAttachmentsAnalysis,
   FlowBodyPayload,
   FlowDetail,
@@ -21,6 +23,7 @@ import type {
   HarImportResult,
   HostMappingConfig,
   NetworkProfileConfig,
+  NoCachingConfig,
   PausedBreakpointDetail,
   PausedBreakpointSummary,
   ProtobufDecodeResult,
@@ -43,6 +46,9 @@ export type CodeExportLang =
   | "go_http"
   | "httpie";
 
+export const MAX_HAR_EXPORT_ENTRIES = 5000;
+const MAX_GET_QUERY_STRING_LEN = 4000;
+
 export interface FlowsQueryParams {
   signal?: AbortSignal;
   sessionId?: string | null;
@@ -54,6 +60,8 @@ export interface FlowsQueryParams {
   protocol?: string | null;
   statusGroup?: string | null;
   method?: string | null;
+  exclude?: readonly string[];
+  focus?: readonly string[];
 }
 
 export class EngineApiError extends Error {
@@ -212,7 +220,39 @@ export class EngineApiClient {
       qs.set("status_group", params.statusGroup);
     }
     if (params.method) qs.set("method", params.method);
-    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    if (params.exclude?.length) {
+      for (const pat of params.exclude) {
+        if (pat.trim()) qs.append("exclude", pat.trim());
+      }
+    }
+    if (params.focus?.length) {
+      for (const pat of params.focus) {
+        if (pat.trim()) qs.append("focus", pat.trim());
+      }
+    }
+    const queryStr = qs.toString();
+    if (queryStr.length > MAX_GET_QUERY_STRING_LEN) {
+      return this.request<FlowsPageResponse>("/flows/query", {
+        method: "POST",
+        signal: params.signal,
+        body: JSON.stringify({
+          ...(params.sessionId ? { session_id: params.sessionId } : {}),
+          ...(params.cursorSeq != null ? { cursor_seq: params.cursorSeq } : {}),
+          ...(params.limit != null ? { limit: params.limit } : {}),
+          ...(params.q?.trim() ? { q: params.q.trim() } : {}),
+          ...(params.host ? { host: params.host } : {}),
+          ...(params.clientIp ? { client_ip: params.clientIp } : {}),
+          ...(params.protocol && params.protocol !== "all" ? { protocol: params.protocol } : {}),
+          ...(params.statusGroup && params.statusGroup !== "all"
+            ? { status_group: params.statusGroup }
+            : {}),
+          ...(params.method ? { method: params.method } : {}),
+          ...(params.exclude?.length ? { exclude: params.exclude.map((p) => p.trim()).filter(Boolean) } : {}),
+          ...(params.focus?.length ? { focus: params.focus.map((p) => p.trim()).filter(Boolean) } : {}),
+        }),
+      });
+    }
+    const suffix = queryStr ? `?${queryStr}` : "";
     return this.request<FlowsPageResponse>(`/flows${suffix}`, { signal: params.signal });
   }
 
@@ -259,9 +299,14 @@ export class EngineApiClient {
       clientIp?: string | null;
       protocol?: string | null;
       statusGroup?: string | null;
+      exclude?: readonly string[];
+      focus?: readonly string[];
       sanitize?: boolean;
     },
   ): Promise<{ content: string; entriesCount: number; filename: string }> {
+    if (opts?.flowIds !== undefined && opts.flowIds.length === 0) {
+      throw new EngineApiError(400, "flowIds must contain at least one flow id");
+    }
     const qs = new URLSearchParams();
     if (opts?.flowIds && opts.flowIds.length > 0) qs.set("flow_ids", opts.flowIds.join(","));
     if (opts?.q?.trim()) qs.set("q", opts.q.trim());
@@ -269,14 +314,58 @@ export class EngineApiClient {
     if (opts?.clientIp) qs.set("client_ip", opts.clientIp);
     if (opts?.protocol && opts.protocol !== "all") qs.set("protocol", opts.protocol);
     if (opts?.statusGroup && opts.statusGroup !== "all") qs.set("status_group", opts.statusGroup);
+    if (opts?.exclude?.length) {
+      for (const pat of opts.exclude) {
+        if (pat.trim()) qs.append("exclude", pat.trim());
+      }
+    }
+    if (opts?.focus?.length) {
+      for (const pat of opts.focus) {
+        if (pat.trim()) qs.append("focus", pat.trim());
+      }
+    }
     if (opts?.sanitize) qs.set("sanitize", "1");
-    const suffix = qs.toString() ? `?${qs.toString()}` : "";
-    const resp = await fetch(
-      `${this.baseUrl}/sessions/${encodeURIComponent(sessionId)}/export/har${suffix}`,
-      {
-        headers: { Authorization: `Bearer ${this.token}` },
-      },
-    );
+    const queryStr = qs.toString();
+    const usePostBody =
+      Boolean(opts?.flowIds && opts.flowIds.length > 50) || queryStr.length > MAX_GET_QUERY_STRING_LEN;
+    let resp: Response;
+    if (usePostBody) {
+      resp = await fetch(
+        `${this.baseUrl}/sessions/${encodeURIComponent(sessionId)}/export/har`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${this.token}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            ...(opts?.flowIds?.length ? { flow_ids: opts.flowIds } : {}),
+            ...(opts?.q?.trim() ? { q: opts.q.trim() } : {}),
+            ...(opts?.host ? { host: opts.host } : {}),
+            ...(opts?.clientIp ? { client_ip: opts.clientIp } : {}),
+            ...(opts?.protocol && opts.protocol !== "all" ? { protocol: opts.protocol } : {}),
+            ...(opts?.statusGroup && opts.statusGroup !== "all"
+              ? { status_group: opts.statusGroup }
+              : {}),
+            ...(opts?.exclude?.length
+              ? { exclude: opts.exclude.map((p) => p.trim()).filter(Boolean) }
+              : {}),
+            ...(opts?.focus?.length
+              ? { focus: opts.focus.map((p) => p.trim()).filter(Boolean) }
+              : {}),
+            sanitize: Boolean(opts?.sanitize),
+          }),
+        },
+      );
+    } else {
+      const suffix = queryStr ? `?${queryStr}` : "";
+      resp = await fetch(
+        `${this.baseUrl}/sessions/${encodeURIComponent(sessionId)}/export/har${suffix}`,
+        {
+          headers: { Authorization: `Bearer ${this.token}` },
+        },
+      );
+    }
     if (!resp.ok) {
       const text = await resp.text().catch(() => "");
       throw new Error(`Engine API ${resp.status}: ${text || resp.statusText}`);
@@ -388,7 +477,15 @@ export class EngineApiClient {
 
   getEventPayload(
     eventId: number,
-    opts?: { offset?: number; limit?: number },
+    opts?: {
+      offset?: number;
+      limit?: number;
+      decode?: EventDecodeMode;
+      view?: EventPayloadView;
+      messageType?: string | null;
+      forceBlind?: boolean;
+      signal?: AbortSignal;
+    },
   ): Promise<{
     id: number;
     flow_id: string;
@@ -396,15 +493,26 @@ export class EngineApiClient {
     offset: number;
     returned_bytes: number;
     total_bytes: number;
+    raw_size_bytes?: number;
     has_more: boolean;
     is_binary: boolean;
+    detected_encoding?: "gzip" | "zlib" | null;
+    applied_decode?: EventDecodeMode;
+    decode_ok?: boolean;
+    decode_error?: string | null;
+    view?: "text" | "hex" | "protobuf";
     content: string;
+    protobuf?: ProtobufDecodeResult | null;
   }> {
     const qs = new URLSearchParams();
     if (opts?.offset != null) qs.set("offset", String(opts.offset));
     if (opts?.limit != null) qs.set("limit", String(opts.limit));
+    if (opts?.decode) qs.set("decode", opts.decode);
+    if (opts?.view) qs.set("view", opts.view);
+    if (opts?.messageType) qs.set("message_type", opts.messageType);
+    if (opts?.forceBlind) qs.set("force_blind", "1");
     const suffix = qs.toString() ? `?${qs.toString()}` : "";
-    return this.request(`/events/${eventId}/payload${suffix}`);
+    return this.request(`/events/${eventId}/payload${suffix}`, opts?.signal ? { signal: opts.signal } : undefined);
   }
 
   async exportCurl(flowId: string): Promise<string> {
@@ -430,6 +538,15 @@ export class EngineApiClient {
 
   updateRewriteRules(config: RewriteRulesConfig): Promise<RewriteRulesConfig> {
     return this.request<RewriteRulesConfig>("/rewrite-rules", {
+      method: "PUT",
+      body: JSON.stringify(config),
+    });
+  }
+
+  updateNoCaching(
+    config: Partial<NoCachingConfig> & { enabled: boolean },
+  ): Promise<RewriteRulesConfig> {
+    return this.request<RewriteRulesConfig>("/rewrite-rules/no-caching", {
       method: "PUT",
       body: JSON.stringify(config),
     });

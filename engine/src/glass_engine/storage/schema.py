@@ -49,7 +49,8 @@ CREATE TABLE IF NOT EXISTS flows (
     is_res_streamed     INTEGER NOT NULL DEFAULT 0,
     event_count         INTEGER NOT NULL DEFAULT 0,
     app_name            TEXT,
-    tags_json           TEXT NOT NULL DEFAULT '[]'
+    tags_json           TEXT NOT NULL DEFAULT '[]',
+    timings_json        TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_flows_session_seq    ON flows(session_id, seq_id DESC);
@@ -125,6 +126,8 @@ def _migrate_db(conn: sqlite3.Connection) -> None:
     cols = {row[1] for row in conn.execute("PRAGMA table_info(flows)").fetchall()}
     if "tags_json" not in cols:
         conn.execute("ALTER TABLE flows ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]'")
+    if "timings_json" not in cols:
+        conn.execute("ALTER TABLE flows ADD COLUMN timings_json TEXT")
     session_cols = {row[1] for row in conn.execute("PRAGMA table_info(sessions)").fetchall()}
     if "source" not in session_cols:
         conn.execute("ALTER TABLE sessions ADD COLUMN source TEXT NOT NULL DEFAULT 'live'")

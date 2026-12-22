@@ -1,4 +1,4 @@
-import { Lock } from "lucide-react";
+import { Crosshair, Lock } from "lucide-react";
 import { memo } from "react";
 import { useT } from "@/i18n";
 import type { FlowSummary } from "@/types/flow";
@@ -15,6 +15,7 @@ interface FlowRowProps {
   flow: FlowSummary;
   selected: boolean;
   isDiffBase?: boolean;
+  isFocused?: boolean;
   onSelect: (id: string) => void;
   onContextMenu: (e: React.MouseEvent, flow: FlowSummary) => void;
 }
@@ -23,6 +24,7 @@ export const FlowRow = memo(function FlowRow({
   flow,
   selected,
   isDiffBase = false,
+  isFocused = false,
   onSelect,
   onContextMenu,
 }: FlowRowProps) {
@@ -67,9 +69,11 @@ export const FlowRow = memo(function FlowRow({
             ? "bg-warning-soft text-warning hover:opacity-95"
             : flow.state === "error" || flow.tls_error_category
               ? "bg-danger-soft/55 text-fg hover:bg-danger-soft/80"
-              : isPassthrough
-                ? "text-fg-muted hover:bg-surface-hover"
-                : "text-fg-secondary hover:bg-surface-hover"
+              : isFocused
+                ? "bg-cyan-soft/25 text-fg hover:bg-cyan-soft/45"
+                : isPassthrough
+                  ? "text-fg-muted hover:bg-surface-hover"
+                  : "text-fg-secondary hover:bg-surface-hover"
       }`}
     >
       {/* # Seq */}
@@ -113,8 +117,14 @@ export const FlowRow = memo(function FlowRow({
       </span>
 
       {/* Host */}
-      <span className="truncate pe-2 text-fg font-medium" title={flow.host}>
-        {flow.host}
+      <span className="flex items-center gap-1 truncate pe-2 text-fg font-medium" title={flow.host}>
+        {isFocused && (
+          <Crosshair
+            aria-label={t("scope.focusedBadge")}
+            className="h-3 w-3 shrink-0 text-cyan"
+          />
+        )}
+        <span className="truncate">{flow.host}</span>
       </span>
 
       {/* Path + inline tags */}
@@ -135,6 +145,16 @@ export const FlowRow = memo(function FlowRow({
         {tags.includes("map_remote") && (
           <span className="shrink-0 rounded bg-cyan-soft px-1 text-[9px] font-semibold text-cyan">
             REMOTE
+          </span>
+        )}
+        {tags.includes("rewritten") && (
+          <span className="shrink-0 rounded bg-orange-soft px-1 text-[9px] font-semibold text-orange">
+            REWRITE
+          </span>
+        )}
+        {tags.includes("no-cache") && (
+          <span className="shrink-0 rounded bg-cyan-soft px-1 text-[9px] font-semibold text-cyan">
+            NO-CACHE
           </span>
         )}
         {tags.includes("host_mapped") && (

@@ -25,7 +25,7 @@ from ..breakpoints import BreakpointManager, PauseIdMismatchError
 from ..ca_bundle import CaBundleError, MAX_CA_IMPORT_BYTES
 from ..code_export import export_flow_code
 from ..config import BLOB_THRESHOLD_DEFAULT
-from ..har import MAX_HAR_IMPORT_BYTES
+from ..har import MAX_HAR_EXPORT_ENTRIES, MAX_HAR_IMPORT_BYTES
 from ..host_mapping import HostMappingStore
 from ..network_profile import NetworkProfileStore
 from ..profile_bundle import export_rule_bundle, import_rule_bundle
@@ -34,21 +34,27 @@ from ..redaction import (
     build_json_outline,
     is_binary_for_redaction,
     redact_attachments_analysis,
-    redact_blind_protobuf_value,
     redact_body_text,
+    redact_decoded_binary_json,
     redact_event_record,
     redact_flow_detail,
     redact_flow_summary,
-    redact_header_mapping,
     redact_headers,
-    redact_json_value,
+    redact_protobuf_decode_result,
+    redact_rewrite_rules_snapshot,
 )
 from ..rewrite_rules import RewriteRuleStore
 from ..script_hooks import DecryptHookStore
 from ..ssl_rules import SslRuleStore
-from ..storage.reader import StorageReader
+from ..storage.reader import (
+    MAX_SCOPE_PATTERN_LENGTH,
+    MAX_SCOPE_PATTERNS,
+    StorageReader,
+    _trim_incomplete_utf8_tail,
+)
 from ..storage.writer import StorageWriter
 from ..wireguard import MAX_WIREGUARD_KEYS_BYTES, WireGuardKeysError
+from ..ws_decode import VALID_DECODE_MODES, VALID_EVENT_VIEWS
 from .ws_hub import WsHub
 
 
@@ -138,6 +144,8 @@ class EngineController(Protocol):
         client_ip: str | None = None,
         protocol: str | None = None,
         status_group: str | None = None,
+        exclude_patterns: list[str] | None = None,
+        focus_patterns: list[str] | None = None,
         sanitize: bool = False,
         reveal_headers: set[str] | None = None,
     ) -> tuple[dict[str, Any], int]: ...
@@ -903,37 +911,135 @@ def register_routes(
         await ws_hub.broadcast_immediate({"type": "session.cleared", "session_id": new_session_id})
         return web.json_response({"cleared": True, "session_id": new_session_id})
 
+    def _validate_scope_list(
+        raw_items: Any, field_name: str
+    ) -> tuple[list[str] | None, web.Response | None]:
+        if raw_items is None:
+            return None, None
+        if not isinstance(raw_items, list):
+            return None, web.json_response({"error": f"field '{field_name}' must be an array"}, status=400)
+        cleaned: list[str] = []
+        for item in raw_items:
+            if not isinstance(item, str):
+                return None, web.json_response(
+                    {"error": f"field '{field_name}' entries must be strings"}, status=400
+                )
+            val = item.strip()
+            if not val:
+                continue
+            if len(val) > MAX_SCOPE_PATTERN_LENGTH:
+                return None, web.json_response(
+                    {"error": f"'{field_name}' pattern exceeds {MAX_SCOPE_PATTERN_LENGTH} characters"},
+                    status=400,
+                )
+            cleaned.append(val)
+        if len(cleaned) > MAX_SCOPE_PATTERNS:
+            return None, web.json_response(
+                {"error": f"'{field_name}' exceeds maximum of {MAX_SCOPE_PATTERNS} patterns"},
+                status=400,
+            )
+        return (cleaned or None), None
+
     async def list_flows(request: web.Request) -> web.Response:
         redact, _reveal, err_resp = _resolve_redaction(request)
         if err_resp is not None:
             return err_resp
 
         qs = request.rel_url.query
-        cursor_raw = qs.get("cursor_seq")
-        cursor_seq = _parse_int(cursor_raw, -1) if cursor_raw else None
-        if cursor_seq is not None and cursor_seq < 0:
-            cursor_seq = None
+        cursor_seq: int | None = None
+        since_ms: int | None = None
+        target_session_id = controller.session_id
+        limit = 200
+        q_param: str | None = None
+        host_param: str | None = None
+        client_ip_param: str | None = None
+        protocol_param: str | None = None
+        status_group_param: str | None = None
+        method_param: str | None = None
+        exclude_patterns: list[str] | None = None
+        focus_patterns: list[str] | None = None
 
-        since_raw = qs.get("since_ms")
-        since_ms = _parse_int(since_raw, -1) if since_raw else None
-        if since_ms is not None and since_ms <= 0:
-            since_ms = None
+        if request.method == "POST":
+            try:
+                body = await request.json()
+            except Exception:  # noqa: BLE001
+                return web.json_response({"error": "invalid json body"}, status=400)
+            if not isinstance(body, dict):
+                return web.json_response({"error": "expected json object"}, status=400)
+            raw_sid = body.get("session_id")
+            if isinstance(raw_sid, str) and raw_sid.strip():
+                target_session_id = raw_sid.strip()
+            raw_cursor = body.get("cursor_seq")
+            if isinstance(raw_cursor, int) and not isinstance(raw_cursor, bool) and raw_cursor >= 0:
+                cursor_seq = raw_cursor
+            raw_since = body.get("since_ms")
+            if isinstance(raw_since, int) and not isinstance(raw_since, bool) and raw_since > 0:
+                since_ms = raw_since
+            raw_limit = body.get("limit")
+            if isinstance(raw_limit, int) and not isinstance(raw_limit, bool):
+                limit = raw_limit
+            if isinstance(body.get("q"), str):
+                q_param = body["q"]
+            if isinstance(body.get("host"), str):
+                host_param = body["host"]
+            if isinstance(body.get("client_ip"), str):
+                client_ip_param = body["client_ip"]
+            if isinstance(body.get("protocol"), str):
+                protocol_param = body["protocol"]
+            if isinstance(body.get("status_group"), str):
+                status_group_param = body["status_group"]
+            if isinstance(body.get("method"), str):
+                method_param = body["method"]
+            exclude_patterns, err = _validate_scope_list(body.get("exclude"), "exclude")
+            if err is not None:
+                return err
+            focus_patterns, err = _validate_scope_list(body.get("focus"), "focus")
+            if err is not None:
+                return err
+        else:
+            cursor_raw = qs.get("cursor_seq")
+            cursor_seq = _parse_int(cursor_raw, -1) if cursor_raw else None
+            if cursor_seq is not None and cursor_seq < 0:
+                cursor_seq = None
 
-        target_session_id = (qs.get("session_id") or "").strip() or controller.session_id
-        limit = _parse_int(qs.get("limit"), 200)
-        result = await asyncio.to_thread(
-            reader.query_flows,
-            session_id=target_session_id,
-            cursor_seq=cursor_seq,
-            limit=limit,
-            q=qs.get("q"),
-            host=qs.get("host"),
-            client_ip=qs.get("client_ip"),
-            protocol=qs.get("protocol"),
-            status_group=qs.get("status_group"),
-            method=qs.get("method"),
-            since_ms=since_ms,
-        )
+            since_raw = qs.get("since_ms")
+            since_ms = _parse_int(since_raw, -1) if since_raw else None
+            if since_ms is not None and since_ms <= 0:
+                since_ms = None
+
+            target_session_id = (qs.get("session_id") or "").strip() or controller.session_id
+            limit = _parse_int(qs.get("limit"), 200)
+            q_param = qs.get("q")
+            host_param = qs.get("host")
+            client_ip_param = qs.get("client_ip")
+            protocol_param = qs.get("protocol")
+            status_group_param = qs.get("status_group")
+            method_param = qs.get("method")
+            exclude_patterns, err = _validate_scope_list(qs.getall("exclude", []) or None, "exclude")
+            if err is not None:
+                return err
+            focus_patterns, err = _validate_scope_list(qs.getall("focus", []) or None, "focus")
+            if err is not None:
+                return err
+
+        try:
+            result = await asyncio.to_thread(
+                reader.query_flows,
+                session_id=target_session_id,
+                cursor_seq=cursor_seq,
+                limit=limit,
+                q=q_param,
+                host=host_param,
+                client_ip=client_ip_param,
+                protocol=protocol_param,
+                status_group=status_group_param,
+                method=method_param,
+                since_ms=since_ms,
+                exclude_patterns=exclude_patterns,
+                focus_patterns=focus_patterns,
+            )
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
         if redact:
             result = {
                 **result,
@@ -1016,26 +1122,103 @@ def register_routes(
             return web.json_response({"error": "session not found"}, status=404)
         return web.json_response({"deleted": True, "session_id": session_id})
 
+    def _parse_export_flow_ids(raw_ids: Any) -> tuple[list[str] | None, web.Response | None]:
+        if not isinstance(raw_ids, list):
+            return None, web.json_response({"error": "field 'flow_ids' must be an array"}, status=400)
+        cleaned_ids: list[str] = []
+        for fid in raw_ids:
+            if not isinstance(fid, str) or not fid.strip():
+                return None, web.json_response(
+                    {"error": "field 'flow_ids' must contain only non-empty strings"},
+                    status=400,
+                )
+            cleaned_ids.append(fid.strip())
+        if not cleaned_ids:
+            return None, web.json_response(
+                {"error": "field 'flow_ids' must contain at least one flow id"},
+                status=400,
+            )
+        if len(cleaned_ids) > MAX_HAR_EXPORT_ENTRIES:
+            return None, web.json_response(
+                {"error": f"flow_ids exceeds maximum of {MAX_HAR_EXPORT_ENTRIES} entries"},
+                status=400,
+            )
+        return cleaned_ids, None
+
     async def export_har(request: web.Request) -> web.Response:
         sanitize, reveal_headers, err_resp = _resolve_redaction(request, default_for_session=False, query_key="sanitize")
         if err_resp is not None:
             return err_resp
         session_id = request.match_info["session_id"]
         qs = request.rel_url.query
-        flow_ids_raw = qs.get("flow_ids")
-        flow_ids = [fid.strip() for fid in flow_ids_raw.split(",") if fid.strip()] if flow_ids_raw else None
+        flow_ids: list[str] | None = None
+        if "flow_ids" in qs:
+            flow_ids_raw = qs.get("flow_ids") or ""
+            cleaned_qs_ids = [fid.strip() for fid in flow_ids_raw.split(",") if fid.strip()]
+            flow_ids, err = _parse_export_flow_ids(cleaned_qs_ids)
+            if err is not None:
+                return err
+
+        q_param = qs.get("q")
+        host_param = qs.get("host")
+        client_ip_param = qs.get("client_ip")
+        protocol_param = qs.get("protocol")
+        status_group_param = qs.get("status_group")
+        exclude_patterns, err = _validate_scope_list(qs.getall("exclude", []) or None, "exclude")
+        if err is not None:
+            return err
+        focus_patterns, err = _validate_scope_list(qs.getall("focus", []) or None, "focus")
+        if err is not None:
+            return err
+
+        if request.method == "POST":
+            try:
+                body = await request.json()
+            except Exception:  # noqa: BLE001
+                return web.json_response({"error": "invalid json body"}, status=400)
+            if not isinstance(body, dict):
+                return web.json_response({"error": "expected json object"}, status=400)
+            if "flow_ids" in body:
+                flow_ids, err = _parse_export_flow_ids(body["flow_ids"])
+                if err is not None:
+                    return err
+            if isinstance(body.get("q"), str):
+                q_param = body["q"]
+            if isinstance(body.get("host"), str):
+                host_param = body["host"]
+            if isinstance(body.get("client_ip"), str):
+                client_ip_param = body["client_ip"]
+            if isinstance(body.get("protocol"), str):
+                protocol_param = body["protocol"]
+            if isinstance(body.get("status_group"), str):
+                status_group_param = body["status_group"]
+            if "exclude" in body:
+                exclude_patterns, err = _validate_scope_list(body.get("exclude"), "exclude")
+                if err is not None:
+                    return err
+            if "focus" in body:
+                focus_patterns, err = _validate_scope_list(body.get("focus"), "focus")
+                if err is not None:
+                    return err
+            if isinstance(body.get("sanitize"), bool) and request.get(AUTH_PRINCIPAL_KEY, "session") != "cli":
+                sanitize = body["sanitize"]
+
         try:
             har_doc, count = await controller.export_har(
                 session_id,
                 flow_ids=flow_ids,
-                q=qs.get("q"),
-                host=qs.get("host"),
-                client_ip=qs.get("client_ip"),
-                protocol=qs.get("protocol"),
-                status_group=qs.get("status_group"),
+                q=q_param,
+                host=host_param,
+                client_ip=client_ip_param,
+                protocol=protocol_param,
+                status_group=status_group_param,
+                exclude_patterns=exclude_patterns,
+                focus_patterns=focus_patterns,
                 sanitize=sanitize,
                 reveal_headers=reveal_headers,
             )
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
         except KeyError as exc:
             return web.json_response({"error": str(exc)}, status=404)
         except Exception as exc:  # noqa: BLE001
@@ -1664,7 +1847,7 @@ def register_routes(
         return web.json_response({"flow_id": flow_id, "events": events})
 
     async def get_event_payload(request: web.Request) -> web.Response:
-        redact, _reveal, err_resp = _resolve_redaction(request)
+        redact, reveal_headers, err_resp = _resolve_redaction(request)
         if err_resp is not None:
             return err_resp
         event_id = _parse_int(request.match_info["event_id"], -1)
@@ -1673,19 +1856,124 @@ def register_routes(
         qs = request.rel_url.query
         offset = max(0, _parse_int(qs.get("offset"), 0))
         limit = max(1, _parse_int(qs.get("limit"), BLOB_THRESHOLD_DEFAULT))
+        decode_mode = (qs.get("decode") or "none").strip().lower()
+        if decode_mode not in VALID_DECODE_MODES:
+            return web.json_response({"error": "invalid decode parameter"}, status=400)
+        view_mode = (qs.get("view") or "auto").strip().lower()
+        if view_mode not in VALID_EVENT_VIEWS:
+            return web.json_response({"error": "invalid view parameter"}, status=400)
+        message_type = qs.get("message_type") or None
+        force_blind = qs.get("force_blind", "").lower() in ("1", "true", "yes")
+
+        proto_schemas = getattr(controller, "proto_schemas", None)
+
         if redact:
+            if view_mode == "hex":
+                return web.json_response(
+                    {
+                        "error": "Hex event payloads cannot be redacted; pass redact=false (requires allow_cli_unredacted=true).",
+                        "code": "REDACTION_ENFORCED",
+                    },
+                    status=403,
+                )
+            if view_mode == "protobuf":
+                if message_type is not None or force_blind:
+                    return web.json_response(
+                        {
+                            "error": "Overriding Protobuf message_type or force_blind on event payloads is forbidden while redaction is active; pass redact=false (requires allow_cli_unredacted=true).",
+                            "code": "REDACTION_ENFORCED",
+                        },
+                        status=403,
+                    )
+                pb_payload = await asyncio.to_thread(
+                    reader.get_event_payload,
+                    event_id,
+                    0,
+                    2 * 1024 * 1024,
+                    decode=decode_mode,
+                    view="protobuf",
+                    proto_schemas=proto_schemas,
+                    message_type=None,
+                    force_blind=force_blind,
+                )
+                if pb_payload is None:
+                    return web.json_response({"error": "event not found"}, status=404)
+                pb_payload = dict(pb_payload)
+                pb_res = pb_payload.get("protobuf")
+                if isinstance(pb_res, dict):
+                    redacted_pb = redact_protobuf_decode_result(
+                        pb_res, reveal_headers=reveal_headers
+                    )
+                    pb_payload["protobuf"] = redacted_pb
+                    pb_payload["content"] = str(redacted_pb.get("formatted_json") or "") if redacted_pb.get("ok") else ""
+                pb_payload["redacted"] = True
+                return web.json_response(pb_payload)
+
             # Always load from offset 0 (bounded to 2 MiB) and redact BEFORE slicing so `?offset=1`
             # cannot drop leading `{` and bypass JSON redaction.
-            full_payload = await asyncio.to_thread(reader.get_event_payload, event_id, 0, 2 * 1024 * 1024)
+            full_payload = await asyncio.to_thread(
+                reader.get_event_payload,
+                event_id,
+                0,
+                2 * 1024 * 1024,
+                decode=decode_mode,
+                view=view_mode,
+                proto_schemas=proto_schemas,
+            )
             if full_payload is None:
                 return web.json_response({"error": "event not found"}, status=404)
-            if full_payload.get("is_binary"):
+            is_opaque_binary = (
+                full_payload.get("view") == "hex"
+                or (
+                    bool(full_payload.get("is_binary"))
+                    and full_payload.get("applied_decode") == "none"
+                )
+                or (
+                    full_payload.get("applied_decode") != "none"
+                    and full_payload.get("is_readable_text") is False
+                )
+            )
+            if is_opaque_binary:
                 return web.json_response(
                     {
                         "error": "Binary event payloads cannot be redacted; pass redact=false (requires allow_cli_unredacted=true).",
                         "code": "REDACTION_ENFORCED",
                     },
                     status=403,
+                )
+            if bool(full_payload.get("is_binary")):
+                # Default-deny decoded binary payloads unless complete structured JSON was parsed and redacted.
+                if bool(full_payload.get("has_more")):
+                    return web.json_response(
+                        {
+                            "error": "Truncated decoded binary event payloads cannot be safely redacted; pass redact=false (requires allow_cli_unredacted=true).",
+                            "code": "REDACTION_ENFORCED",
+                        },
+                        status=403,
+                    )
+                redacted_json = redact_decoded_binary_json(str(full_payload.get("content") or ""))
+                if redacted_json is None:
+                    return web.json_response(
+                        {
+                            "error": "Non-JSON decoded binary event payloads cannot be safely redacted; pass redact=false (requires allow_cli_unredacted=true).",
+                            "code": "REDACTION_ENFORCED",
+                        },
+                        status=403,
+                    )
+                redacted_bytes = redacted_json.encode("utf-8")
+                sliced = redacted_bytes[offset : offset + limit]
+                if (offset + len(sliced)) < len(redacted_bytes):
+                    sliced = _trim_incomplete_utf8_tail(sliced)
+                return web.json_response(
+                    {
+                        **full_payload,
+                        "offset": offset,
+                        "content": sliced.decode("utf-8", errors="replace"),
+                        "returned_bytes": len(sliced),
+                        "total_bytes": len(redacted_bytes),
+                        "has_more": (offset + len(sliced)) < len(redacted_bytes),
+                        "redacted": True,
+                    }
                 )
             raw_content = str(full_payload.get("content") or "").encode("utf-8")
             payload = _apply_paged_text_redaction(
@@ -1699,7 +1987,17 @@ def register_routes(
             )
             return web.json_response(payload)
 
-        payload = await asyncio.to_thread(reader.get_event_payload, event_id, offset, limit)
+        payload = await asyncio.to_thread(
+            reader.get_event_payload,
+            event_id,
+            offset,
+            limit,
+            decode=decode_mode,
+            view=view_mode,
+            proto_schemas=proto_schemas,
+            message_type=message_type,
+            force_blind=force_blind,
+        )
         if payload is None:
             return web.json_response({"error": "event not found"}, status=404)
         return web.json_response(payload)
@@ -1747,13 +2045,28 @@ def register_routes(
 
     # --- Phase 3: Map Local / Map Remote ---
 
-    async def get_rewrite_rules(_request: web.Request) -> web.Response:
-        return web.json_response(controller.rewrite_rules.snapshot())
+    async def get_rewrite_rules(request: web.Request) -> web.Response:
+        redact, reveal, err_resp = _resolve_redaction(request)
+        if err_resp is not None:
+            return err_resp
+        snap = controller.rewrite_rules.snapshot()
+        if redact:
+            snap = redact_rewrite_rules_snapshot(snap, reveal_headers=reveal)
+        return web.json_response(snap)
 
-    async def list_ephemeral_rewrite_rules(_request: web.Request) -> web.Response:
-        return web.json_response(controller.rewrite_rules.list_ephemeral())
+    async def list_ephemeral_rewrite_rules(request: web.Request) -> web.Response:
+        redact, reveal, err_resp = _resolve_redaction(request)
+        if err_resp is not None:
+            return err_resp
+        ephemeral = controller.rewrite_rules.list_ephemeral()
+        if redact:
+            ephemeral = redact_rewrite_rules_snapshot(ephemeral, reveal_headers=reveal)
+        return web.json_response(ephemeral)
 
     async def add_ephemeral_rewrite_rule(request: web.Request) -> web.Response:
+        redact, reveal, err_resp = _resolve_redaction(request)
+        if err_resp is not None:
+            return err_resp
         try:
             body = await request.json()
         except Exception:  # noqa: BLE001
@@ -1776,20 +2089,36 @@ def register_routes(
         except ValueError as exc:
             return web.json_response({"error": str(exc)}, status=400)
         await ws_hub.broadcast_immediate({"type": "rewrite_rules.changed", "rewrite_rules": snap})
-        return web.json_response({"rule": rule_dict, "rewrite_rules": snap}, status=201)
+        if redact:
+            resp_snap = redact_rewrite_rules_snapshot(snap, reveal_headers=reveal)
+            bucket_key = "map_remote_rules" if kind == "map_remote" else "map_local_rules"
+            redacted_bucket = redact_rewrite_rules_snapshot({bucket_key: [rule_dict]}, reveal_headers=reveal)
+            resp_rule = (redacted_bucket.get(bucket_key) or [rule_dict])[0]
+        else:
+            resp_snap = snap
+            resp_rule = rule_dict
+        return web.json_response({"rule": resp_rule, "rewrite_rules": resp_snap}, status=201)
 
     async def delete_ephemeral_rewrite_rule(request: web.Request) -> web.Response:
+        redact, reveal, err_resp = _resolve_redaction(request)
+        if err_resp is not None:
+            return err_resp
         rule_id = request.match_info["rule_id"]
         removed, snap = controller.rewrite_rules.remove_ephemeral(rule_id)
         if not removed:
             return web.json_response({"error": f"ephemeral rule '{rule_id}' not found"}, status=404)
         await ws_hub.broadcast_immediate({"type": "rewrite_rules.changed", "rewrite_rules": snap})
-        return web.json_response({"deleted": True, "rule_id": rule_id, "rewrite_rules": snap})
+        resp_snap = redact_rewrite_rules_snapshot(snap, reveal_headers=reveal) if redact else snap
+        return web.json_response({"deleted": True, "rule_id": rule_id, "rewrite_rules": resp_snap})
 
-    async def clear_ephemeral_rewrite_rules(_request: web.Request) -> web.Response:
+    async def clear_ephemeral_rewrite_rules(request: web.Request) -> web.Response:
+        redact, reveal, err_resp = _resolve_redaction(request)
+        if err_resp is not None:
+            return err_resp
         cleared, snap = controller.rewrite_rules.clear_ephemeral()
         await ws_hub.broadcast_immediate({"type": "rewrite_rules.changed", "rewrite_rules": snap})
-        return web.json_response({"cleared": cleared, "rewrite_rules": snap})
+        resp_snap = redact_rewrite_rules_snapshot(snap, reveal_headers=reveal) if redact else snap
+        return web.json_response({"cleared": cleared, "rewrite_rules": resp_snap})
 
     async def update_rewrite_rules(request: web.Request) -> web.Response:
         try:
@@ -1798,12 +2127,86 @@ def register_routes(
             return web.json_response({"error": "invalid json body"}, status=400)
         if not isinstance(body, dict):
             return web.json_response({"error": "expected json object"}, status=400)
+
+        map_local_enabled: bool | None = None
+        if "map_local_enabled" in body:
+            if not isinstance(body["map_local_enabled"], bool):
+                return web.json_response({"error": "field 'map_local_enabled' must be a boolean"}, status=400)
+            map_local_enabled = body["map_local_enabled"]
+
+        map_remote_enabled: bool | None = None
+        if "map_remote_enabled" in body:
+            if not isinstance(body["map_remote_enabled"], bool):
+                return web.json_response({"error": "field 'map_remote_enabled' must be a boolean"}, status=400)
+            map_remote_enabled = body["map_remote_enabled"]
+
+        map_local_rules: list[Any] | None = None
+        if "map_local_rules" in body:
+            if not isinstance(body["map_local_rules"], list):
+                return web.json_response({"error": "field 'map_local_rules' must be an array"}, status=400)
+            map_local_rules = body["map_local_rules"]
+
+        map_remote_rules: list[Any] | None = None
+        if "map_remote_rules" in body:
+            if not isinstance(body["map_remote_rules"], list):
+                return web.json_response({"error": "field 'map_remote_rules' must be an array"}, status=400)
+            map_remote_rules = body["map_remote_rules"]
+
+        modify_enabled: bool | None = None
+        if "modify_enabled" in body:
+            if not isinstance(body["modify_enabled"], bool):
+                return web.json_response({"error": "field 'modify_enabled' must be a boolean"}, status=400)
+            modify_enabled = body["modify_enabled"]
+
+        modify_rules: list[Any] | None = None
+        if "modify_rules" in body:
+            if not isinstance(body["modify_rules"], list):
+                return web.json_response({"error": "field 'modify_rules' must be an array"}, status=400)
+            modify_rules = body["modify_rules"]
+
+        no_caching: dict[str, Any] | None = None
+        if "no_caching" in body:
+            if not isinstance(body["no_caching"], dict):
+                return web.json_response({"error": "field 'no_caching' must be an object"}, status=400)
+            no_caching = body["no_caching"]
+
         try:
             snap = controller.rewrite_rules.replace(
-                map_local_enabled=bool(body.get("map_local_enabled", True)),
-                map_remote_enabled=bool(body.get("map_remote_enabled", True)),
-                map_local_rules=body.get("map_local_rules", []) if isinstance(body.get("map_local_rules"), list) else [],
-                map_remote_rules=body.get("map_remote_rules", []) if isinstance(body.get("map_remote_rules"), list) else [],
+                map_local_enabled=map_local_enabled,
+                map_remote_enabled=map_remote_enabled,
+                map_local_rules=map_local_rules,
+                map_remote_rules=map_remote_rules,
+                modify_enabled=modify_enabled,
+                modify_rules=modify_rules,
+                no_caching=no_caching,
+            )
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        await ws_hub.broadcast_immediate({"type": "rewrite_rules.changed", "rewrite_rules": snap})
+        return web.json_response(snap)
+
+    async def update_no_caching(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            return web.json_response({"error": "invalid json body"}, status=400)
+        if not isinstance(body, dict) or not isinstance(body.get("enabled"), bool):
+            return web.json_response({"error": "boolean field 'enabled' is required"}, status=400)
+        scope: str | None = None
+        if "scope" in body:
+            if not isinstance(body["scope"], str):
+                return web.json_response({"error": "field 'scope' must be a string"}, status=400)
+            scope = body["scope"]
+        patterns: list[Any] | None = None
+        if "patterns" in body:
+            if not isinstance(body["patterns"], list):
+                return web.json_response({"error": "field 'patterns' must be an array"}, status=400)
+            patterns = body["patterns"]
+        try:
+            snap = controller.rewrite_rules.update_no_caching(
+                enabled=body["enabled"],
+                scope=scope,
+                patterns=patterns,
             )
         except ValueError as exc:
             return web.json_response({"error": str(exc)}, status=400)
@@ -2039,6 +2442,28 @@ def register_routes(
         qs = request.rel_url.query
         message_type = qs.get("message_type") or None
         force_blind = qs.get("force_blind", "").lower() in ("1", "true", "yes")
+        if redact and force_blind:
+            return web.json_response(
+                {
+                    "error": "Bypassing Protobuf schema with force_blind is forbidden while redaction is active; pass redact=false (requires allow_cli_unredacted=true).",
+                    "code": "REDACTION_ENFORCED",
+                },
+                status=403,
+            )
+        resolved_cand: str | None = None
+        if redact and message_type is not None:
+            with controller.proto_schemas._lock:
+                cand = controller.proto_schemas._resolve_type(message_type.strip(), "")
+                if cand in controller.proto_schemas._messages:
+                    resolved_cand = cand
+            if resolved_cand is None:
+                return web.json_response(
+                    {
+                        "error": "Unknown Protobuf message_type (blind fallback) is forbidden while redaction is active; pass redact=false (requires allow_cli_unredacted=true).",
+                        "code": "REDACTION_ENFORCED",
+                    },
+                    status=403,
+                )
 
         await writer.flush()
         detail = await asyncio.to_thread(reader.get_flow_detail, flow_id)
@@ -2050,6 +2475,29 @@ def register_routes(
 
         headers_list = detail["req_headers"] if side == "request" else detail["res_headers"]
         grpc_enc = next((v for k, v in headers_list if k.lower() == "grpc-encoding"), None)
+        flow_context = {
+            "side": side,
+            "method": detail["method"],
+            "url": detail["url"],
+            "host": detail["host"],
+            "path": detail["path"],
+        }
+        if redact and resolved_cand is not None:
+            mapped_msg = controller.proto_schemas.resolve_message_for_flow(
+                side=side,
+                method=detail["method"],
+                url=detail["url"],
+                host=detail["host"],
+                path=detail["path"],
+            )
+            if mapped_msg is not None and resolved_cand != mapped_msg:
+                return web.json_response(
+                    {
+                        "error": "Overriding a configured Protobuf schema mapping with a different message_type is forbidden while redaction is active; pass redact=false (requires allow_cli_unredacted=true).",
+                        "code": "REDACTION_ENFORCED",
+                    },
+                    status=403,
+                )
         res = await asyncio.to_thread(
             controller.proto_schemas.decode_payload,
             raw_body["data"],
@@ -2057,41 +2505,10 @@ def register_routes(
             grpc_encoding=grpc_enc,
             message_type=message_type,
             force_blind=force_blind,
-            flow_context={
-                "side": side,
-                "method": detail["method"],
-                "url": detail["url"],
-                "host": detail["host"],
-                "path": detail["path"],
-            },
+            flow_context=flow_context,
         )
         if redact and isinstance(res, dict):
-            res = dict(res)
-            schema_applied = bool(res.get("schema_applied"))
-            if isinstance(res.get("trailers"), dict):
-                res["trailers"] = redact_header_mapping(res["trailers"], reveal_headers=reveal_headers)
-            elif isinstance(res.get("trailers"), list):
-                res["trailers"] = redact_headers(res["trailers"], reveal_headers=reveal_headers)
-            if "decoded" in res and res["decoded"] is not None:
-                if schema_applied:
-                    dec = redact_json_value(res["decoded"])
-                    if isinstance(dec, dict) and isinstance(dec.get("trailers"), dict):
-                        dec = dict(dec)
-                        dec["trailers"] = redact_header_mapping(
-                            dec["trailers"], reveal_headers=reveal_headers
-                        )
-                    res["decoded"] = dec
-                else:
-                    res["decoded"] = redact_blind_protobuf_value(
-                        res["decoded"], reveal_headers=reveal_headers
-                    )
-                formatted = json.dumps(res["decoded"], ensure_ascii=False, indent=2)
-                if len(formatted) > 65536:
-                    formatted = formatted[:65536] + "\n... [truncated]"
-                res["formatted_json"] = formatted
-            elif isinstance(res.get("formatted_json"), str):
-                res["formatted_json"] = redact_body_text(res["formatted_json"], "application/json")
-            res["redacted"] = True
+            res = redact_protobuf_decode_result(res, reveal_headers=reveal_headers)
         return web.json_response(res)
 
     async def get_proto_schemas(_request: web.Request) -> web.Response:
@@ -2435,6 +2852,7 @@ def register_routes(
     app.router.add_delete("/api/v1/ssl-rules/ephemeral", clear_ephemeral_ssl_rules)
     app.router.add_get("/api/v1/rewrite-rules", get_rewrite_rules)
     app.router.add_put("/api/v1/rewrite-rules", update_rewrite_rules)
+    app.router.add_put("/api/v1/rewrite-rules/no-caching", update_no_caching)
     app.router.add_get("/api/v1/rewrite-rules/ephemeral", list_ephemeral_rewrite_rules)
     app.router.add_post("/api/v1/rewrite-rules/ephemeral", add_ephemeral_rewrite_rule)
     app.router.add_delete("/api/v1/rewrite-rules/ephemeral", clear_ephemeral_rewrite_rules)
@@ -2461,12 +2879,14 @@ def register_routes(
     app.router.add_post("/api/v1/rules-bundle/export", export_rules_bundle_handler)
     app.router.add_post("/api/v1/rules-bundle/import", import_rules_bundle_handler)
     app.router.add_get("/api/v1/flows", list_flows)
+    app.router.add_post("/api/v1/flows/query", list_flows)
     app.router.add_get("/api/v1/flows/facets", get_facets)
     app.router.add_get("/api/v1/sessions", list_sessions)
     app.router.add_post("/api/v1/sessions", create_session)
     app.router.add_patch("/api/v1/sessions/{session_id}", patch_session)
     app.router.add_delete("/api/v1/sessions/{session_id}", delete_session)
     app.router.add_get("/api/v1/sessions/{session_id}/export/har", export_har)
+    app.router.add_post("/api/v1/sessions/{session_id}/export/har", export_har)
     app.router.add_post("/api/v1/sessions/import/har", import_har)
     app.router.add_post("/api/v1/storage/prune", prune_storage)
     app.router.add_put("/api/v1/storage/quotas", update_storage_quotas)

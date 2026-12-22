@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import ipaddress
+import math
 import socket
 import sys
 import time
@@ -19,6 +20,7 @@ from aioquic.quic.packet import PACKET_TYPE_INITIAL, pull_quic_header
 from mitmproxy import connection as mitm_connection
 from mitmproxy import flow as mitm_flow
 from mitmproxy import http, tls
+from mitmproxy.net.http import status_codes as mitm_status_codes
 from mitmproxy.proxy import events as proxy_events
 from mitmproxy.proxy import layer, layers, mode_specs, server_hooks
 from mitmproxy.proxy.layers import http as http_layer
@@ -66,23 +68,37 @@ from .onboarding import (
     load_authoritative_public_cert_pem,
     render_onboarding_html,
 )
-from .rewrite_rules import RewriteRuleStore, compute_remote_target_url
+from .rewrite_rules import (
+    MAX_BODY_REPLACE_BYTES,
+    NO_CACHE_REQUEST_REMOVE_HEADERS,
+    NO_CACHE_RESPONSE_REMOVE_HEADERS,
+    ModifyAction,
+    ModifyRule,
+    RewriteRuleStore,
+    apply_body_replace_text,
+    compute_remote_target_url,
+    is_binary_content_type,
+)
 from .sse_parser import SSEParser
 from .ssl_rules import SslRuleStore
 from .storage.writer import StorageWriter, _sanitize_opt_text, _sanitize_text
+from .ws_decode import try_auto_decode_ws_frame
 
 
 _MAX_DECODED_BODY_BYTES = 10 * 1024 * 1024  # 10 MiB decompression cap
 _MAX_BUFFERED_RULE_REQUEST_BYTES = 25 * 1024 * 1024  # 25 MiB safety cap for Map Local / Request Breakpoint uploads
 
 
-def _install_per_flow_stream_guard() -> None:
-    """Allow GlassAddon to hold specific Map Local / Breakpoint uploads out of upstream streaming.
+def _is_bodyless_status(status_code: int) -> bool:
+    return status_code in (204, 304) or (100 <= status_code < 200)
 
-    mitmproxy's built-in `HttpStream.check_body_size` re-checks `stream_large_bodies` on every
-    `RequestData` chunk and immediately begins streaming to the original upstream once buffered bytes
-    exceed 5 MiB. Marking a matched flow with `flow.metadata["glass_no_request_stream"] = True` keeps
-    the upload buffered locally (capped at 25 MiB) so zero bytes ever reach the original upstream.
+
+def _install_per_flow_stream_guard() -> None:
+    """Install minimal per-flow mitmproxy HttpStream guards:
+    1. Hold Map Local / Request Breakpoint uploads out of upstream streaming (up to 25 MiB cap).
+    2. When a Rewrite `status_set` rule rewrites a response to a bodyless status (204 / 304),
+       immediately cancel any remaining upstream response body and emit a complete end_stream=True
+       final response to the client (preventing ReceiveBuffer OOM, SSE hangs, and H2 length errors).
     """
     orig = http_layer.HttpStream.check_body_size
     if getattr(orig, "_glass_guarded", False):
@@ -109,10 +125,86 @@ def _install_per_flow_stream_guard() -> None:
                 flow_obj.live = False
                 return True
             return False
+        if not request and flow_obj is not None and flow_obj.metadata.get("glass_strip_response_body"):
+            buf = getattr(self, "response_body_buf", None)
+            if buf is not None and hasattr(buf, "clear"):
+                buf.clear()
+            return False
         return (yield from orig(self, request))
 
+    orig_wait_res_headers = http_layer.HttpStream.state_wait_for_response_headers
+
+    @http_layer.expect(http_layer.ResponseHeaders)
+    def _guarded_state_wait_for_response_headers(self: Any, event: Any) -> Any:
+        self.flow.response = event.response
+
+        if not event.end_stream and (yield from self.check_body_size(False)):
+            return
+        if (yield from self.check_invalid(False)):
+            return
+
+        yield http_layer.HttpResponseHeadersHook(self.flow)
+        if (yield from self.check_killed(True)):
+            return
+
+        if self.flow.metadata.get("glass_strip_response_body"):
+            self.flow.response.stream = False
+            self.flow.response.data.content = b""
+            self.flow.response.trailers = None
+            buf = getattr(self, "response_body_buf", None)
+            if buf is not None and hasattr(buf, "clear"):
+                buf.clear()
+            if not event.end_stream:
+                self.flow.metadata["glass_response_cancelled"] = True
+                yield http_layer.SendHttp(
+                    http_layer.RequestProtocolError(
+                        self.stream_id,
+                        "Upstream response body cancelled after bodyless status rewrite",
+                        http_layer.ErrorCode.CANCEL,
+                    ),
+                    self.context.server,
+                )
+                yield from self.send_response(already_streamed=False)
+                return
+            # When event.end_stream is already True (e.g. 200 Content-Length: 0), mitmproxy
+            # immediately delivers a queued ResponseEndOfMessage; let state_consume_response_body
+            # consume it and emit send_response() once without hitting state_done twice.
+            self.server_state = self.state_consume_response_body
+            return
+
+        if self.flow.response.stream and not event.end_stream:
+            yield from self.start_response_stream()
+        else:
+            self.server_state = self.state_consume_response_body
+
+    orig_handle_event = http_layer.HttpStream._handle_event
+
+    @http_layer.expect(proxy_events.Start, http_layer.HttpEvent)
+    def _guarded_handle_event(self: Any, event: Any) -> Any:
+        flow_obj = getattr(self, "flow", None)
+        if (
+            flow_obj is not None
+            and flow_obj.metadata.get("glass_response_cancelled")
+            and self.server_state == self.state_done
+            and isinstance(
+                event,
+                (
+                    http_layer.ResponseData,
+                    http_layer.ResponseTrailers,
+                    http_layer.ResponseEndOfMessage,
+                    http_layer.ResponseProtocolError,
+                ),
+            )
+        ):
+            return
+        yield from orig_handle_event(self, event)
+
     _guarded_check_body_size._glass_guarded = True  # type: ignore[attr-defined]
+    _guarded_state_wait_for_response_headers._glass_guarded = True  # type: ignore[attr-defined]
+    _guarded_handle_event._glass_guarded = True  # type: ignore[attr-defined]
     http_layer.HttpStream.check_body_size = _guarded_check_body_size  # type: ignore[method-assign]
+    http_layer.HttpStream.state_wait_for_response_headers = _guarded_state_wait_for_response_headers  # type: ignore[method-assign]
+    http_layer.HttpStream._handle_event = _guarded_handle_event  # type: ignore[method-assign]
 
 
 def _handoff_quic_layer_to_raw_udp(layer_self: Any, datagrams: list[bytes]) -> Any:
@@ -485,18 +577,26 @@ def _decode_single_encoding_bounded(raw: bytes, enc: str, max_bytes: int) -> tup
     return raw[:max_bytes], True
 
 
-def _strip_bodyless_response(resp: http.Response, *, request_method: str) -> None:
+def _strip_bodyless_response(
+    resp: http.Response,
+    *,
+    request_method: str,
+    strip_304_content_length: bool = False,
+) -> None:
     """Enforce RFC 9110 no-body semantics AFTER Content-Encoding has run in Response.make.
 
-    - 204 / 304 / 1xx carry zero raw_content bytes; 204 & 1xx also drop Content-Length / Transfer-Encoding.
+    - 204 / 304 / 1xx carry zero raw_content bytes and no trailers; 204 & 1xx always drop
+      Content-Length / Transfer-Encoding; 304 drops Transfer-Encoding (and drops stale
+      Content-Length when status was rewritten from a body-carrying response).
     - HEAD carries zero raw_content bytes while preserving the encoded GET Content-Length header.
     """
     status_code = resp.status_code
-    if status_code in (204, 304) or (100 <= status_code < 200):
+    if _is_bodyless_status(status_code):
         resp.raw_content = b""
-        if status_code == 204 or (100 <= status_code < 200):
+        resp.trailers = None
+        resp.headers.pop("transfer-encoding", None)
+        if status_code == 204 or (100 <= status_code < 200) or (status_code == 304 and strip_304_content_length):
             resp.headers.pop("content-length", None)
-            resp.headers.pop("transfer-encoding", None)
     elif request_method.upper() == "HEAD":
         resp.raw_content = b""
 
@@ -568,7 +668,11 @@ def _classify_tls_error(message: str) -> str | None:
     return None
 
 
-def _safe_decode_body(message: http.Message) -> tuple[bytes, int, str | None, bool]:
+def _safe_decode_body(
+    message: http.Message,
+    *,
+    max_bytes: int = _MAX_DECODED_BODY_BYTES,
+) -> tuple[bytes, int, str | None, bool]:
     raw = message.raw_content
     if raw is None:
         return b"", 0, message.headers.get("content-encoding"), False
@@ -576,8 +680,8 @@ def _safe_decode_body(message: http.Message) -> tuple[bytes, int, str | None, bo
     encoding = message.headers.get("content-encoding")
     enc_parts = [p.strip().lower() for p in (encoding or "").split(",") if p.strip()]
     if not enc_parts or enc_parts == ["identity"]:
-        if raw_len > _MAX_DECODED_BODY_BYTES:
-            return raw[:_MAX_DECODED_BODY_BYTES], raw_len, encoding, True
+        if raw_len > max_bytes:
+            return raw[:max_bytes], raw_len, encoding, True
         return raw, raw_len, encoding, False
 
     current = raw
@@ -585,7 +689,7 @@ def _safe_decode_body(message: http.Message) -> tuple[bytes, int, str | None, bo
     try:
         # HTTP Content-Encoding chains are decoded in reverse application order.
         for enc in reversed(enc_parts):
-            current, step_trunc = _decode_single_encoding_bounded(current, enc, _MAX_DECODED_BODY_BYTES)
+            current, step_trunc = _decode_single_encoding_bounded(current, enc, max_bytes)
             if step_trunc:
                 was_truncated = True
                 break
@@ -593,7 +697,7 @@ def _safe_decode_body(message: http.Message) -> tuple[bytes, int, str | None, bo
     except Exception:  # noqa: BLE001
         # Corrupt or unsupported compressed payload: never allocate unbounded via message.get_content();
         # return bounded raw bytes marked truncated so replay/breakpoint will not corrupt or mis-decode it.
-        return raw[:_MAX_DECODED_BODY_BYTES], raw_len, encoding, True
+        return raw[:max_bytes], raw_len, encoding, True
 
 
 def _content_length_hint(headers: http.Headers) -> int:
@@ -601,6 +705,14 @@ def _content_length_hint(headers: http.Headers) -> int:
     if val and val.isdigit():
         return int(val)
     return 0
+
+
+def _diff_ms(start: float | None, end: float | None) -> int | None:
+    if start is None or end is None:
+        return None
+    if not (math.isfinite(start) and math.isfinite(end)):
+        return None
+    return max(0, int(round((end - start) * 1000.0)))
 
 
 class GlassAddon:
@@ -640,6 +752,7 @@ class GlassAddon:
         self._flow_event_seq: dict[str, int] = {}
         self._sse_states: dict[str, dict[str, Any]] = {}
         self._active_ws_flows: dict[str, http.HTTPFlow] = {}
+        self._server_conn_first_flow: dict[str, str] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
         _install_per_flow_stream_guard()
         _install_mitmproxy_quic_ignore_guard()
@@ -728,6 +841,101 @@ class GlassAddon:
         if is_protected and is_blocked_self_ip(peer_ip, include_own_lan=is_mcp):
             data.server.error = "Access to GlassProxy local control plane or MCP server via proxy is forbidden"
 
+    def server_disconnected(self, data: server_hooks.ServerConnectionHookData) -> None:
+        conn_id = getattr(data.server, "id", None)
+        if conn_id:
+            self._server_conn_first_flow.pop(conn_id, None)
+
+    def _claim_server_conn_reused(self, flow: http.HTTPFlow) -> tuple[bool, bool]:
+        """Track the first flow that established a server_conn so reused Keep-Alive/H2 flows drop connect/TLS."""
+        conn = getattr(flow, "server_conn", None)
+        if conn is None:
+            return False, False
+        conn_start = getattr(conn, "timestamp_start", None)
+        tcp_setup = getattr(conn, "timestamp_tcp_setup", None)
+        tls_setup = getattr(conn, "timestamp_tls_setup", None)
+        if conn_start is None and tcp_setup is None and tls_setup is None:
+            return False, False
+        conn_id = getattr(conn, "id", None)
+        if not conn_id:
+            return True, False
+        owner = self._server_conn_first_flow.get(conn_id)
+        if owner is None:
+            if len(self._server_conn_first_flow) >= 50_000:
+                self._server_conn_first_flow.pop(next(iter(self._server_conn_first_flow)), None)
+            self._server_conn_first_flow[conn_id] = flow.id
+            return True, False
+        return True, owner != flow.id
+
+    def _compute_timings(
+        self,
+        flow: http.HTTPFlow,
+        *,
+        state: str,
+        ended_at_ms: int | None = None,
+    ) -> dict[str, Any] | None:
+        has_conn, reused = self._claim_server_conn_reused(flow)
+        conn = getattr(flow, "server_conn", None)
+        req = flow.request
+        res = flow.response
+
+        connect_ms: int | None = None
+        tls_ms: int | None = None
+        handshake_end: float | None = None
+        if has_conn and not reused and conn is not None:
+            conn_start = getattr(conn, "timestamp_start", None)
+            tcp_setup = getattr(conn, "timestamp_tcp_setup", None)
+            tls_setup = getattr(conn, "timestamp_tls_setup", None)
+            connect_ms = _diff_ms(conn_start, tcp_setup)
+            tls_ms = _diff_ms(tcp_setup, tls_setup)
+            if tls_setup is not None and math.isfinite(tls_setup):
+                handshake_end = tls_setup
+            elif tcp_setup is not None and math.isfinite(tcp_setup):
+                handshake_end = tcp_setup
+
+        send_ms = _diff_ms(req.timestamp_start, req.timestamp_end)
+        wait_ms: int | None = None
+        receive_ms: int | None = None
+
+        if res is not None:
+            # In mitmproxy 12.x lazy/non-CONNECT flows, make_server_connection() runs AFTER
+            # req.timestamp_end, so TCP+TLS setup sits inside (req.timestamp_end, res.timestamp_start).
+            # Advance wait_start past handshake_end when handshake occurred after req.timestamp_end
+            # so connect_ms + tls_ms are never double-counted inside wait_ms (TTFB).
+            wait_start = req.timestamp_end
+            if (
+                wait_start is not None
+                and math.isfinite(wait_start)
+                and handshake_end is not None
+                and handshake_end > wait_start
+            ):
+                wait_start = handshake_end
+            wait_ms = _diff_ms(wait_start, res.timestamp_start)
+            if state not in ("pending", "paused", "streaming"):
+                res_end = res.timestamp_end
+                if res_end is None and state == "completed" and ended_at_ms is not None:
+                    res_end = ended_at_ms / 1000.0
+                receive_ms = _diff_ms(res.timestamp_start, res_end)
+
+        if (
+            not reused
+            and connect_ms is None
+            and tls_ms is None
+            and send_ms is None
+            and wait_ms is None
+            and receive_ms is None
+        ):
+            return None
+
+        return {
+            "connect_ms": connect_ms,
+            "tls_ms": tls_ms,
+            "send_ms": send_ms,
+            "wait_ms": wait_ms,
+            "receive_ms": receive_ms,
+            "reused": reused,
+        }
+
     def _cleanup_flow_state(self, flow_id: str) -> None:
         self._flow_seq.pop(flow_id, None)
         self._flow_event_seq.pop(flow_id, None)
@@ -810,8 +1018,9 @@ class GlassAddon:
         res = flow.response
         if res is None:
             return False
+        orig_status = res.status_code
         changed = False
-        if isinstance(mods.get("status_code"), int) and 100 <= mods["status_code"] <= 599:
+        if isinstance(mods.get("status_code"), int) and 200 <= mods["status_code"] <= 599:
             if mods["status_code"] != res.status_code:
                 res.status_code = mods["status_code"]
                 changed = True
@@ -819,20 +1028,34 @@ class GlassAddon:
             res.reason = mods["reason"]
             changed = True
 
+        client_method = str(flow.metadata.get("glass_client_method") or flow.request.method)
+        bodyless_after = _is_bodyless_status(res.status_code) or client_method.upper() == "HEAD"
+
         body_changed = ("body_text" in mods and mods["body_text"] is not None) or (
             "body_base64" in mods and mods["body_base64"] is not None
         )
         if isinstance(mods.get("headers"), list):
-            self._apply_headers_edit(res, mods["headers"], body_changed=body_changed)
+            self._apply_headers_edit(res, mods["headers"], body_changed=(body_changed and not bodyless_after))
             changed = True
 
-        if body_changed:
+        if body_changed and not bodyless_after:
             if mods.get("body_base64") is not None:
                 new_bytes = base64.b64decode(str(mods["body_base64"]))
             else:
                 new_bytes = str(mods.get("body_text", "")).encode("utf-8")
             self._apply_body_edit(res, new_bytes)
             changed = True
+
+        # Always re-enforce RFC 9110 framing invariants after breakpoint edits so a 204/304 or HEAD
+        # response can never gain body bytes, trailers, or illegal Content-Length/Transfer-Encoding.
+        _strip_bodyless_response(
+            res,
+            request_method=client_method,
+            strip_304_content_length=(
+                res.status_code == 304
+                and (orig_status != 304 or bool(flow.metadata.get("glass_strip_response_body")))
+            ),
+        )
         return changed
 
     def running(self) -> None:
@@ -904,6 +1127,7 @@ class GlassAddon:
                 res_size_bytes = _content_length_hint(res.headers)
 
         tls_ver, tls_alpn = _tls_info(flow)
+        timings = self._compute_timings(flow, state=state, ended_at_ms=ended_at_ms)
         return {
             "seq_id": seq_id,
             "id": flow.id,
@@ -939,6 +1163,7 @@ class GlassAddon:
             "event_count": self._flow_event_seq.get(flow.id, 0),
             "app_name": None,
             "tags": list(flow.metadata.get("glass_tags", [])),
+            "timings": timings,
         }
 
     @staticmethod
@@ -968,6 +1193,7 @@ class GlassAddon:
             "is_res_streamed": rec["is_res_streamed"],
             "event_count": rec["event_count"],
             "tags": rec.get("tags", []),
+            "timings": rec.get("timings"),
         }
 
     def _emit_flow(self, rec: dict[str, Any]) -> None:
@@ -1035,6 +1261,7 @@ class GlassAddon:
             flow.response = http.Response.make(200, html, {"Content-Type": "text/html; charset=utf-8"})
 
         flow.metadata["glass_ignored"] = True
+        flow.metadata["glass_internal"] = True
         return True
 
     # --- HTTP lifecycle hooks ---
@@ -1042,11 +1269,333 @@ class GlassAddon:
     def http_connect(self, flow: http.HTTPFlow) -> None:
         if self._is_blocked_control_target(flow.request.host, flow.request.port):
             flow.metadata["glass_ignored"] = True
+            flow.metadata["glass_internal"] = True
             flow.response = http.Response.make(
                 403,
                 b"Access to GlassProxy local control plane via proxy is forbidden",
                 {"Content-Type": "text/plain; charset=utf-8"},
             )
+
+    def _apply_no_caching_request_if_matched(self, flow: http.HTTPFlow) -> bool:
+        if flow.metadata.get("glass_no_cache_req_applied") or self.rewrite_rules is None:
+            return False
+        flow.metadata["glass_no_cache_req_applied"] = True
+        host = flow.request.pretty_host or flow.request.host
+        if not self.rewrite_rules.should_disable_cache(
+            method=flow.request.method,
+            url=flow.request.pretty_url,
+            host=host,
+            path=flow.request.path,
+        ):
+            return False
+        method_upper = (flow.request.method or "").upper()
+        is_safe_read = method_upper in ("GET", "HEAD")
+        has_range = "range" in flow.request.headers
+        for hdr in NO_CACHE_REQUEST_REMOVE_HEADERS:
+            low_hdr = hdr.lower()
+            # Preserve optimistic-locking preconditions on write methods (RFC 9110 §13.1)
+            # and preserve `If-Range` when an explicit `Range` resumption header is present.
+            if not is_safe_read and low_hdr in ("if-none-match", "if-unmodified-since", "if-range"):
+                continue
+            if has_range and low_hdr == "if-range":
+                continue
+            flow.request.headers.pop(hdr, None)
+        flow.request.headers["Cache-Control"] = "no-cache"
+        flow.request.headers["Pragma"] = "no-cache"
+        flow.metadata["glass_no_cache_matched"] = True
+        self._add_tag(flow, "no-cache")
+        return True
+
+    def _apply_modify_request_headers_if_matched(self, flow: http.HTTPFlow) -> bool:
+        if flow.metadata.get("glass_modify_req_headers_applied") or self.rewrite_rules is None:
+            return False
+        flow.metadata["glass_modify_req_headers_applied"] = True
+        host = flow.request.pretty_host or flow.request.host
+        orig_ctx = (flow.request.method, flow.request.pretty_url, host, flow.request.path)
+        flow.metadata["glass_orig_request_match"] = orig_ctx
+        # Record original Content-Type before any header_set rule so binary payloads cannot be
+        # coerced into text body_replace by a preceding header mutation.
+        flow.metadata["glass_orig_req_ct"] = _normalize_ct(flow.request.headers)
+        rules = self.rewrite_rules.match_modify_rules(
+            scope="request",
+            method=orig_ctx[0],
+            url=orig_ctx[1],
+            host=orig_ctx[2],
+            path=orig_ctx[3],
+        )
+        flow.metadata["glass_modify_req_rules"] = rules
+        if not rules:
+            return False
+
+        changed = False
+        for rule in rules:
+            for act in rule.actions:
+                if act.scope != "request" or act.type == "body_replace":
+                    continue
+                if act.type == "header_set":
+                    if act.name.lower() == "host":
+                        flow.request.host_header = act.value
+                    else:
+                        flow.request.headers[act.name] = act.value
+                    changed = True
+                elif act.type == "header_remove":
+                    if act.name.lower() == "host":
+                        had_host = bool(flow.request.host_header) or ("host" in flow.request.headers)
+                        if had_host:
+                            flow.request.host_header = None
+                            flow.request.headers.pop("host", None)
+                            changed = True
+                    elif act.name in flow.request.headers:
+                        del flow.request.headers[act.name]
+                        changed = True
+                elif act.type == "query_set":
+                    flow.request.query[act.name] = act.value
+                    changed = True
+                elif act.type == "query_remove":
+                    if act.name in flow.request.query:
+                        del flow.request.query[act.name]
+                        changed = True
+        if changed:
+            self._add_tag(flow, "rewritten")
+        return changed
+
+    def _apply_modify_body_actions(
+        self,
+        msg: http.Message,
+        body_actions: list[ModifyAction],
+        *,
+        orig_content_type: str | None = None,
+    ) -> bool:
+        if not body_actions:
+            return False
+        if bool(msg.stream) or msg.raw_content is None:
+            return False
+        if len(msg.raw_content) == 0 or len(msg.raw_content) > MAX_BODY_REPLACE_BYTES:
+            return False
+        if is_binary_content_type(orig_content_type) or is_binary_content_type(_normalize_ct(msg.headers)):
+            return False
+        decoded, _raw_len, _enc, was_trunc = _safe_decode_body(msg, max_bytes=MAX_BODY_REPLACE_BYTES)
+        if was_trunc or not decoded or len(decoded) > MAX_BODY_REPLACE_BYTES or _is_strict_binary(decoded):
+            return False
+        try:
+            current_text = decoded.decode("utf-8", errors="strict")
+        except UnicodeDecodeError:
+            return False
+
+        any_changed = False
+        for act in body_actions:
+            next_text, step_changed = apply_body_replace_text(
+                current_text,
+                match=act.match,
+                replace=act.replace,
+                is_regex=act.is_regex,
+                replace_all=act.replace_all,
+                max_output_bytes=MAX_BODY_REPLACE_BYTES,
+            )
+            if step_changed:
+                current_text = next_text
+                any_changed = True
+        if not any_changed:
+            return False
+        new_bytes = current_text.encode("utf-8")
+        if len(new_bytes) > MAX_BODY_REPLACE_BYTES:
+            return False
+        self._apply_body_edit(msg, new_bytes)
+        return True
+
+    def _apply_modify_request_body_if_matched(self, flow: http.HTTPFlow) -> bool:
+        if flow.metadata.get("glass_modify_req_body_applied") or self.rewrite_rules is None:
+            return False
+        flow.metadata["glass_modify_req_body_applied"] = True
+        rules: list[ModifyRule] = flow.metadata.get("glass_modify_req_rules") or []
+        if not rules:
+            return False
+        body_actions = [
+            act for rule in rules for act in rule.actions if act.scope == "request" and act.type == "body_replace"
+        ]
+        orig_ct = flow.metadata.get("glass_orig_req_ct", _normalize_ct(flow.request.headers))
+        if self._apply_modify_body_actions(flow.request, body_actions, orig_content_type=orig_ct):
+            self._add_tag(flow, "rewritten")
+            return True
+        return False
+
+    def _match_response_modify_rules(self, flow: http.HTTPFlow) -> list[ModifyRule]:
+        if self.rewrite_rules is None:
+            return []
+        host = flow.request.pretty_host or flow.request.host
+        cur_ctx = (flow.request.method, flow.request.pretty_url, host, flow.request.path)
+        orig_ctx = flow.metadata.get("glass_orig_request_match")
+        contexts = (orig_ctx, cur_ctx) if (orig_ctx and orig_ctx != cur_ctx) else (cur_ctx,)
+        return self.rewrite_rules.match_modify_rules_any(scope="response", contexts=contexts)
+
+    def _apply_response_header_rules(self, flow: http.HTTPFlow) -> bool:
+        if (
+            flow.metadata.get("glass_res_header_rules_applied")
+            or flow.metadata.get("glass_internal")
+            or self.rewrite_rules is None
+        ):
+            return False
+        res = flow.response
+        if res is None:
+            return False
+        is_ws_upgrade = flow.websocket is not None or (
+            res.status_code == 101 and "websocket" in res.headers.get("upgrade", "").lower()
+        )
+        if is_ws_upgrade:
+            return False
+        flow.metadata["glass_res_header_rules_applied"] = True
+
+        # Capture original media type & status BEFORE any mutation so SSE/binary safety checks
+        # and bodyless<->normal status framing normalization work even when recording is paused.
+        orig_ct = _normalize_ct(res.headers)
+        flow.metadata["glass_orig_res_ct"] = orig_ct
+        if _is_sse_content_type(orig_ct):
+            flow.metadata["glass_orig_is_sse"] = True
+        orig_status = res.status_code
+
+        changed = False
+        host = flow.request.pretty_host or flow.request.host
+        disable_cache = bool(flow.metadata.get("glass_no_cache_matched")) or self.rewrite_rules.should_disable_cache(
+            method=flow.request.method,
+            url=flow.request.pretty_url,
+            host=host,
+            path=flow.request.path,
+        )
+        if disable_cache:
+            for hdr in NO_CACHE_RESPONSE_REMOVE_HEADERS:
+                res.headers.pop(hdr, None)
+            res.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+            self._add_tag(flow, "no-cache")
+            changed = True
+
+        res_rules = self._match_response_modify_rules(flow)
+        flow.metadata["glass_modify_res_rules"] = res_rules
+        status_overridden = False
+        if res_rules:
+            rw_changed = False
+            for rule in res_rules:
+                for act in rule.actions:
+                    if act.scope != "response" or act.type == "body_replace":
+                        continue
+                    if act.type == "header_set":
+                        res.headers[act.name] = act.value
+                        rw_changed = True
+                    elif act.type == "header_remove":
+                        if act.name in res.headers:
+                            del res.headers[act.name]
+                            rw_changed = True
+                    elif act.type == "status_set":
+                        if not (200 <= act.status_code <= 599):
+                            continue
+                        res.status_code = act.status_code
+                        res.reason = mitm_status_codes.RESPONSES.get(act.status_code, "")
+                        status_overridden = True
+                        rw_changed = True
+            if rw_changed:
+                self._add_tag(flow, "rewritten")
+                changed = True
+
+        client_method = str(flow.metadata.get("glass_client_method") or flow.request.method)
+        if status_overridden:
+            final_status = res.status_code
+            if _is_bodyless_status(final_status):
+                flow.metadata["glass_strip_response_body"] = True
+                res.stream = False
+                _strip_bodyless_response(
+                    res,
+                    request_method=client_method,
+                    strip_304_content_length=True,
+                )
+            elif _is_bodyless_status(orig_status):
+                # Transitioning from bodyless (e.g. 304 carrying representation Content-Length: 6 MiB)
+                # to a normal status (e.g. 200): clear stale framing/encoding headers so the client
+                # does not hang waiting for bytes the upstream never sent.
+                flow.metadata["glass_bodyless_to_normal"] = True
+                res.headers.pop("content-length", None)
+                res.headers.pop("transfer-encoding", None)
+                res.headers.pop("content-encoding", None)
+                if client_method.upper() != "HEAD":
+                    res.headers["Content-Length"] = "0"
+        return changed
+
+    def _apply_response_body_rules(self, flow: http.HTTPFlow) -> bool:
+        if (
+            flow.metadata.get("glass_res_body_rules_applied")
+            or flow.metadata.get("glass_internal")
+            or self.rewrite_rules is None
+        ):
+            return False
+        res = flow.response
+        if res is None:
+            return False
+        client_method = str(flow.metadata.get("glass_client_method") or flow.request.method)
+        is_ws_upgrade = flow.websocket is not None or (
+            res.status_code == 101 and "websocket" in res.headers.get("upgrade", "").lower()
+        )
+        if flow.metadata.get("glass_strip_response_body"):
+            _strip_bodyless_response(
+                res,
+                request_method=client_method,
+                strip_304_content_length=True,
+            )
+            flow.metadata["glass_res_body_rules_applied"] = True
+            return False
+        if flow.metadata.get("glass_bodyless_to_normal") and not res.raw_content:
+            res.raw_content = b""
+            res.headers.pop("transfer-encoding", None)
+            if client_method.upper() != "HEAD":
+                res.headers["Content-Length"] = "0"
+        if is_ws_upgrade or flow.metadata.get("glass_is_sse") or flow.metadata.get("glass_orig_is_sse"):
+            return False
+        if _is_bodyless_status(res.status_code) or client_method.upper() == "HEAD":
+            return False
+        flow.metadata["glass_res_body_rules_applied"] = True
+        rules: list[ModifyRule] = flow.metadata.get("glass_modify_res_rules") or []
+        if not rules:
+            return False
+        body_actions = [
+            act for rule in rules for act in rule.actions if act.scope == "response" and act.type == "body_replace"
+        ]
+        orig_ct = flow.metadata.get("glass_orig_res_ct", _normalize_ct(res.headers))
+        if self._apply_modify_body_actions(res, body_actions, orig_content_type=orig_ct):
+            self._add_tag(flow, "rewritten")
+            return True
+        return False
+
+    async def _try_apply_map_local(self, flow: http.HTTPFlow) -> bool:
+        if self.rewrite_rules is None or flow.response is not None:
+            return False
+        host = flow.request.pretty_host or flow.request.host
+        ml_rule = self.rewrite_rules.match_map_local(
+            method=flow.request.method,
+            url=flow.request.pretty_url,
+            host=host,
+            path=flow.request.path,
+        )
+        if ml_rule is None:
+            return False
+        # Frame the synthesized response according to the method the CLIENT originally sent
+        # (e.g. if a Request Breakpoint changed GET <-> HEAD before Map Local matched).
+        client_method = str(flow.metadata.get("glass_client_method") or flow.request.method)
+        status_code, body_bytes, hdrs = await asyncio.to_thread(
+            self.rewrite_rules.build_map_local_response,
+            ml_rule,
+            request_method=client_method,
+            keep_head_body_for_encoding=True,
+        )
+        resp_headers = http.Headers(
+            [(k.encode("latin-1", errors="replace"), v.encode("latin-1", errors="replace")) for k, v in hdrs]
+        )
+        # Map Local always synthesizes a complete buffered response; strip any user-supplied
+        # Transfer-Encoding header so H1 encoders never emit mismatched chunk terminators.
+        resp_headers.pop("transfer-encoding", None)
+        resp = http.Response.make(status_code, body_bytes, resp_headers)
+        _strip_bodyless_response(resp, request_method=client_method)
+        flow.response = resp
+        self._add_tag(flow, "map_local")
+        if getattr(ml_rule, "ephemeral", False) and getattr(ml_rule, "source", "") == "agent":
+            self._add_tag(flow, "agent")
+        return True
 
     def _apply_map_remote_if_matched(self, flow: http.HTTPFlow) -> bool:
         if flow.metadata.get("glass_map_remote_applied") or self.rewrite_rules is None:
@@ -1074,6 +1623,7 @@ class GlassAddon:
     def _forbid_if_control_target(self, flow: http.HTTPFlow) -> bool:
         if self._is_blocked_control_target(flow.request.host, flow.request.port):
             flow.metadata["glass_ignored"] = True
+            flow.metadata["glass_internal"] = True
             flow.response = http.Response.make(
                 403,
                 b"Access to GlassProxy local control plane via proxy is forbidden",
@@ -1148,6 +1698,7 @@ class GlassAddon:
         return False
 
     async def requestheaders(self, flow: http.HTTPFlow) -> None:
+        flow.metadata.setdefault("glass_client_method", flow.request.method)
         if self._forbid_if_control_target(flow):
             return
 
@@ -1155,10 +1706,16 @@ class GlassAddon:
             (flow.request.pretty_host or flow.request.host or "").lower().strip() in ONBOARDING_HOSTS
         ):
             flow.metadata["glass_ignored"] = True
+            flow.metadata["glass_internal"] = True
             return
 
-        # 1. Apply Map Remote BEFORE any streaming begins so even >5 MiB fixed or chunked uploads
-        #    are dispatched solely to the rewritten target (0 bytes ever sent to original upstream).
+        # 1. No Caching (request) -> Rewrite (request headers/query) -> Map Remote
+        #    Executed BEFORE any streaming begins so even >5 MiB fixed or chunked uploads
+        #    receive modified headers/query and are dispatched solely to the rewritten target.
+        self._apply_no_caching_request_if_matched(flow)
+        if self._apply_modify_request_headers_if_matched(flow):
+            if self._forbid_if_control_target(flow):
+                return
         if self._apply_map_remote_if_matched(flow):
             if self._forbid_if_control_target(flow):
                 return
@@ -1169,17 +1726,6 @@ class GlassAddon:
             flow.metadata["glass_session_id"] = self.session_id
 
         host = flow.request.pretty_host or flow.request.host
-        bp_rule = (
-            self.breakpoints.match_rule(
-                phase="request",
-                method=flow.request.method,
-                url=flow.request.pretty_url,
-                host=host,
-                path=flow.request.path,
-            )
-            if self.breakpoints is not None
-            else None
-        )
         ml_rule = (
             self.rewrite_rules.match_map_local(
                 method=flow.request.method,
@@ -1190,10 +1736,25 @@ class GlassAddon:
             if self.rewrite_rules is not None
             else None
         )
+        bp_rule = (
+            self.breakpoints.match_rule(
+                phase="request",
+                method=flow.request.method,
+                url=flow.request.pretty_url,
+                host=host,
+                path=flow.request.path,
+            )
+            if (self.breakpoints is not None and ml_rule is None)
+            else None
+        )
 
         # 2. Prevent >5 MiB fixed-length or chunked uploads matching Map Local or Request Breakpoint
-        #    from streaming directly to the original upstream before rewriting/pausing.
-        if bp_rule is not None and flow.request.stream:
+        #    from streaming directly to the original upstream before short-circuiting/pausing.
+        if ml_rule is not None:
+            # Map Local short-circuits before Breakpoint: buffer locally (up to 25 MiB cap) so zero bytes reach upstream.
+            flow.request.stream = False
+            flow.metadata["glass_no_request_stream"] = True
+        elif bp_rule is not None and flow.request.stream:
             # Known >5 MiB upload with a matching Request Breakpoint: pause right here BEFORE
             # `start_request_stream()` opens any upstream connection.
             if self._is_flow_active_session(flow):
@@ -1212,7 +1773,7 @@ class GlassAddon:
             ) is not None:
                 flow.request.stream = False
                 flow.metadata["glass_no_request_stream"] = True
-        elif bp_rule is not None or ml_rule is not None:
+        elif bp_rule is not None:
             # Buffer the request body locally across all incoming chunks (up to 25 MiB cap) so
             # mitmproxy never falls back to upstream streaming mid-upload.
             flow.request.stream = False
@@ -1225,12 +1786,17 @@ class GlassAddon:
         self._emit_flow(rec)
 
     async def request(self, flow: http.HTTPFlow) -> None:
-        if flow.response is not None and flow.metadata.get("glass_ignored"):
+        if flow.response is not None and (flow.metadata.get("glass_ignored") or flow.metadata.get("glass_internal")):
             return
         if self._maybe_serve_onboarding(flow):
             return
 
-        # 1. Map Remote (fallback for flows injected/constructed without requestheaders)
+        # 1. No Caching (fallback) -> Rewrite (request headers/query fallback + body_replace) -> Map Remote (fallback)
+        self._apply_no_caching_request_if_matched(flow)
+        if self._apply_modify_request_headers_if_matched(flow):
+            if self._forbid_if_control_target(flow):
+                return
+        self._apply_modify_request_body_if_matched(flow)
         if self._apply_map_remote_if_matched(flow):
             if self._forbid_if_control_target(flow):
                 return
@@ -1289,10 +1855,14 @@ class GlassAddon:
                     self._add_tag(flow, "throttled")
                     await asyncio.sleep(delay_s)
 
-        # 2. Request Breakpoint (per-flow async pause, non-blocking for other flows)
+        # 2. Map Local (short-circuit response with local file or inline payload before Request Breakpoint)
+        await self._try_apply_map_local(flow)
+
+        # 3. Request Breakpoint (per-flow async pause; skipped if Map Local or Chaos already short-circuited)
         is_req_streamed = bool(flow.request.stream) or flow.request.raw_content is None
         if (
             self.breakpoints is not None
+            and flow.response is None
             and not is_req_streamed
             and not flow.metadata.get("glass_req_breakpoint_handled")
         ):
@@ -1304,38 +1874,21 @@ class GlassAddon:
                 path=flow.request.path,
             )
             if bp_rule is not None:
+                prev_method, prev_url = flow.request.method, flow.request.pretty_url
                 aborted = await self._run_request_breakpoint(flow, bp_rule, streamed_headers_only=False)
                 if aborted or (flow.response is not None and flow.metadata.get("glass_ignored")):
                     return
+                # Consistent with >5 MiB streamed breakpoint path: if the user edited the URL or method
+                # at the breakpoint, re-check Map Local against the updated target.
+                if flow.response is None and (
+                    flow.request.method != prev_method or flow.request.pretty_url != prev_url
+                ):
+                    await self._try_apply_map_local(flow)
                 host = flow.request.pretty_host or flow.request.host
-
-        # 3. Map Local (short-circuit response with local file or inline payload)
-        if self.rewrite_rules is not None and flow.response is None:
-            ml_rule = self.rewrite_rules.match_map_local(
-                method=flow.request.method,
-                url=flow.request.pretty_url,
-                host=host,
-                path=flow.request.path,
-            )
-            if ml_rule is not None:
-                status_code, body_bytes, hdrs = await asyncio.to_thread(
-                    self.rewrite_rules.build_map_local_response,
-                    ml_rule,
-                    request_method=flow.request.method,
-                    keep_head_body_for_encoding=True,
-                )
-                resp_headers = http.Headers(
-                    [(k.encode("latin-1", errors="replace"), v.encode("latin-1", errors="replace")) for k, v in hdrs]
-                )
-                resp = http.Response.make(status_code, body_bytes, resp_headers)
-                _strip_bodyless_response(resp, request_method=flow.request.method)
-                flow.response = resp
-                self._add_tag(flow, "map_local")
-                if getattr(ml_rule, "ephemeral", False) and getattr(ml_rule, "source", "") == "agent":
-                    self._add_tag(flow, "agent")
 
         # Re-check session membership AFTER all awaits so cleared-session flows never write into the new session!
         if not self._is_flow_active_session(flow):
+            self._claim_server_conn_reused(flow)
             return
 
         is_req_streamed = bool(flow.request.stream) or flow.request.raw_content is None
@@ -1370,14 +1923,27 @@ class GlassAddon:
                 )
 
     def responseheaders(self, flow: http.HTTPFlow) -> None:
-        if flow.metadata.get("glass_ignored") or flow.metadata.get("glass_session_id") != self.session_id:
-            return
+        # Claim server_conn ownership at TTFB (responseheaders) rather than waiting for full body
+        # download so concurrent H2 streams don't invert handshake attribution when a smaller stream finishes first.
+        self._claim_server_conn_reused(flow)
+        # Apply No Caching & Rewrite(response) header/status rules before streaming begins
+        # (independent of recording toggle; internal control/onboarding responses are skipped).
+        self._apply_response_header_rules(flow)
         res = flow.response
+        if flow.metadata.get("glass_ignored") or flow.metadata.get("glass_session_id") != self.session_id:
+            if (
+                res is not None
+                and not flow.metadata.get("glass_strip_response_body")
+                and (_is_sse_content_type(_normalize_ct(res.headers)) or bool(flow.metadata.get("glass_orig_is_sse")))
+                and not res.stream
+            ):
+                res.stream = True
+            return
         if res is None:
             return
 
         ct = _normalize_ct(res.headers)
-        if _is_sse_content_type(ct):
+        if (_is_sse_content_type(ct) or bool(flow.metadata.get("glass_orig_is_sse"))) and not flow.metadata.get("glass_strip_response_body"):
             flow.metadata["glass_is_sse"] = True
             parser = SSEParser()
             enc = (res.headers.get("content-encoding") or "").lower().strip()
@@ -1507,6 +2073,7 @@ class GlassAddon:
                     "ws_opcode": None,
                     "size_bytes": len(data_bytes),
                     "is_binary": False,
+                    "is_preview": len(evt.data) > PREVIEW_CHAR_LIMIT or len(data_bytes) > 65536,
                     "payload_text": evt.data[:PREVIEW_CHAR_LIMIT],
                 },
             )
@@ -1514,6 +2081,8 @@ class GlassAddon:
     async def response(self, flow: http.HTTPFlow) -> None:
         res = flow.response
         if res is None:
+            return
+        if flow.metadata.get("glass_internal"):
             return
 
         # SSE streams are finalized via stream callback; ensure cleanup if EOF chunk wasn't delivered
@@ -1524,6 +2093,10 @@ class GlassAddon:
             if sse_state is not None and not sse_state["closed"]:
                 self._handle_sse_chunk(flow, sse_state, b"")
             return
+
+        # No Caching (response fallback) -> Rewrite (response headers/status fallback + body_replace)
+        self._apply_response_header_rules(flow)
+        self._apply_response_body_rules(flow)
 
         is_ws_upgrade = flow.websocket is not None or (
             res.status_code == 101 and "websocket" in res.headers.get("upgrade", "").lower()
@@ -1613,6 +2186,7 @@ class GlassAddon:
 
         # Re-check session membership AFTER breakpoint wait so cleared sessions never leak into the new session!
         if not self._is_flow_active_session(flow):
+            self._claim_server_conn_reused(flow)
             return
 
         is_req_streamed = bool(flow.request.stream) or flow.request.raw_content is None
@@ -1705,6 +2279,22 @@ class GlassAddon:
         opcode = "text" if msg.is_text else "binary"
         raw = msg.content if isinstance(msg.content, bytes) else bytes(msg.content)
 
+        detected_encoding: str | None = None
+        preview_override: str | None = None
+        if msg.is_text:
+            preview = raw[: PREVIEW_CHAR_LIMIT * 2].decode("utf-8", errors="replace")[:PREVIEW_CHAR_LIMIT]
+            is_preview = len(raw) > PREVIEW_CHAR_LIMIT
+        else:
+            auto_decoded = try_auto_decode_ws_frame(raw)
+            if auto_decoded is not None:
+                detected_encoding = auto_decoded.encoding
+                preview = auto_decoded.text[:PREVIEW_CHAR_LIMIT]
+                preview_override = preview
+                is_preview = len(raw) > 65536 or len(auto_decoded.text) >= PREVIEW_CHAR_LIMIT
+            else:
+                preview = f"<{len(raw)} bytes binary>" if len(raw) > 0 else ""
+                is_preview = len(raw) > 0
+
         self.writer.enqueue_insert_event(
             session_id=self.session_id,
             flow_id=flow.id,
@@ -1715,8 +2305,9 @@ class GlassAddon:
             payload_bytes=raw,
             content_type="text/plain" if msg.is_text else "application/octet-stream",
             ws_opcode=opcode,
+            preview_text=preview_override,
+            auto_decode_preview=False,
         )
-        preview = raw[: PREVIEW_CHAR_LIMIT * 2].decode("utf-8", errors="replace")[:PREVIEW_CHAR_LIMIT] if msg.is_text else f"<{len(raw)} bytes binary>"
         self.ws_hub.publish_flow_event(
             flow.id,
             {
@@ -1731,6 +2322,8 @@ class GlassAddon:
                 "ws_opcode": opcode,
                 "size_bytes": len(raw),
                 "is_binary": not msg.is_text,
+                "is_preview": is_preview,
+                "detected_encoding": detected_encoding,
                 "payload_text": preview,
             },
         )
@@ -1898,6 +2491,7 @@ class GlassAddon:
             "event_count": 0,
             "app_name": None,
             "tags": [],
+            "timings": None,
         }
         self._emit_flow(rec)
 
@@ -1951,5 +2545,6 @@ class GlassAddon:
             "event_count": 0,
             "app_name": None,
             "tags": [],
+            "timings": None,
         }
         self._emit_flow(rec)

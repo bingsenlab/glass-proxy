@@ -243,14 +243,18 @@ class SslRuleStore:
         if not host:
             return False
         with self._lock:
-            # 0. In-memory ephemeral overrides take precedence (exact before wildcard)
+            # 0. In-memory ephemeral overrides take precedence (exact+port > exact > wildcard+port > wildcard)
             if self._ephemeral_overrides:
-                for pat, (enabled, _, _) in self._ephemeral_overrides.items():
-                    if not _is_wildcard_pattern(pat) and host_matches_pattern(host, port, pat):
-                        return enabled
-                for pat, (enabled, _, _) in self._ephemeral_overrides.items():
-                    if _is_wildcard_pattern(pat) and host_matches_pattern(host, port, pat):
-                        return enabled
+                for want_wildcard in (False, True):
+                    for want_port in (True, False):
+                        for pat, (enabled, _, _) in self._ephemeral_overrides.items():
+                            _, pat_port = _split_pattern_host_port(pat)
+                            if (
+                                _is_wildcard_pattern(pat) == want_wildcard
+                                and (pat_port is not None) == want_port
+                                and host_matches_pattern(host, port, pat)
+                            ):
+                                return enabled
 
             # 1. Exact exclude rule always wins
             for rule in self._exclude_rules:
@@ -284,6 +288,28 @@ class SslRuleStore:
             removed = self._ephemeral_overrides.pop(norm, None) is not None
             return removed, self.snapshot()
 
+    def _parse_replace(
+        self,
+        *,
+        mode: SslMode,
+        include_rules: list[Any],
+        exclude_rules: list[Any],
+    ) -> tuple[SslMode, list[SslRule], list[SslRule]]:
+        if mode not in ("allowlist", "all"):
+            raise ValueError("mode must be 'allowlist' or 'all'")
+        parsed_inc = self._dedupe([r for item in include_rules if (r := SslRule.from_dict(item)) is not None])
+        parsed_exc = self._dedupe([r for item in exclude_rules if (r := SslRule.from_dict(item)) is not None])
+        return mode, parsed_inc, parsed_exc
+
+    def validate_replace(
+        self,
+        *,
+        mode: SslMode,
+        include_rules: list[Any],
+        exclude_rules: list[Any],
+    ) -> None:
+        self._parse_replace(mode=mode, include_rules=include_rules, exclude_rules=exclude_rules)
+
     def replace(
         self,
         *,
@@ -291,12 +317,13 @@ class SslRuleStore:
         include_rules: list[Any],
         exclude_rules: list[Any],
     ) -> dict[str, Any]:
-        if mode not in ("allowlist", "all"):
-            raise ValueError("mode must be 'allowlist' or 'all'")
-        parsed_inc = self._dedupe([r for item in include_rules if (r := SslRule.from_dict(item)) is not None])
-        parsed_exc = self._dedupe([r for item in exclude_rules if (r := SslRule.from_dict(item)) is not None])
+        parsed_mode, parsed_inc, parsed_exc = self._parse_replace(
+            mode=mode,
+            include_rules=include_rules,
+            exclude_rules=exclude_rules,
+        )
         with self._lock:
-            self._mode = mode
+            self._mode = parsed_mode
             self._include_rules = parsed_inc
             self._exclude_rules = parsed_exc
             self._save_locked()
@@ -321,7 +348,11 @@ class SslRuleStore:
         if not (1 <= effective_port <= 65535):
             raise ValueError("port must be between 1 and 65535")
         pattern = wildcard_for_host(bare_host) if wildcard else clean
-        if port is not None and inline_port is None and not wildcard:
+        if wildcard:
+            explicit_port = port if port is not None else inline_port
+            if explicit_port is not None and explicit_port != 443:
+                pattern = f"[{pattern}]:{explicit_port}" if ":" in pattern else f"{pattern}:{explicit_port}"
+        elif port is not None and inline_port is None:
             pattern = f"[{bare_host}]:{effective_port}" if ":" in bare_host else f"{bare_host}:{effective_port}"
         if not allow_blanket_wildcard and (
             is_blanket_wildcard_pattern(clean) or is_blanket_wildcard_pattern(pattern)

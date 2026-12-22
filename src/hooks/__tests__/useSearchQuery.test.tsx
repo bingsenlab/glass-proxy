@@ -5,6 +5,7 @@ import { EngineApiClient } from "@/services/engineApi";
 import { makeFlow } from "@/store/__tests__/makeFlow";
 import { useAppStore } from "@/store/useAppStore";
 import { useFlowStore } from "@/store/useFlowStore";
+import { usePreferencesStore } from "@/store/usePreferencesStore";
 import { useSearchQuerySync } from "../useSearchQuery";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -33,6 +34,14 @@ afterEach(() => {
   act(() => root.unmount());
   vi.useRealTimers();
   useAppStore.setState({ api: null });
+  usePreferencesStore.setState({
+    flowViewMode: "sequence",
+    focusEnabled: false,
+    focusPatterns: [],
+    excludeEnabled: false,
+    excludePatterns: [],
+    sequenceFocusOnly: false,
+  });
 });
 
 it("keeps WS changes newer than a slow initial snapshot", async () => {
@@ -290,4 +299,51 @@ it("reconciles membership only in the covered range of a partial reconnect", asy
   expect(read).toHaveBeenCalledTimes(2);
   expect(useFlowStore.getState().items.map((row) => row.seq_id)).toEqual([1, 500, 502]);
   expect(useFlowStore.getState().totalMatched).toBe(501);
+});
+
+it("passes Exclude and Sequence Focus-Only to listFlows and avoids refetching on view toggle when Focus-Only is off", async () => {
+  const read = vi.spyOn(api, "listFlows").mockResolvedValue(page(1));
+  await tick();
+  expect(read).toHaveBeenCalledTimes(1);
+
+  // Switching Sequence <-> Structure with sequenceFocusOnly=false does NOT trigger a network refetch
+  act(() => usePreferencesStore.getState().setFlowViewMode("structure"));
+  await tick();
+  expect(read).toHaveBeenCalledTimes(1);
+
+  // Adding Exclude triggers a server query with `exclude` param and filters live WS batches symmetrically
+  act(() => {
+    usePreferencesStore.getState().addExcludePattern("noise.example.com");
+  });
+  await tick();
+  expect(read).toHaveBeenCalledTimes(2);
+  expect(read).toHaveBeenLastCalledWith(
+    expect.objectContaining({ exclude: ["noise.example.com"] }),
+  );
+  act(() => {
+    store.applyLiveBatch([
+      makeFlow(2, "noise-2", "noise.example.com"),
+      makeFlow(3, "keep-3", "api.example.com"),
+    ]);
+  });
+  expect(useFlowStore.getState().items.map((f) => f.id)).toEqual(["1", "keep-3"]);
+
+  // Enabling Focus in Structure mode does NOT pass `focus` to listFlows (Structure folds into Other Hosts)
+  act(() => {
+    usePreferencesStore.getState().addFocusPattern("api.example.com");
+    usePreferencesStore.getState().setSequenceFocusOnly(true);
+  });
+  await tick();
+  expect(read).toHaveBeenCalledTimes(2);
+
+  // Switching to Sequence mode WITH sequenceFocusOnly=true DOES pass `focus` to listFlows
+  act(() => usePreferencesStore.getState().setFlowViewMode("sequence"));
+  await tick();
+  expect(read).toHaveBeenCalledTimes(3);
+  expect(read).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      exclude: ["noise.example.com"],
+      focus: ["api.example.com"],
+    }),
+  );
 });

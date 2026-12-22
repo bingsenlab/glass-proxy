@@ -10,6 +10,7 @@ export function useSearchQuerySync(): void {
   const api = useAppStore((s) => s.api);
   const viewRevision = useFlowStore((s) => s.viewRevision);
   const filter = useFlowStore((s) => s.filter);
+  const scopeFilter = useFlowStore((s) => s.scopeFilter);
 
   useEffect(() => {
     if (!api) {
@@ -19,8 +20,15 @@ export function useSearchQuerySync(): void {
     const sessionId = useFlowStore.getState().viewingSessionId;
     const fts = hasFreeTextQuery(filter.query);
     const params = {
-      sessionId, limit: 500, q: filter.query || undefined, host: filter.host,
-      clientIp: filter.clientIp, protocol: filter.protocol, statusGroup: filter.statusGroup,
+      sessionId,
+      limit: 500,
+      q: filter.query || undefined,
+      host: filter.host,
+      clientIp: filter.clientIp,
+      protocol: filter.protocol,
+      statusGroup: filter.statusGroup,
+      ...(scopeFilter.excludePatterns.length > 0 ? { exclude: scopeFilter.excludePatterns } : {}),
+      ...(scopeFilter.focusPatterns.length > 0 ? { focus: scopeFilter.focusPatterns } : {}),
     };
     let disposed = false;
     let running = true;
@@ -32,7 +40,8 @@ export function useSearchQuerySync(): void {
     const current = () =>
       !disposed && useAppStore.getState().api === api &&
       useFlowStore.getState().viewRevision === viewRevision &&
-      useFlowStore.getState().filter === filter;
+      useFlowStore.getState().filter === filter &&
+      useFlowStore.getState().scopeFilter === scopeFilter;
 
     const read = async (gapStart: number | null) => {
       if (!current()) return;
@@ -111,6 +120,7 @@ export function useSearchQuerySync(): void {
     };
 
     useFlowStore.setState({ queryStatus: "loading" });
+    const filterPending = !shallow(useFlowStore.getState().appliedFilter, filter);
     const timer = window.setTimeout(() => {
       if (!current()) return;
       running = false;
@@ -122,7 +132,7 @@ export function useSearchQuerySync(): void {
       }
       useAppStore.getState().refreshFacets();
       void read(null);
-    }, fts ? 220 : 0);
+    }, fts && filterPending ? 220 : 0);
     const unsubscribe = useAppStore.subscribe((next, prev) => {
       if (sessionId !== null || !current()) return;
       if (next.reconnectRevision !== prev.reconnectRevision) {
@@ -138,5 +148,5 @@ export function useSearchQuerySync(): void {
       unsubscribe();
       window.clearTimeout(timer);
     };
-  }, [api, viewRevision, filter]);
+  }, [api, viewRevision, filter, scopeFilter]);
 }

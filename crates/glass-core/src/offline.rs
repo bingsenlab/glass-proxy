@@ -10,12 +10,81 @@ use crate::config::{AppPaths, EngineLaunchOptions};
 use crate::error::AppError;
 use crate::redaction::{
     build_json_outline, extract_query_params, is_binary_for_redaction, redact_body_text,
-    redact_headers, redact_path, redact_url, redact_urls_in_text,
+    redact_decoded_binary_json, redact_headers, redact_path, redact_url, redact_urls_in_text,
 };
 use crate::runtime::{is_runtime_live, read_runtime};
 use crate::sidecar::process_guard::is_pid_alive;
 
 const MAX_BODY_READ_BYTES: usize = 2 * 1024 * 1024;
+const MAX_TIMING_MS: i64 = 86_400_000 * 365;
+
+fn detect_ws_magic_encoding(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() < 2 {
+        return None;
+    }
+    let b0 = bytes[0];
+    let b1 = bytes[1];
+    if b0 == 0x1f && b1 == 0x8b {
+        return Some("gzip");
+    }
+    if b0 == 0x78
+        && matches!(b1, 0x01 | 0x5e | 0x9c | 0xda)
+        && (((u16::from(b0) << 8) | u16::from(b1)) % 31 == 0)
+    {
+        return Some("zlib");
+    }
+    None
+}
+
+fn flows_has_column(conn: &Connection, col_name: &str) -> bool {
+    let Ok(mut stmt) = conn.prepare("PRAGMA table_info(flows)") else {
+        return false;
+    };
+    let Ok(mut rows) = stmt.query_map([], |row| row.get::<_, String>(1)) else {
+        return false;
+    };
+    while let Some(Ok(name)) = rows.next() {
+        if name == col_name {
+            return true;
+        }
+    }
+    false
+}
+
+fn opt_nonneg_ms(val: Option<&Value>) -> Value {
+    match val {
+        Some(Value::Number(n)) => {
+            if let Some(i) = n.as_i64() {
+                if (0..=MAX_TIMING_MS).contains(&i) {
+                    return json!(i);
+                }
+            } else if let Some(f) = n.as_f64() {
+                if f.is_finite() && f >= 0.0 && f <= (MAX_TIMING_MS as f64) {
+                    return json!(f.round() as i64);
+                }
+            }
+            Value::Null
+        }
+        _ => Value::Null,
+    }
+}
+
+fn parse_timings_json(raw: Option<String>) -> Value {
+    let Some(text) = raw.filter(|s| !s.is_empty()) else {
+        return Value::Null;
+    };
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&text) else {
+        return Value::Null;
+    };
+    json!({
+        "connect_ms": opt_nonneg_ms(map.get("connect_ms")),
+        "tls_ms": opt_nonneg_ms(map.get("tls_ms")),
+        "send_ms": opt_nonneg_ms(map.get("send_ms")),
+        "wait_ms": opt_nonneg_ms(map.get("wait_ms")),
+        "receive_ms": opt_nonneg_ms(map.get("receive_ms")),
+        "reused": map.get("reused").and_then(|v| v.as_bool()).unwrap_or(false),
+    })
+}
 
 /// Enforce the strictest redaction policy across BOTH persisted `settings.json` and any
 /// live running host (`runtime.json`, e.g. a daemon launched with `--forbid-unredacted`).
@@ -185,17 +254,55 @@ impl OfflineStore {
         }
 
         if let Some(ref raw_q) = query.q {
+            const PATHNAME_LOWER_SQL: &str = "(CASE WHEN INSTR(f.path, '?') > 0 THEN LOWER(SUBSTR(f.path, 1, INSTR(f.path, '?') - 1)) ELSE LOWER(f.path) END)";
             for tok in raw_q.split_whitespace() {
                 if let Some((k, v)) = tok.split_once(':') {
                     let key = k.to_ascii_lowercase();
                     let val = v.trim();
+                    let is_known_key = matches!(
+                        key.as_str(),
+                        "host" | "-host" | "path" | "-path" | "method" | "status" | "proto" | "protocol" | "client"
+                    );
+                    if !is_known_key {
+                        free_terms.push(tok.to_string());
+                        continue;
+                    }
                     if val.is_empty() {
                         continue;
                     }
+                    let escape_like = |s: &str| {
+                        s.replace('\\', "\\\\")
+                            .replace('%', "\\%")
+                            .replace('_', "\\_")
+                    };
                     match key.as_str() {
                         "host" => {
-                            where_parts.push("LOWER(f.host) LIKE ?".to_string());
-                            params.push(SqlValue::Text(format!("%{}%", val.to_ascii_lowercase())));
+                            where_parts.push("LOWER(f.host) LIKE ? ESCAPE '\\'".to_string());
+                            params.push(SqlValue::Text(format!(
+                                "%{}%",
+                                escape_like(&val.to_ascii_lowercase())
+                            )));
+                        }
+                        "-host" => {
+                            where_parts.push("LOWER(f.host) NOT LIKE ? ESCAPE '\\'".to_string());
+                            params.push(SqlValue::Text(format!(
+                                "%{}%",
+                                escape_like(&val.to_ascii_lowercase())
+                            )));
+                        }
+                        "path" => {
+                            where_parts.push(format!("{PATHNAME_LOWER_SQL} LIKE ? ESCAPE '\\'"));
+                            params.push(SqlValue::Text(format!(
+                                "%{}%",
+                                escape_like(&val.to_ascii_lowercase())
+                            )));
+                        }
+                        "-path" => {
+                            where_parts.push(format!("{PATHNAME_LOWER_SQL} NOT LIKE ? ESCAPE '\\'"));
+                            params.push(SqlValue::Text(format!(
+                                "%{}%",
+                                escape_like(&val.to_ascii_lowercase())
+                            )));
                         }
                         "method" => {
                             where_parts.push("UPPER(f.method) = ?".to_string());
@@ -212,10 +319,13 @@ impl OfflineStore {
                             }
                         }
                         "client" => {
-                            where_parts.push("LOWER(f.client_ip) LIKE ?".to_string());
-                            params.push(SqlValue::Text(format!("%{}%", val.to_ascii_lowercase())));
+                            where_parts.push("LOWER(f.client_ip) LIKE ? ESCAPE '\\'".to_string());
+                            params.push(SqlValue::Text(format!(
+                                "%{}%",
+                                escape_like(&val.to_ascii_lowercase())
+                            )));
                         }
-                        _ => free_terms.push(tok.to_string()),
+                        _ => unreachable!(),
                     }
                 } else {
                     free_terms.push(tok.to_string());
@@ -249,12 +359,18 @@ impl OfflineStore {
         }
         page_params.push(SqlValue::Integer(limit + 1));
 
+        let has_timings_col = flows_has_column(&conn, "timings_json");
+        let timings_select = if has_timings_col {
+            "f.timings_json"
+        } else {
+            "NULL AS timings_json"
+        };
         let select_sql = format!(
             "SELECT f.seq_id, f.id, f.protocol, f.http_version, f.method, f.scheme, f.host, f.port, f.path, f.url,
                     f.status_code, f.state, f.req_content_type, f.res_content_type,
                     f.req_size_bytes, f.res_size_bytes, f.started_at_ms, f.duration_ms,
                     f.client_ip, f.tls_error_category, f.is_req_streamed, f.is_res_streamed,
-                    f.event_count, f.tags_json
+                    f.event_count, f.tags_json, {timings_select}
              FROM flows f
              {joins}
              WHERE {}
@@ -272,6 +388,7 @@ impl OfflineStore {
                 let raw_url: String = row.get(9)?;
                 let tags_raw: String = row.get::<_, Option<String>>(23)?.unwrap_or_else(|| "[]".into());
                 let tags: Vec<String> = serde_json::from_str(&tags_raw).unwrap_or_default();
+                let timings = parse_timings_json(row.get::<_, Option<String>>(24)?);
                 Ok(json!({
                     "seq_id": row.get::<_, i64>(0)?,
                     "id": row.get::<_, String>(1)?,
@@ -297,6 +414,7 @@ impl OfflineStore {
                     "is_res_streamed": row.get::<_, i64>(21)? != 0,
                     "event_count": row.get::<_, i64>(22)?,
                     "tags": tags,
+                    "timings": timings,
                 }))
             })
             .map_err(|e| AppError::coded("SQLITE_QUERY_FAILED", e.to_string(), None))?;
@@ -331,14 +449,26 @@ impl OfflineStore {
         reveal_headers: &[String],
     ) -> Result<Value, AppError> {
         let conn = self.connect()?;
-        let row_res = conn.query_row(
+        let has_timings_col = flows_has_column(&conn, "timings_json");
+        let detail_sql = if has_timings_col {
             "SELECT seq_id, id, session_id, protocol, http_version, method, scheme, host, port, path, url,
                     status_code, reason, state, req_content_type, res_content_type,
                     req_size_bytes, res_size_bytes, started_at_ms, ended_at_ms, duration_ms,
                     req_headers_json, res_headers_json, client_ip, server_ip, tls_version, tls_alpn,
                     tls_error_category, error_message, is_req_streamed, is_res_streamed, event_count,
-                    app_name, tags_json
-             FROM flows WHERE id = ?",
+                    app_name, tags_json, timings_json
+             FROM flows WHERE id = ?"
+        } else {
+            "SELECT seq_id, id, session_id, protocol, http_version, method, scheme, host, port, path, url,
+                    status_code, reason, state, req_content_type, res_content_type,
+                    req_size_bytes, res_size_bytes, started_at_ms, ended_at_ms, duration_ms,
+                    req_headers_json, res_headers_json, client_ip, server_ip, tls_version, tls_alpn,
+                    tls_error_category, error_message, is_req_streamed, is_res_streamed, event_count,
+                    app_name, tags_json, NULL AS timings_json
+             FROM flows WHERE id = ?"
+        };
+        let row_res = conn.query_row(
+            detail_sql,
             [flow_id],
             |row| {
                 let raw_path: String = row.get(9)?;
@@ -346,6 +476,7 @@ impl OfflineStore {
                 let req_h_raw: String = row.get(21)?;
                 let res_h_raw: String = row.get(22)?;
                 let tags_raw: String = row.get::<_, Option<String>>(33)?.unwrap_or_else(|| "[]".into());
+                let timings = parse_timings_json(row.get::<_, Option<String>>(34)?);
                 let req_pairs = parse_header_pairs(&req_h_raw);
                 let res_pairs = parse_header_pairs(&res_h_raw);
                 let tags: Vec<String> = serde_json::from_str(&tags_raw).unwrap_or_default();
@@ -399,6 +530,7 @@ impl OfflineStore {
                     "event_count": row.get::<_, i64>(31)?,
                     "app_name": row.get::<_, Option<String>>(32)?,
                     "tags": tags,
+                    "timings": timings,
                     "redacted": redact,
                 }))
             },
@@ -591,6 +723,7 @@ impl OfflineStore {
         limit: usize,
         redact: bool,
     ) -> Result<Value, AppError> {
+        const PREVIEW_CHAR_LIMIT: usize = 4096;
         let conn = self.connect()?;
         let lim = limit.clamp(1, 500) as i64;
         let mut stmt = conn
@@ -600,6 +733,7 @@ impl OfflineStore {
                         size_bytes, is_binary,
                         LENGTH(inline_payload) AS inline_len,
                         CASE WHEN blob_rel_path IS NULL AND is_binary = 0 AND LENGTH(inline_payload) <= 65536 THEN inline_payload ELSE NULL END AS inline_payload,
+                        CASE WHEN is_binary = 1 AND blob_rel_path IS NULL THEN SUBSTR(inline_payload, 1, 2) ELSE NULL END AS magic_prefix,
                         blob_rel_path, preview_text
                  FROM flow_events
                  WHERE flow_id = ?
@@ -613,18 +747,61 @@ impl OfflineStore {
                 let is_binary = row.get::<_, i64>(11)? != 0;
                 let inline_len: i64 = row.get::<_, Option<i64>>(12)?.unwrap_or(0);
                 let inline_payload: Option<Vec<u8>> = row.get(13)?;
-                let blob_rel_path: Option<String> = row.get(14)?;
-                let preview_text: Option<String> = row.get(15)?;
+                let magic_prefix: Option<Vec<u8>> = row.get(14)?;
+                let blob_rel_path: Option<String> = row.get(15)?;
+                let preview_text: Option<String> = row.get(16)?;
 
                 let is_blob = blob_rel_path.is_some();
                 let is_truncated = (!is_blob) && (size_bytes > inline_len);
-                let is_preview = inline_payload.is_none() && (is_blob || inline_len > 65536);
-                let raw_text = match inline_payload {
-                    Some(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-                    None => preview_text.unwrap_or_default(),
+
+                let (raw_text, is_preview, detected_encoding) = match inline_payload {
+                    Some(bytes) => (String::from_utf8_lossy(&bytes).into_owned(), false, None),
+                    None if is_binary => match preview_text {
+                        Some(preview) => {
+                            let head = match magic_prefix {
+                                Some(prefix) => Some(prefix),
+                                None if is_blob => self
+                                    .read_payload_bytes(None, blob_rel_path.as_deref(), 0, 2)
+                                    .ok()
+                                    .map(|(b, _)| b),
+                                None => None,
+                            };
+                            let enc = head.as_deref().and_then(detect_ws_magic_encoding);
+                            let preview_flag = is_blob
+                                || inline_len > 65536
+                                || preview.chars().count() >= PREVIEW_CHAR_LIMIT;
+                            (preview, preview_flag, enc)
+                        }
+                        None => {
+                            let placeholder = if size_bytes > 0 {
+                                format!("<{size_bytes} bytes binary>")
+                            } else {
+                                String::new()
+                            };
+                            let preview_flag = is_blob || inline_len > 65536 || size_bytes > 0;
+                            (placeholder, preview_flag, None)
+                        }
+                    },
+                    None => (
+                        preview_text.unwrap_or_default(),
+                        is_blob || inline_len > 65536,
+                        None,
+                    ),
                 };
-                let payload_text = if redact && !is_binary && !raw_text.is_empty() {
-                    redact_body_text(&raw_text, None)
+                let payload_text = if redact && !raw_text.is_empty() {
+                    if is_binary {
+                        redact_decoded_binary_json(&raw_text).unwrap_or_else(|| {
+                            if let Some(enc) = detected_encoding {
+                                format!("<REDACTED_DECODED_BINARY ({enc}) len={size_bytes} bytes>")
+                            } else if size_bytes > 0 {
+                                format!("<{size_bytes} bytes binary>")
+                            } else {
+                                String::new()
+                            }
+                        })
+                    } else {
+                        redact_body_text(&raw_text, None)
+                    }
                 } else {
                     raw_text
                 };
@@ -645,6 +822,7 @@ impl OfflineStore {
                     "is_blob": is_blob,
                     "is_preview": is_preview,
                     "is_truncated": is_truncated,
+                    "detected_encoding": detected_encoding,
                     "payload_text": payload_text,
                 }))
             })
@@ -896,6 +1074,105 @@ mod tests {
         assert_eq!(first_ev["is_blob"], false);
         assert_eq!(first_ev["is_preview"], false);
         assert_eq!(first_ev["is_truncated"], false);
+        assert!(first_ev["detected_encoding"].is_null());
+
+        // Verify offline auto-decoded GZIP/Zlib binary WS events expose detected_encoding,
+        // redact JSON credentials, mask non-JSON binary text (Socket.IO / Bearer), and match preview boundaries.
+        // Valid GZIP payload: gzip.compress(b'{"token":"ws-offline-secret","channel":"trades"}', mtime=0)
+        let gz_valid: &[u8] = &[
+            0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0xab, 0x56, 0x2a, 0xc9,
+            0xcf, 0x4e, 0xcd, 0x53, 0xb2, 0x52, 0x2a, 0x2f, 0xd6, 0xcd, 0x4f, 0x4b, 0xcb, 0xc9,
+            0xcc, 0x4b, 0xd5, 0x2d, 0x4e, 0x4d, 0x2e, 0x4a, 0x2d, 0x51, 0xd2, 0x51, 0x4a, 0xce,
+            0x48, 0xcc, 0xcb, 0x4b, 0xcd, 0x51, 0xb2, 0x52, 0x2a, 0x29, 0x4a, 0x4c, 0x49, 0x2d,
+            0x56, 0xaa, 0x05, 0x00, 0x6f, 0x3b, 0x99, 0xe8, 0x30, 0x00, 0x00, 0x00,
+        ];
+        // Valid Zlib blob spillover sample (`78 9c` header on disk blob)
+        let zl_blob_rel = "s1/f1_evt_3.bin";
+        let zl_blob_abs = blobs_dir.join(zl_blob_rel);
+        std::fs::create_dir_all(zl_blob_abs.parent().unwrap()).unwrap();
+        std::fs::write(&zl_blob_abs, [0x78, 0x9c, 0xab, 0x56, 0x00, 0x00]).unwrap();
+        let long_4096_preview = format!(r#"{{"msg":"{}"}}"#, "a".repeat(4086));
+        assert_eq!(long_4096_preview.chars().count(), 4096);
+
+        let conn_ws = Connection::open(&db_path).expect("reopen_ws");
+        conn_ws
+            .execute(
+                "INSERT INTO flow_events (flow_id, seq, kind, direction, timestamp_ms, ws_opcode, size_bytes, is_binary, inline_payload, preview_text)
+                 VALUES ('f1', 2, 'ws', 'in', 2010, 'binary', ?1, 1, ?2, ?3)",
+                rusqlite::params![
+                    gz_valid.len() as i64,
+                    gz_valid,
+                    r#"{"token":"ws-offline-secret","channel":"trades"}"#
+                ],
+            )
+            .unwrap();
+        conn_ws
+            .execute(
+                "INSERT INTO flow_events (flow_id, seq, kind, direction, timestamp_ms, ws_opcode, size_bytes, is_binary, inline_payload, blob_rel_path, preview_text)
+                 VALUES ('f1', 3, 'ws', 'in', 2011, 'binary', 6, 1, NULL, ?1, ?2)",
+                rusqlite::params![zl_blob_rel, long_4096_preview],
+            )
+            .unwrap();
+        conn_ws
+            .execute(
+                "INSERT INTO flow_events (flow_id, seq, kind, direction, timestamp_ms, ws_opcode, size_bytes, is_binary, inline_payload, preview_text)
+                 VALUES ('f1', 4, 'ws', 'in', 2012, 'binary', ?1, 1, ?2, ?3)",
+                rusqlite::params![
+                    gz_valid.len() as i64,
+                    gz_valid,
+                    r#"42["auth",{"token":"ws-offline-sio-secret"}]"#
+                ],
+            )
+            .unwrap();
+        conn_ws
+            .execute(
+                "INSERT INTO flow_events (flow_id, seq, kind, direction, timestamp_ms, ws_opcode, size_bytes, is_binary, inline_payload, preview_text)
+                 VALUES ('f1', 5, 'ws', 'in', 2013, 'binary', 4, 1, ?1, NULL)",
+                rusqlite::params![&[0x00u8, 0xff, 0xfe, 0x01][..]],
+            )
+            .unwrap();
+        drop(conn_ws);
+
+        let evts_after_ws = store.get_flow_events("f1", 20, true).expect("events with ws");
+        let ws_gz = &evts_after_ws["events"][1];
+        assert_eq!(ws_gz["is_binary"], true);
+        assert_eq!(ws_gz["is_preview"], false);
+        assert_eq!(ws_gz["detected_encoding"], "gzip");
+        assert!(!ws_gz["payload_text"].as_str().unwrap().contains("ws-offline-secret"));
+        assert!(ws_gz["payload_text"].as_str().unwrap().contains("trades"));
+
+        let ws_zl_blob = &evts_after_ws["events"][2];
+        assert_eq!(ws_zl_blob["is_blob"], true);
+        assert_eq!(ws_zl_blob["is_preview"], true);
+        assert_eq!(ws_zl_blob["detected_encoding"], "zlib");
+
+        // Non-JSON decoded binary preview (Socket.IO) fails closed to placeholder
+        let ws_sio = &evts_after_ws["events"][3];
+        assert_eq!(ws_sio["detected_encoding"], "gzip");
+        assert!(!ws_sio["payload_text"].as_str().unwrap().contains("ws-offline-sio-secret"));
+        assert!(ws_sio["payload_text"].as_str().unwrap().contains("REDACTED_DECODED_BINARY"));
+
+        // Unreadable binary fallback returns placeholder with null detected_encoding
+        let ws_raw = &evts_after_ws["events"][4];
+        assert!(ws_raw["detected_encoding"].is_null());
+        assert_eq!(ws_raw["payload_text"], "<4 bytes binary>");
+        assert_eq!(ws_raw["is_preview"], true);
+
+        // Deep JSON (>32 levels) and escaped Unicode key in truncated JSON both redact safely in Rust
+        let mut deep_val = json!({"token": "rust-deep-secret"});
+        for _ in 0..40 {
+            deep_val = json!({"n": deep_val});
+        }
+        let deep_redacted = crate::redaction::redact_json_value(&deep_val, 0).to_string();
+        assert!(!deep_redacted.contains("rust-deep-secret"));
+        assert!(deep_redacted.contains("[REDACTED_MAX_DEPTH]"));
+
+        let trunc_uni_rust = crate::redaction::redact_body_text(
+            r#"{"to\u006ben":"rust-uni-secret","more":"#,
+            Some("application/json"),
+        );
+        assert!(!trunc_uni_rust.contains("rust-uni-secret"));
+        assert!(trunc_uni_rust.contains("[REDACTED"));
 
         // Verify offline binary content-type redaction parity (UTF-8-looking protobuf stored with is_binary=0)
         let pb_bytes = b"\n\x03bob\x12\x0fproto-secret-pw";
@@ -924,6 +1201,121 @@ mod tests {
         );
         assert!(!trunc.contains("trunc-pw"));
         assert!(!trunc.contains("321"));
+
+        // Legacy DB without `timings_json` column returns `timings: null` cleanly
+        assert!(flows["items"][0]["timings"].is_null());
+        assert!(detail["timings"].is_null());
+
+        // Verify offline parity when `timings_json` column IS present
+        let conn4 = Connection::open(&db_path).expect("reopen4");
+        conn4
+            .execute("ALTER TABLE flows ADD COLUMN timings_json TEXT", [])
+            .unwrap();
+        conn4
+            .execute(
+                "UPDATE flows SET timings_json = ?1 WHERE id = 'f1'",
+                [r#"{"connect_ms":14,"tls_ms":29,"send_ms":1,"wait_ms":72,"receive_ms":8,"reused":false}"#],
+            )
+            .unwrap();
+        drop(conn4);
+
+        let flows_with_timings = store
+            .list_flows(&FlowListQuery {
+                session_id: Some("s1".into()),
+                ..Default::default()
+            })
+            .expect("list flows with timings");
+        assert_eq!(
+            flows_with_timings["items"][0]["timings"],
+            json!({
+                "connect_ms": 14,
+                "tls_ms": 29,
+                "send_ms": 1,
+                "wait_ms": 72,
+                "receive_ms": 8,
+                "reused": false
+            })
+        );
+        let detail_with_timings = store.get_flow_detail("f1", true, &[]).expect("detail with timings");
+        assert_eq!(
+            detail_with_timings["timings"],
+            flows_with_timings["items"][0]["timings"]
+        );
+
+        // Verify path:, -host:, and -path: query tokens (including LIKE underscore escaping)
+        let path_hit = store
+            .list_flows(&FlowListQuery {
+                session_id: Some("s1".into()),
+                q: Some("path:/v1/pay".into()),
+                ..Default::default()
+            })
+            .expect("path query");
+        assert_eq!(path_hit["total_matched"], 1);
+
+        let neg_host = store
+            .list_flows(&FlowListQuery {
+                session_id: Some("s1".into()),
+                q: Some("-host:api.example".into()),
+                ..Default::default()
+            })
+            .expect("neg host query");
+        assert_eq!(neg_host["total_matched"], 0);
+
+        let neg_path = store
+            .list_flows(&FlowListQuery {
+                session_id: Some("s1".into()),
+                q: Some("-path:/v1/pay".into()),
+                ..Default::default()
+            })
+            .expect("neg path query");
+        assert_eq!(neg_path["total_matched"], 0);
+
+        let underscore_miss = store
+            .list_flows(&FlowListQuery {
+                session_id: Some("s1".into()),
+                q: Some("path:/v1_pay".into()),
+                ..Default::default()
+            })
+            .expect("escaped underscore query");
+        assert_eq!(underscore_miss["total_matched"], 0);
+
+        // F-01: path: and -path: must only match pathname, never redacted query params (?token=abc)
+        let query_secret_probe = store
+            .list_flows(&FlowListQuery {
+                session_id: Some("s1".into()),
+                q: Some("path:abc".into()),
+                ..Default::default()
+            })
+            .expect("query secret probe");
+        assert_eq!(query_secret_probe["total_matched"], 0);
+
+        let neg_query_secret = store
+            .list_flows(&FlowListQuery {
+                session_id: Some("s1".into()),
+                q: Some("-path:abc".into()),
+                ..Default::default()
+            })
+            .expect("negated query secret probe");
+        assert_eq!(neg_query_secret["total_matched"], 1);
+
+        // F-12: Known empty-value structured keys are ignored (no spurious FTS), unknown keys fall through to FTS
+        let empty_structured = store
+            .list_flows(&FlowListQuery {
+                session_id: Some("s1".into()),
+                q: Some("path: -host: -path:".into()),
+                ..Default::default()
+            })
+            .expect("empty structured tokens");
+        assert_eq!(empty_structured["total_matched"], 1);
+
+        let unknown_prefix = store
+            .list_flows(&FlowListQuery {
+                session_id: Some("s1".into()),
+                q: Some("unknownkey:".into()),
+                ..Default::default()
+            })
+            .expect("unknown key prefix goes to FTS");
+        assert_eq!(unknown_prefix["total_matched"], 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

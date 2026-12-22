@@ -9,6 +9,7 @@ import {
   type ThemePreset,
 } from "@/styles/themes";
 import type { PlatformInfo } from "@/types/ipc";
+import { MAX_SCOPE_PATTERNS, normalizeScopePattern } from "@/utils/format";
 
 export type { PrismAtmosphere, ThemePreset };
 export type ThemeMode = "system" | "light" | "dark";
@@ -16,6 +17,7 @@ export type ResolvedTheme = "light" | "dark";
 export type AppLocale = "en" | "zh-CN";
 export type UiDensity = "compact" | "default" | "comfortable";
 export type CodeFontSize = 11 | 12 | 13 | 14;
+export type FlowViewMode = "sequence" | "structure";
 
 const STORAGE_THEME = "glassproxy.theme";
 const STORAGE_THEME_PRESET = "glassproxy.themePreset";
@@ -25,6 +27,12 @@ const STORAGE_DENSITY = "glassproxy.density";
 const STORAGE_CODE_FONT = "glassproxy.codeFontSize";
 const STORAGE_AUTO_CHECK_UPDATES = "glassproxy.autoCheckUpdates";
 const STORAGE_SKIPPED_UPDATE_VERSION = "glassproxy.skippedUpdateVersion";
+const STORAGE_FLOW_VIEW_MODE = "glassproxy.flowViewMode";
+const STORAGE_FOCUS_ENABLED = "glassproxy.focusEnabled";
+const STORAGE_FOCUS_PATTERNS = "glassproxy.focusPatterns";
+const STORAGE_EXCLUDE_ENABLED = "glassproxy.excludeEnabled";
+const STORAGE_EXCLUDE_PATTERNS = "glassproxy.excludePatterns";
+const STORAGE_SEQUENCE_FOCUS_ONLY = "glassproxy.sequenceFocusOnly";
 
 function safeGetItem(key: string): string | null {
   try {
@@ -109,6 +117,51 @@ function detectInitialSkippedUpdateVersion(): string | null {
   return stored ? stored : null;
 }
 
+function detectInitialFlowViewMode(): FlowViewMode {
+  return safeGetItem(STORAGE_FLOW_VIEW_MODE) === "structure" ? "structure" : "sequence";
+}
+
+function detectInitialBool(key: string, fallback = false): boolean {
+  const stored = safeGetItem(key);
+  if (stored === "true") return true;
+  if (stored === "false") return false;
+  return fallback;
+}
+
+function parsePatternList(raw: string | null): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const item of parsed) {
+      if (typeof item !== "string") continue;
+      const norm = normalizeScopePattern(item);
+      if (norm && !seen.has(norm)) {
+        seen.add(norm);
+        out.push(norm);
+        if (out.length >= MAX_SCOPE_PATTERNS) break;
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function detectInitialPatternList(key: string): string[] {
+  return parsePatternList(safeGetItem(key));
+}
+
+function persistPatternList(key: string, patterns: string[]): void {
+  if (patterns.length === 0) {
+    safeRemoveItem(key);
+  } else {
+    safeSetItem(key, JSON.stringify(patterns));
+  }
+}
+
 function applyThemeToDom(
   preset: ThemePreset,
   atmosphere: PrismAtmosphere,
@@ -161,6 +214,12 @@ interface PreferencesState {
   codeFontSize: CodeFontSize;
   autoCheckUpdates: boolean;
   skippedUpdateVersion: string | null;
+  flowViewMode: FlowViewMode;
+  focusEnabled: boolean;
+  focusPatterns: string[];
+  excludeEnabled: boolean;
+  excludePatterns: string[];
+  sequenceFocusOnly: boolean;
   platformInfo: PlatformInfo;
   initialized: boolean;
 
@@ -173,6 +232,17 @@ interface PreferencesState {
   setCodeFontSize: (size: CodeFontSize) => void;
   setAutoCheckUpdates: (enabled: boolean) => void;
   setSkippedUpdateVersion: (version: string | null) => void;
+  setFlowViewMode: (mode: FlowViewMode) => void;
+  setFocusEnabled: (enabled: boolean) => void;
+  addFocusPattern: (raw: string) => string | null;
+  removeFocusPattern: (pattern: string) => void;
+  toggleFocusPattern: (raw: string) => boolean;
+  clearFocusPatterns: () => void;
+  setExcludeEnabled: (enabled: boolean) => void;
+  addExcludePattern: (raw: string) => string | null;
+  removeExcludePattern: (pattern: string) => void;
+  clearExcludePatterns: () => void;
+  setSequenceFocusOnly: (enabled: boolean) => void;
 }
 
 let mediaListenerAttached = false;
@@ -193,6 +263,12 @@ export const usePreferencesStore = create<PreferencesState>((set, get) => ({
   codeFontSize: detectInitialCodeFontSize(),
   autoCheckUpdates: detectInitialAutoCheckUpdates(),
   skippedUpdateVersion: detectInitialSkippedUpdateVersion(),
+  flowViewMode: detectInitialFlowViewMode(),
+  focusEnabled: detectInitialBool(STORAGE_FOCUS_ENABLED, false),
+  focusPatterns: detectInitialPatternList(STORAGE_FOCUS_PATTERNS),
+  excludeEnabled: detectInitialBool(STORAGE_EXCLUDE_ENABLED, false),
+  excludePatterns: detectInitialPatternList(STORAGE_EXCLUDE_PATTERNS),
+  sequenceFocusOnly: detectInitialBool(STORAGE_SEQUENCE_FOCUS_ONLY, false),
   platformInfo: {
     os:
       typeof navigator !== "undefined" && /mac/i.test(navigator.platform || navigator.userAgent)
@@ -266,6 +342,18 @@ export const usePreferencesStore = create<PreferencesState>((set, get) => ({
         } else if (e.key === STORAGE_LOCALE && (e.newValue === "en" || e.newValue === "zh-CN")) {
           applyLocaleToDom(e.newValue);
           set({ locale: e.newValue });
+        } else if (e.key === STORAGE_FLOW_VIEW_MODE) {
+          set({ flowViewMode: e.newValue === "structure" ? "structure" : "sequence" });
+        } else if (e.key === STORAGE_FOCUS_ENABLED) {
+          set({ focusEnabled: e.newValue === "true" });
+        } else if (e.key === STORAGE_FOCUS_PATTERNS) {
+          set({ focusPatterns: parsePatternList(e.newValue) });
+        } else if (e.key === STORAGE_EXCLUDE_ENABLED) {
+          set({ excludeEnabled: e.newValue === "true" });
+        } else if (e.key === STORAGE_EXCLUDE_PATTERNS) {
+          set({ excludePatterns: parsePatternList(e.newValue) });
+        } else if (e.key === STORAGE_SEQUENCE_FOCUS_ONLY) {
+          set({ sequenceFocusOnly: e.newValue === "true" });
         }
       });
     }
@@ -350,5 +438,106 @@ export const usePreferencesStore = create<PreferencesState>((set, get) => ({
       safeRemoveItem(STORAGE_SKIPPED_UPDATE_VERSION);
     }
     set({ skippedUpdateVersion: clean });
+  },
+
+  setFlowViewMode: (mode) => {
+    if (mode === "sequence") {
+      safeRemoveItem(STORAGE_FLOW_VIEW_MODE);
+    } else {
+      safeSetItem(STORAGE_FLOW_VIEW_MODE, mode);
+    }
+    set({ flowViewMode: mode });
+  },
+
+  setFocusEnabled: (enabled) => {
+    safeSetItem(STORAGE_FOCUS_ENABLED, enabled ? "true" : "false");
+    set({ focusEnabled: enabled });
+  },
+
+  addFocusPattern: (raw) => {
+    const norm = normalizeScopePattern(raw);
+    if (!norm) return null;
+    const cur = get();
+    const exists = cur.focusPatterns.includes(norm);
+    if (!exists && cur.focusPatterns.length >= MAX_SCOPE_PATTERNS) {
+      return null;
+    }
+    const nextPatterns = exists ? cur.focusPatterns : [...cur.focusPatterns, norm];
+    persistPatternList(STORAGE_FOCUS_PATTERNS, nextPatterns);
+    safeSetItem(STORAGE_FOCUS_ENABLED, "true");
+    set({ focusPatterns: nextPatterns, focusEnabled: true });
+    return norm;
+  },
+
+  removeFocusPattern: (pattern) => {
+    const norm = normalizeScopePattern(pattern) || pattern.trim().toLowerCase();
+    const nextPatterns = get().focusPatterns.filter((p) => p !== norm);
+    persistPatternList(STORAGE_FOCUS_PATTERNS, nextPatterns);
+    set({ focusPatterns: nextPatterns });
+  },
+
+  toggleFocusPattern: (raw) => {
+    const norm = normalizeScopePattern(raw);
+    if (!norm) return false;
+    const cur = get();
+    const exists = cur.focusPatterns.includes(norm);
+    if (cur.focusEnabled && exists) {
+      const nextPatterns = cur.focusPatterns.filter((p) => p !== norm);
+      persistPatternList(STORAGE_FOCUS_PATTERNS, nextPatterns);
+      set({ focusPatterns: nextPatterns });
+      return false;
+    }
+    if (!exists && cur.focusPatterns.length >= MAX_SCOPE_PATTERNS) {
+      return false;
+    }
+    const nextPatterns = exists ? cur.focusPatterns : [...cur.focusPatterns, norm];
+    persistPatternList(STORAGE_FOCUS_PATTERNS, nextPatterns);
+    safeSetItem(STORAGE_FOCUS_ENABLED, "true");
+    set({ focusPatterns: nextPatterns, focusEnabled: true });
+    return true;
+  },
+
+  clearFocusPatterns: () => {
+    safeRemoveItem(STORAGE_FOCUS_PATTERNS);
+    safeSetItem(STORAGE_FOCUS_ENABLED, "false");
+    set({ focusPatterns: [], focusEnabled: false });
+  },
+
+  setExcludeEnabled: (enabled) => {
+    safeSetItem(STORAGE_EXCLUDE_ENABLED, enabled ? "true" : "false");
+    set({ excludeEnabled: enabled });
+  },
+
+  addExcludePattern: (raw) => {
+    const norm = normalizeScopePattern(raw);
+    if (!norm) return null;
+    const cur = get();
+    const exists = cur.excludePatterns.includes(norm);
+    if (!exists && cur.excludePatterns.length >= MAX_SCOPE_PATTERNS) {
+      return null;
+    }
+    const nextPatterns = exists ? cur.excludePatterns : [...cur.excludePatterns, norm];
+    persistPatternList(STORAGE_EXCLUDE_PATTERNS, nextPatterns);
+    safeSetItem(STORAGE_EXCLUDE_ENABLED, "true");
+    set({ excludePatterns: nextPatterns, excludeEnabled: true });
+    return norm;
+  },
+
+  removeExcludePattern: (pattern) => {
+    const norm = normalizeScopePattern(pattern) || pattern.trim().toLowerCase();
+    const nextPatterns = get().excludePatterns.filter((p) => p !== norm);
+    persistPatternList(STORAGE_EXCLUDE_PATTERNS, nextPatterns);
+    set({ excludePatterns: nextPatterns });
+  },
+
+  clearExcludePatterns: () => {
+    safeRemoveItem(STORAGE_EXCLUDE_PATTERNS);
+    safeSetItem(STORAGE_EXCLUDE_ENABLED, "false");
+    set({ excludePatterns: [], excludeEnabled: false });
+  },
+
+  setSequenceFocusOnly: (enabled) => {
+    safeSetItem(STORAGE_SEQUENCE_FOCUS_ONLY, enabled ? "true" : "false");
+    set({ sequenceFocusOnly: enabled });
   },
 }));

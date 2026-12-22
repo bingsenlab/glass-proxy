@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { MAX_SCOPE_PATTERNS } from "@/utils/format";
 import { getSystemTheme, usePreferencesStore } from "../usePreferencesStore";
 
 describe("usePreferencesStore", () => {
@@ -39,6 +40,12 @@ describe("usePreferencesStore", () => {
       locale: "en",
       density: "default",
       codeFontSize: 12,
+      flowViewMode: "sequence",
+      focusEnabled: false,
+      focusPatterns: [],
+      excludeEnabled: false,
+      excludePatterns: [],
+      sequenceFocusOnly: false,
       initialized: false,
     });
   });
@@ -143,6 +150,76 @@ describe("usePreferencesStore", () => {
     usePreferencesStore.getState().setSkippedUpdateVersion(null);
     expect(usePreferencesStore.getState().skippedUpdateVersion).toBeNull();
     expect(localStorage.getItem("glassproxy.skippedUpdateVersion")).toBeNull();
+  });
+
+  it("persists flowViewMode, Focus, Exclude, and sequenceFocusOnly across sessions", () => {
+    const prefs = usePreferencesStore.getState();
+
+    prefs.setFlowViewMode("structure");
+    expect(usePreferencesStore.getState().flowViewMode).toBe("structure");
+    expect(localStorage.getItem("glassproxy.flowViewMode")).toBe("structure");
+
+    prefs.setFlowViewMode("sequence");
+    expect(localStorage.getItem("glassproxy.flowViewMode")).toBeNull();
+
+    // Adding a focus pattern normalizes, deduplicates, and auto-enables Focus
+    expect(prefs.addFocusPattern("https://API.Example.com/v1/*")).toBe("api.example.com/v1");
+    expect(prefs.addFocusPattern("api.example.com/v1")).toBe("api.example.com/v1");
+    expect(usePreferencesStore.getState().focusEnabled).toBe(true);
+    expect(usePreferencesStore.getState().focusPatterns).toEqual(["api.example.com/v1"]);
+    expect(JSON.parse(localStorage.getItem("glassproxy.focusPatterns") ?? "[]")).toEqual([
+      "api.example.com/v1",
+    ]);
+
+    expect(prefs.toggleFocusPattern("api.example.com/v1")).toBe(false);
+    expect(usePreferencesStore.getState().focusPatterns).toEqual([]);
+    expect(localStorage.getItem("glassproxy.focusPatterns")).toBeNull();
+
+    // Exclude & sequenceFocusOnly persistence
+    expect(prefs.addExcludePattern("telemetry.noise.io")).toBe("telemetry.noise.io");
+    expect(usePreferencesStore.getState().excludeEnabled).toBe(true);
+    expect(JSON.parse(localStorage.getItem("glassproxy.excludePatterns") ?? "[]")).toEqual([
+      "telemetry.noise.io",
+    ]);
+    prefs.setSequenceFocusOnly(true);
+    expect(localStorage.getItem("glassproxy.sequenceFocusOnly")).toBe("true");
+
+    prefs.clearExcludePatterns();
+    expect(usePreferencesStore.getState().excludePatterns).toEqual([]);
+    expect(usePreferencesStore.getState().excludeEnabled).toBe(false);
+  });
+
+  it("re-enables Focus instead of deleting saved rules when toggled while paused, and enforces MAX_SCOPE_PATTERNS", () => {
+    const prefs = usePreferencesStore.getState();
+
+    // F-07: toggling an already-saved rule while Focus is paused re-enables Focus and keeps the rule
+    expect(prefs.addFocusPattern("api.example.com")).toBe("api.example.com");
+    prefs.setFocusEnabled(false);
+    expect(usePreferencesStore.getState().focusEnabled).toBe(false);
+    expect(usePreferencesStore.getState().focusPatterns).toEqual(["api.example.com"]);
+
+    expect(prefs.toggleFocusPattern("api.example.com")).toBe(true);
+    expect(usePreferencesStore.getState().focusEnabled).toBe(true);
+    expect(usePreferencesStore.getState().focusPatterns).toEqual(["api.example.com"]);
+
+    // Toggling again while enabled removes it
+    expect(prefs.toggleFocusPattern("api.example.com")).toBe(false);
+    expect(usePreferencesStore.getState().focusPatterns).toEqual([]);
+
+    // F-06: enforce MAX_SCOPE_PATTERNS cap on addFocusPattern, toggleFocusPattern, and addExcludePattern
+    for (let i = 0; i < MAX_SCOPE_PATTERNS; i++) {
+      expect(prefs.addFocusPattern(`host-${i}.example.com`)).toBe(`host-${i}.example.com`);
+      expect(prefs.addExcludePattern(`noise-${i}.example.com`)).toBe(`noise-${i}.example.com`);
+    }
+    expect(usePreferencesStore.getState().focusPatterns).toHaveLength(MAX_SCOPE_PATTERNS);
+    expect(usePreferencesStore.getState().excludePatterns).toHaveLength(MAX_SCOPE_PATTERNS);
+
+    expect(prefs.addFocusPattern("overflow.example.com")).toBeNull();
+    expect(prefs.toggleFocusPattern("overflow.example.com")).toBe(false);
+    expect(prefs.addExcludePattern("overflow.example.com")).toBeNull();
+    // Duplicate of an already-present rule still succeeds without growing the list
+    expect(prefs.addFocusPattern("host-0.example.com")).toBe("host-0.example.com");
+    expect(usePreferencesStore.getState().focusPatterns).toHaveLength(MAX_SCOPE_PATTERNS);
   });
 
   it("matches public/theme-init.js bootstrap output across persisted legacy settings and absent matchMedia", () => {

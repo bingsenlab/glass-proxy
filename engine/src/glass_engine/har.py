@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import time
 import uuid
 from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
+from . import __version__ as ENGINE_VERSION
 from .redaction import (
     ALWAYS_STRIP_HEADERS as _ALWAYS_STRIP_HEADERS,
     is_sensitive_header,
@@ -75,6 +77,135 @@ def _headers_byte_size(headers: list[dict[str, str]]) -> int:
     return sum(len(h["name"]) + len(h["value"]) + 4 for h in headers)
 
 
+_MAX_TIMING_MS = 86_400_000 * 365  # 1 year in ms (safe in both Python & JS)
+
+
+def _safe_nonneg_ms(val: Any) -> int | None:
+    """Validate and bound a non-negative millisecond value without float-overflowing huge ints."""
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val if 0 <= val <= _MAX_TIMING_MS else None
+    if isinstance(val, float):
+        if not math.isfinite(val) or val < 0 or val > _MAX_TIMING_MS:
+            return None
+        return int(round(val))
+    return None
+
+
+def _format_har_timings(timings: Any, duration_ms: int) -> tuple[dict[str, Any], int]:
+    """Serialize FlowTimings into HAR 1.2 timings and consistent entry.time.
+
+    Per HAR 1.2:
+    - `blocked`, `dns`, `connect`, `ssl` are optional (`-1` if N/A), and `connect` includes `ssl`.
+    - `send`, `wait`, `receive` are mandatory and MUST be non-negative (`>= 0`).
+    - `entry.time` equals the sum of non-negative phases (counting `connect` once since it includes `ssl`).
+    - `_glass_reused` is a HAR 1.2 custom field preserving explicit GlassProxy connection-reuse state.
+    """
+    safe_duration = max(0, int(duration_ms)) if isinstance(duration_ms, int) else 0
+    if not isinstance(timings, dict):
+        return (
+            {
+                "blocked": -1,
+                "dns": -1,
+                "connect": -1,
+                "ssl": -1,
+                "send": 0,
+                "wait": safe_duration,
+                "receive": 0,
+            },
+            safe_duration,
+        )
+
+    connect_ms = _safe_nonneg_ms(timings.get("connect_ms"))
+    tls_ms = _safe_nonneg_ms(timings.get("tls_ms"))
+    send_ms = _safe_nonneg_ms(timings.get("send_ms"))
+    wait_ms = _safe_nonneg_ms(timings.get("wait_ms"))
+    receive_ms = _safe_nonneg_ms(timings.get("receive_ms"))
+
+    har_ssl = tls_ms if tls_ms is not None else -1
+    if connect_ms is not None and tls_ms is not None:
+        har_connect = connect_ms + tls_ms
+    elif connect_ms is not None:
+        har_connect = connect_ms
+    elif tls_ms is not None:
+        har_connect = tls_ms
+    else:
+        har_connect = -1
+
+    har_connect_eff = har_connect if har_connect >= 0 else 0
+    har_send = send_ms if send_ms is not None else 0
+    har_wait = wait_ms if wait_ms is not None else 0
+    har_receive = receive_ms if receive_ms is not None else 0
+    har_blocked = -1
+
+    known_sum = har_connect_eff + har_send + har_wait + har_receive
+    remainder = max(0, safe_duration - known_sum)
+    if remainder > 0:
+        if wait_ms is None:
+            har_wait += remainder
+        elif receive_ms is None:
+            har_receive += remainder
+        else:
+            har_blocked = remainder
+
+    har_time = (har_blocked if har_blocked >= 0 else 0) + har_connect_eff + har_send + har_wait + har_receive
+
+    har_timings: dict[str, Any] = {
+        "blocked": har_blocked,
+        "dns": -1,
+        "connect": har_connect,
+        "ssl": har_ssl,
+        "send": har_send,
+        "wait": har_wait,
+        "receive": har_receive,
+        "_glass_reused": bool(timings.get("reused", False)),
+    }
+    return har_timings, har_time
+
+
+def _parse_har_timings(raw_timings: Any) -> dict[str, Any] | None:
+    """Restore FlowTimings from a HAR 1.2 entry `timings` object."""
+    if not isinstance(raw_timings, dict):
+        return None
+
+    dns_ms = _safe_nonneg_ms(raw_timings.get("dns"))
+    har_connect = _safe_nonneg_ms(raw_timings.get("connect"))
+    tls_ms = _safe_nonneg_ms(raw_timings.get("ssl"))
+    send_ms = _safe_nonneg_ms(raw_timings.get("send"))
+    wait_ms = _safe_nonneg_ms(raw_timings.get("wait"))
+    receive_ms = _safe_nonneg_ms(raw_timings.get("receive"))
+
+    if har_connect is not None and tls_ms is not None:
+        tcp_ms = har_connect - tls_ms if har_connect >= tls_ms else har_connect
+    else:
+        tcp_ms = har_connect
+
+    if dns_ms is not None and tcp_ms is not None:
+        connect_ms: int | None = dns_ms + tcp_ms
+    elif dns_ms is not None:
+        connect_ms = dns_ms
+    else:
+        connect_ms = tcp_ms
+
+    if all(v is None for v in (connect_ms, tls_ms, send_ms, wait_ms, receive_ms)):
+        return None
+
+    explicit_reused = raw_timings.get("_glass_reused")
+    reused = explicit_reused if isinstance(explicit_reused, bool) else False
+    if connect_ms is not None or tls_ms is not None:
+        reused = False
+
+    return {
+        "connect_ms": connect_ms,
+        "tls_ms": tls_ms,
+        "send_ms": send_ms,
+        "wait_ms": wait_ms,
+        "receive_ms": receive_ms,
+        "reused": reused,
+    }
+
+
 def export_session_to_har(
     reader: StorageReader,
     session_id: str,
@@ -85,13 +216,20 @@ def export_session_to_har(
     client_ip: str | None = None,
     protocol: str | None = None,
     status_group: str | None = None,
+    exclude_patterns: list[str] | None = None,
+    focus_patterns: list[str] | None = None,
     sanitize: bool = False,
     reveal_headers: set[str] | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Serialize selected or filtered flows from a session into a valid HAR 1.2 document."""
     target_ids: list[str] = []
-    if flow_ids:
-        target_ids = [fid for fid in flow_ids if isinstance(fid, str) and fid.strip()][:MAX_HAR_EXPORT_ENTRIES]
+    if flow_ids is not None:
+        cleaned_ids = [fid.strip() for fid in flow_ids if isinstance(fid, str) and fid.strip()]
+        if len(cleaned_ids) > MAX_HAR_EXPORT_ENTRIES:
+            raise ValueError(
+                f"Requested {len(cleaned_ids)} flows exceeds HAR export limit of {MAX_HAR_EXPORT_ENTRIES}."
+            )
+        target_ids = cleaned_ids
     else:
         cursor: int | None = None
         collected: list[dict[str, Any]] = []
@@ -106,6 +244,8 @@ def export_session_to_har(
                 client_ip=client_ip,
                 protocol=protocol,
                 status_group=status_group,
+                exclude_patterns=exclude_patterns,
+                focus_patterns=focus_patterns,
             )
             items = page.get("items", [])
             if not items:
@@ -225,17 +365,14 @@ def export_session_to_har(
             "bodySize": res_body_size,
         }
 
+        har_timings, har_time = _format_har_timings(detail.get("timings"), duration_ms)
         entry: dict[str, Any] = {
             "startedDateTime": _epoch_ms_to_iso(int(detail.get("started_at_ms") or int(time.time() * 1000))),
-            "time": duration_ms,
+            "time": har_time,
             "request": req_obj,
             "response": res_obj,
             "cache": {},
-            "timings": {
-                "send": 0,
-                "wait": duration_ms,
-                "receive": 0,
-            },
+            "timings": har_timings,
         }
         if detail.get("server_ip"):
             entry["serverIPAddress"] = str(detail["server_ip"])
@@ -248,7 +385,7 @@ def export_session_to_har(
             "version": "1.2",
             "creator": {
                 "name": "GlassProxy",
-                "version": "0.1.0",
+                "version": ENGINE_VERSION,
             },
             "pages": [],
             "entries": entries,
@@ -419,6 +556,7 @@ def parse_har_archive(raw_bytes: bytes, *, default_name: str = "Imported HAR") -
                     "event_count": 0,
                     "app_name": None,
                     "tags": ["har"],
+                    "timings": _parse_har_timings(item.get("timings")),
                 },
                 "req_bytes": req_bytes,
                 "res_bytes": res_bytes,

@@ -1052,7 +1052,7 @@ export function AgentHubModal() {
                       </p>
                       <p className="text-[11px] text-fg-muted">
                         {t("agentHub.skillDesc", {
-                          version: skillStatus?.bundled_version ?? "0.4.2",
+                          version: skillStatus?.bundled_version ?? "0.4.3",
                         })}
                       </p>
                     </div>

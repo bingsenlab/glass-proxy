@@ -5,7 +5,7 @@ export type MobileModalTab = "wifi" | "wireguard" | "devtools";
 export type AgentHubModalTab = "overview" | "mcp" | "setup";
 
 export interface RulesModalPrefill {
-  tab: "local" | "remote";
+  tab: "local" | "remote" | "modify";
   urlPattern: string;
   name?: string;
   method?: string;
@@ -16,6 +16,9 @@ interface LayoutState {
   sidebarWidth: number;
   splitDirection: SplitDirection;
   inspectorRatio: number;
+  summaryPanelOpen: boolean;
+  selectedTreeNodeKey: string | null;
+  treeExpandedKeys: Record<string, true>;
   certModalOpen: boolean;
   mobileModalOpen: boolean;
   mobileModalTab: MobileModalTab;
@@ -50,6 +53,13 @@ interface LayoutState {
   setSidebarWidth: (width: number) => void;
   toggleSplitDirection: () => void;
   setInspectorRatio: (ratio: number) => void;
+  setSummaryPanelOpen: (open: boolean) => void;
+  toggleSummaryPanel: () => void;
+  setSelectedTreeNodeKey: (key: string | null) => void;
+  toggleTreeNodeExpanded: (key: string) => void;
+  setTreeNodeExpanded: (key: string, expanded: boolean) => void;
+  setTreeExpandedKeys: (keys: readonly string[]) => void;
+  clearTreeExpandedKeys: () => void;
   setCertModalOpen: (open: boolean) => void;
   setMobileModalOpen: (open: boolean) => void;
   setMobileModalTab: (tab: MobileModalTab) => void;
@@ -110,6 +120,9 @@ export const useLayoutStore = create<LayoutState>((set) => ({
   sidebarWidth: 236,
   splitDirection: "vertical",
   inspectorRatio: 0.46,
+  summaryPanelOpen: false,
+  selectedTreeNodeKey: null,
+  treeExpandedKeys: {},
   certModalOpen: false,
   mobileModalOpen: false,
   mobileModalTab: "wifi",
@@ -145,6 +158,34 @@ export const useLayoutStore = create<LayoutState>((set) => ({
       splitDirection: s.splitDirection === "vertical" ? "horizontal" : "vertical",
     })),
   setInspectorRatio: (ratio) => set({ inspectorRatio: Math.max(0.22, Math.min(0.75, ratio)) }),
+  setSummaryPanelOpen: (open) => set({ summaryPanelOpen: open }),
+  toggleSummaryPanel: () => set((s) => ({ summaryPanelOpen: !s.summaryPanelOpen })),
+  setSelectedTreeNodeKey: (key) => set({ selectedTreeNodeKey: key }),
+  toggleTreeNodeExpanded: (key) =>
+    set((s) => {
+      const next = { ...s.treeExpandedKeys };
+      if (next[key]) {
+        delete next[key];
+      } else {
+        next[key] = true;
+      }
+      return { treeExpandedKeys: next };
+    }),
+  setTreeNodeExpanded: (key, expanded) =>
+    set((s) => {
+      const currently = Boolean(s.treeExpandedKeys[key]);
+      if (currently === expanded) return s;
+      const next = { ...s.treeExpandedKeys };
+      if (expanded) next[key] = true;
+      else delete next[key];
+      return { treeExpandedKeys: next };
+    }),
+  setTreeExpandedKeys: (keys) => {
+    const next: Record<string, true> = {};
+    for (const k of keys) next[k] = true;
+    set({ treeExpandedKeys: next });
+  },
+  clearTreeExpandedKeys: () => set({ treeExpandedKeys: {} }),
   setCertModalOpen: (open) => set({ certModalOpen: open }),
   setMobileModalOpen: (open) => set({ mobileModalOpen: open }),
   setMobileModalTab: (tab) => set({ mobileModalTab: tab }),

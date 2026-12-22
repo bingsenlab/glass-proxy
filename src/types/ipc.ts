@@ -282,11 +282,52 @@ export interface MapRemoteRule {
   expires_at_ms?: number | null;
 }
 
+export type ModifyScope = "request" | "response";
+
+export type ModifyActionType =
+  | "header_set"
+  | "header_remove"
+  | "query_set"
+  | "query_remove"
+  | "status_set"
+  | "body_replace";
+
+export interface ModifyAction {
+  scope: ModifyScope;
+  type: ModifyActionType;
+  name: string;
+  value: string;
+  status_code: number;
+  match: string;
+  replace: string;
+  is_regex: boolean;
+  replace_all: boolean;
+}
+
+export interface ModifyRule {
+  id: string;
+  name: string;
+  url_pattern: string;
+  enabled: boolean;
+  is_regex: boolean;
+  methods: string[];
+  actions: ModifyAction[];
+}
+
+export interface NoCachingConfig {
+  enabled: boolean;
+  scope: "all" | "patterns";
+  patterns: string[];
+}
+
 export interface RewriteRulesConfig {
   map_local_enabled: boolean;
   map_remote_enabled: boolean;
+  modify_enabled?: boolean;
   map_local_rules: MapLocalRule[];
   map_remote_rules: MapRemoteRule[];
+  modify_rules?: ModifyRule[];
+  no_caching?: NoCachingConfig;
   ephemeral_count?: number;
 }
 

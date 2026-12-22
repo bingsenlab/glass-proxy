@@ -8,3 +8,8 @@ export interface FlowFilterState {
   clientIp: string | null;
   query: string;
 }
+
+export interface FlowScopeFilter {
+  excludePatterns: readonly string[];
+  focusPatterns: readonly string[];
+}

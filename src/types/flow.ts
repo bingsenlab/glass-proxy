@@ -2,6 +2,16 @@ export type FlowProtocol = "http" | "https" | "ws" | "wss" | "sse";
 export type FlowState = "pending" | "paused" | "streaming" | "completed" | "passthrough" | "error";
 export type TlsErrorCategory = "untrusted_ca" | "ssl_pinning" | "protocol_error";
 
+/** Per-flow 5-stage connection & transfer timing breakdown (non-negative integer ms). */
+export interface FlowTimings {
+  connect_ms: number | null;
+  tls_ms: number | null;
+  send_ms: number | null;
+  wait_ms: number | null;
+  receive_ms: number | null;
+  reused: boolean;
+}
+
 /** Lightweight summary stored in Zustand list (< 500 bytes/item, NEVER holds full body). */
 export interface FlowSummary {
   seq_id: number;
@@ -28,6 +38,7 @@ export interface FlowSummary {
   is_res_streamed: boolean;
   event_count: number;
   tags?: string[];
+  timings?: FlowTimings | null;
 }
 
 export interface BodyMeta {
@@ -117,6 +128,9 @@ export interface FlowAttachmentsAnalysis {
   attachments: FlowAttachmentItem[];
 }
 
+export type EventDecodeMode = "auto" | "none" | "gzip" | "zlib" | "raw_deflate" | "brotli";
+export type EventPayloadView = "auto" | "text" | "hex" | "protobuf";
+
 export interface FlowEvent {
   id?: number;
   flow_id: string;
@@ -133,6 +147,7 @@ export interface FlowEvent {
   is_blob?: boolean;
   is_preview?: boolean;
   is_truncated?: boolean;
+  detected_encoding?: "gzip" | "zlib" | null;
   payload_text: string;
 }
 

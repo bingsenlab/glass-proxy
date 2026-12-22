@@ -192,13 +192,20 @@ class DecryptHookStore:
                 "templates": BUILTIN_HOOK_TEMPLATES,
             }
 
-    def replace(self, *, enabled: bool, hooks: list[Any]) -> dict[str, Any]:
+    def _parse_hooks(self, hooks: list[Any]) -> list[DecryptHook]:
         parsed: list[DecryptHook] = []
         for idx, item in enumerate(hooks):
             h = DecryptHook.from_dict(item, strict=True)
             if h is None:
                 raise ValueError(f"Decrypt hook #{idx + 1} is invalid")
             parsed.append(h)
+        return parsed
+
+    def validate_replace(self, *, enabled: bool, hooks: list[Any]) -> None:
+        self._parse_hooks(hooks)
+
+    def replace(self, *, enabled: bool, hooks: list[Any]) -> dict[str, Any]:
+        parsed = self._parse_hooks(hooks)
         with self._lock:
             self._enabled = bool(enabled)
             self._hooks = parsed

@@ -21,9 +21,36 @@ function event(seq: number, kind: FlowEvent["kind"] = "ws"): FlowEvent {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
   useAppStore.setState({ api: null });
   useFlowStore.getState().clearAll();
 });
+
+function stubViewportRect(height = 480, width = 640) {
+  vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(height);
+  vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(width);
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+    this: HTMLElement,
+  ) {
+    const h = this.hasAttribute("data-sse-row") ? 96 : height;
+    return {
+      width,
+      height: h,
+      top: 0,
+      left: 0,
+      bottom: h,
+      right: width,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    } as DOMRect;
+  });
+  if (typeof Range !== "undefined" && !Range.prototype.getClientRects) {
+    Range.prototype.getClientRects = () => ({ length: 0, item: () => null, [Symbol.iterator]: function* () {} }) as unknown as DOMRectList;
+    Range.prototype.getBoundingClientRect = () =>
+      ({ width: 0, height: 0, top: 0, left: 0, bottom: 0, right: 0, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect;
+  }
+}
 
 it.each(["sse", "ws"] as const)("reconciles %s by flow and sequence across reconnect", (kind) => {
   const s = useFlowStore.getState();
@@ -41,6 +68,7 @@ it.each(["sse", "ws"] as const)("reconciles %s by flow and sequence across recon
 });
 
 it("filters WS direction, loads a selected frame and copies only filtered SSE data", async () => {
+  stubViewportRect();
   const api = new EngineApiClient({ controlBaseUrl: "http://localhost", sessionToken: "" });
   vi.spyOn(api, "getEventPayload").mockImplementation(async (id) => ({
     id, seq: id, flow_id: "a", offset: 0, returned_bytes: 8, total_bytes: 8,
@@ -54,11 +82,18 @@ it("filters WS direction, loads a selected frame and copies only filtered SSE da
   const events = [1, 2, 3].map((id) => ({ ...event(id), id }));
   try {
     act(() => root.render(<WsMessagesTab events={events} isStreaming={false} />));
-    act(() => el.querySelectorAll("button")[1].click());
+    const findButtonByText = (rootEl: HTMLElement, text: string): HTMLButtonElement => {
+      const btn = Array.from(rootEl.querySelectorAll("button")).find((b) =>
+        b.textContent?.includes(text),
+      );
+      if (!btn) throw new Error(`Button containing "${text}" not found`);
+      return btn;
+    };
+    act(() => findButtonByText(el, "Sent").click());
     expect(el.textContent).not.toContain("preview 2");
-    act(() => el.querySelector<HTMLElement>("div.cursor-pointer")!.click());
-    await act(async () => el.querySelectorAll("button")[3].click());
-    expect(el.querySelector("pre")!.textContent).toBe("full 1");
+    act(() => el.querySelector<HTMLElement>('[data-ws-row="1"]')!.click());
+    await act(async () => findButtonByText(el, "Load Full").click());
+    expect(el.querySelector(".cm-content")!.textContent).toBe("full 1");
     const sse = events.map((e) => ({ ...e, kind: "sse" as const }));
     act(() => root.render(<SseStreamTab events={sse} isStreaming={false} />));
     act(() => {
@@ -67,7 +102,7 @@ it("filters WS direction, loads a selected frame and copies only filtered SSE da
       input.dispatchEvent(new Event("input", { bubbles: true }));
     });
     expect(el.querySelectorAll("pre")).toHaveLength(1);
-    await act(async () => el.querySelectorAll("button")[1].click());
+    await act(async () => findButtonByText(el, "Copy All Data").click());
     expect(writeText).toHaveBeenCalledWith("full 2");
   } finally {
     act(() => root.unmount());
@@ -75,6 +110,7 @@ it("filters WS direction, loads a selected frame and copies only filtered SSE da
 });
 
 it("resumes from the REST cursor on reconnect and resets the inspector on selection", async () => {
+  stubViewportRect();
   const api = new EngineApiClient({ controlBaseUrl: "http://localhost", sessionToken: "" });
   vi.spyOn(api, "getFlowDetail").mockImplementation(async (id) => ({
     ...makeDetail(1, id), protocol: "sse", event_count: 3,

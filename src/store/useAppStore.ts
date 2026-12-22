@@ -56,6 +56,7 @@ import type {
   McpHttpStatus,
   McpSecurityEvent,
   NetworkProfileConfig,
+  NoCachingConfig,
   PausedBreakpointSummary,
   ProtoMappingRule,
   ProtoSchemasConfig,
@@ -157,6 +158,7 @@ interface AppStoreState {
   clearEphemeralSslRules: () => Promise<void>;
   toggleSslDomain: (host: string, enable: boolean, wildcard?: boolean, port?: number) => Promise<void>;
   updateRewriteRules: (config: RewriteRulesConfig) => Promise<boolean>;
+  updateNoCaching: (config: Partial<NoCachingConfig> & { enabled: boolean }) => Promise<boolean>;
   deleteEphemeralRewriteRule: (ruleId: string) => Promise<void>;
   clearEphemeralRewriteRules: () => Promise<void>;
   updateBreakpoints: (config: { enabled: boolean; rules: BreakpointsConfig["rules"] }) => Promise<boolean>;
@@ -189,6 +191,7 @@ interface AppStoreState {
     sessionId?: string | null;
     flowIds?: string[];
     sanitize?: boolean;
+    truncatedFromTotal?: number;
   }) => Promise<boolean>;
   importHarFile: (file: File) => Promise<boolean>;
   pruneStorage: () => Promise<void>;
@@ -236,6 +239,7 @@ let mcpLanReadSeq = 0;
 let mcpLanMutationSeq = 0;
 let mcpLanMutationsInFlight = 0;
 let wireguardStateSeq = 0;
+let rewriteRulesSeq = 0;
 let adbRefreshSeq = 0;
 function mergeAdbDeviceList(
   existing: AdbDeviceList | null,
@@ -338,15 +342,39 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         // A row missing from the loaded window may already be counted. Reconcile
         // once traffic settles, without keeping an unbounded membership index.
         if (!current.recount || current.pending || current.timer !== undefined) return;
-        const { filter } = useFlowStore.getState();
+        const { filter, scopeFilter } = useFlowStore.getState();
         if (hasFreeTextQuery(filter.query)) return;
         const { host, clientIp, protocol, statusGroup, query } = filter;
-        const filtered = host || clientIp || protocol !== "all" || statusGroup !== "all" || query;
+        const hasScope =
+          scopeFilter.excludePatterns.length > 0 || scopeFilter.focusPatterns.length > 0;
+        const filtered =
+          host || clientIp || protocol !== "all" || statusGroup !== "all" || query || hasScope;
         const totalMatched = filtered
-          ? (await api.listFlows({ host, clientIp, protocol, statusGroup, q: query, limit: 1 })).total_matched
+          ? (
+              await api.listFlows({
+                host,
+                clientIp,
+                protocol,
+                statusGroup,
+                q: query,
+                ...(scopeFilter.excludePatterns.length > 0
+                  ? { exclude: scopeFilter.excludePatterns }
+                  : {}),
+                ...(scopeFilter.focusPatterns.length > 0
+                  ? { focus: scopeFilter.focusPatterns }
+                  : {}),
+                limit: 1,
+              })
+            ).total_matched
           : facets.total;
         const latest = useFlowStore.getState();
-        if (valid() && latest.filter === filter && !current.pending && current.timer === undefined) {
+        if (
+          valid() &&
+          latest.filter === filter &&
+          latest.scopeFilter === scopeFilter &&
+          !current.pending &&
+          current.timer === undefined
+        ) {
           current.recount = false;
           if (totalMatched >= latest.items.length) useFlowStore.setState({ totalMatched });
         }
@@ -380,6 +408,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     const layout = useLayoutStore.getState();
     layout.setDiffBaseFlowId(null);
     layout.setActivePausedFlowId(null);
+    layout.setSelectedTreeNodeKey(null);
   };
 
   const applySessionCleared = (targetApi: EngineApiClient, newSessionId: string) => {
@@ -455,6 +484,9 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           resetSessionLocalState();
         }
         ++wireguardStateSeq;
+        if (rewriteRules) {
+          ++rewriteRulesSeq;
+        }
         set((prev) => ({
           wsConnected: true,
           recording,
@@ -532,6 +564,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       },
       onRewriteRulesChanged: (rewriteRules) => {
         if (activeWsClient !== ws) return;
+        ++rewriteRulesSeq;
         set({ rewriteRules });
       },
       onBreakpointsChanged: (breakpoints) => {
@@ -628,6 +661,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     ws.connect();
 
     // useSearchQuerySync owns the initial list and sidebar, including reattachment.
+    const initialRewriteSeq = ++rewriteRulesSeq;
     const [
       sslRules,
       rewriteRules,
@@ -650,9 +684,9 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       api.getAgentActivity(100).catch(() => ({ items: [] as AgentActivityEntry[] })),
     ]);
     if (get().api !== api) return;
-    set({
+    set((prev) => ({
       sslRules,
-      rewriteRules,
+      rewriteRules: initialRewriteSeq === rewriteRulesSeq ? rewriteRules : prev.rewriteRules,
       breakpoints: {
         enabled: breakpointsResp.enabled,
         rules: breakpointsResp.rules,
@@ -666,7 +700,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       sessions: sessionsResp.sessions,
       storageStats: sessionsResp.storage,
       agentActivity: activityResp.items,
-    });
+    }));
   };
 
   return {
@@ -1530,15 +1564,54 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     updateRewriteRules: async (config) => {
       const { api } = get();
       if (!api) return false;
+      const reqSeq = ++rewriteRulesSeq;
       try {
         const updated = await api.updateRewriteRules(config);
-        set({ rewriteRules: updated });
-        const localCnt = updated.map_local_rules.filter((r) => r.enabled).length;
-        const remoteCnt = updated.map_remote_rules.filter((r) => r.enabled).length;
+        if (get().api === api && reqSeq === rewriteRulesSeq) {
+          set({ rewriteRules: updated });
+        }
+        const localCnt = updated.map_local_rules.filter(
+          (r) => r.enabled && (Boolean(r.ephemeral) || updated.map_local_enabled),
+        ).length;
+        const remoteCnt = updated.map_remote_rules.filter(
+          (r) => r.enabled && (Boolean(r.ephemeral) || updated.map_remote_enabled),
+        ).length;
+        const modifyCnt =
+          (updated.modify_enabled ?? true)
+            ? (updated.modify_rules ?? []).filter((r) => r.enabled).length
+            : 0;
         get().showToast(
           "success",
-          tr("toast.rewriteSaved", { local: localCnt, remote: remoteCnt }),
+          tr("toast.rewriteSaved", { local: localCnt, remote: remoteCnt, modify: modifyCnt }),
         );
+        return true;
+      } catch (err) {
+        get().showToast("error", extractErrorMessage(err));
+        return false;
+      }
+    },
+
+    updateNoCaching: async (config) => {
+      const { api, rewriteRules } = get();
+      if (!api) return false;
+      const wasEnabled = Boolean(rewriteRules?.no_caching?.enabled);
+      const reqSeq = ++rewriteRulesSeq;
+      try {
+        const updated = await api.updateNoCaching(config);
+        if (get().api === api && reqSeq === rewriteRulesSeq) {
+          set({ rewriteRules: updated });
+        }
+        const nc = updated.no_caching;
+        if (nc?.enabled) {
+          get().showToast(
+            "success",
+            nc.scope === "patterns"
+              ? tr("toast.noCachingEnabledPatterns", { count: nc.patterns.length })
+              : tr("toast.noCachingEnabledAll"),
+          );
+        } else if (wasEnabled) {
+          get().showToast("info", tr("toast.noCachingDisabled"));
+        }
         return true;
       } catch (err) {
         get().showToast("error", extractErrorMessage(err));
@@ -1549,9 +1622,12 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     deleteEphemeralRewriteRule: async (ruleId) => {
       const { api } = get();
       if (!api) return;
+      const reqSeq = ++rewriteRulesSeq;
       try {
         const res = await api.deleteEphemeralRewriteRule(ruleId);
-        set({ rewriteRules: res.rewrite_rules });
+        if (get().api === api && reqSeq === rewriteRulesSeq) {
+          set({ rewriteRules: res.rewrite_rules });
+        }
       } catch (err) {
         get().showToast("error", extractErrorMessage(err));
       }
@@ -1560,9 +1636,12 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     clearEphemeralRewriteRules: async () => {
       const { api } = get();
       if (!api) return;
+      const reqSeq = ++rewriteRulesSeq;
       try {
         const res = await api.clearEphemeralRewriteRules();
-        set({ rewriteRules: res.rewrite_rules });
+        if (get().api === api && reqSeq === rewriteRulesSeq) {
+          set({ rewriteRules: res.rewrite_rules });
+        }
         get().showToast("success", tr("toast.ephemeralMocksCleared", { count: res.cleared }));
       } catch (err) {
         get().showToast("error", extractErrorMessage(err));
@@ -1929,6 +2008,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       clearDetailCache();
       useFlowStore.getState().setViewingSessionId(target);
       useLayoutStore.getState().setDiffBaseFlowId(null);
+      useLayoutStore.getState().setSelectedTreeNodeKey(null);
     },
 
     exportHar: async (opts) => {
@@ -1936,7 +2016,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       if (!api || !connection) return false;
       const targetSessionId =
         opts?.sessionId ?? useFlowStore.getState().viewingSessionId ?? connection.sessionId;
-      const filter = useFlowStore.getState().filter;
+      const { filter, scopeFilter } = useFlowStore.getState();
       try {
         const res = await api.exportHar(targetSessionId, {
           flowIds: opts?.flowIds,
@@ -1948,6 +2028,12 @@ export const useAppStore = create<AppStoreState>((set, get) => {
                 clientIp: filter.clientIp,
                 protocol: filter.protocol,
                 statusGroup: filter.statusGroup,
+                ...(scopeFilter.excludePatterns.length > 0
+                  ? { exclude: scopeFilter.excludePatterns }
+                  : {}),
+                ...(scopeFilter.focusPatterns.length > 0
+                  ? { focus: scopeFilter.focusPatterns }
+                  : {}),
               }),
           sanitize: opts?.sanitize,
         });
@@ -1960,7 +2046,17 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         link.click();
         link.remove();
         window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-        get().showToast("success", tr("toast.exportHarSuccess", { count: res.entriesCount }));
+        if (opts?.truncatedFromTotal && opts.truncatedFromTotal > res.entriesCount) {
+          get().showToast(
+            "warn",
+            tr("toast.exportHarTruncated", {
+              count: res.entriesCount,
+              total: opts.truncatedFromTotal,
+            }),
+          );
+        } else {
+          get().showToast("success", tr("toast.exportHarSuccess", { count: res.entriesCount }));
+        }
         return true;
       } catch (err) {
         get().showToast("error", extractErrorMessage(err));
@@ -2261,15 +2357,17 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     clearAllEphemeralRules: async () => {
       const { api } = get();
       if (!api) return;
+      const rwSeq = ++rewriteRulesSeq;
       try {
         const [rwRes, sslRes] = await Promise.all([
           api.clearEphemeralRewriteRules(),
           api.clearEphemeralSslRules(),
         ]);
-        set({
-          rewriteRules: rwRes.rewrite_rules,
+        if (get().api !== api) return;
+        set((prev) => ({
+          rewriteRules: rwSeq === rewriteRulesSeq ? rwRes.rewrite_rules : prev.rewriteRules,
           sslRules: sslRes.ssl_rules,
-        });
+        }));
         const total = rwRes.cleared + sslRes.cleared;
         get().showToast("success", tr("toast.clearedEphemeralAll", { count: total }));
       } catch (err) {

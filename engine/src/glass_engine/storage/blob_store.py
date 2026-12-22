@@ -146,6 +146,11 @@ class BlobStore:
             fts_text=fts_text,
         )
 
+    def exists(self, blob_rel_path: str | None) -> bool:
+        if not blob_rel_path:
+            return False
+        return self._resolve_safe(blob_rel_path).exists()
+
     def read_slice(
         self,
         inline_body: bytes | None,

@@ -11,6 +11,7 @@ import {
   isLoopbackClientIp,
 } from "@/utils/format";
 import { isHostDecrypted, wildcardForHost } from "@/utils/sslRules";
+import { TimingBreakdown } from "./TimingBreakdown";
 
 interface OverviewTabProps {
   detail: FlowDetail;
@@ -175,6 +176,15 @@ export function OverviewTab({ detail }: OverviewTabProps) {
             </div>
           )}
         </div>
+      )}
+
+      {!isPassthrough && (
+        <TimingBreakdown
+          timings={detail.timings}
+          durationMs={detail.duration_ms}
+          decodedResBytes={detail.response_body_meta?.decoded_size_bytes}
+          state={detail.state}
+        />
       )}
 
       <div className="overflow-hidden rounded-[10px] border border-border bg-surface">

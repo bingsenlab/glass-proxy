@@ -953,6 +953,8 @@ class EngineRunner:
         client_ip: str | None = None,
         protocol: str | None = None,
         status_group: str | None = None,
+        exclude_patterns: list[str] | None = None,
+        focus_patterns: list[str] | None = None,
         sanitize: bool = False,
         reveal_headers: set[str] | None = None,
     ) -> tuple[dict[str, Any], int]:
@@ -972,6 +974,8 @@ class EngineRunner:
             client_ip=client_ip,
             protocol=protocol,
             status_group=status_group,
+            exclude_patterns=exclude_patterns,
+            focus_patterns=focus_patterns,
             sanitize=sanitize,
             reveal_headers=reveal_headers,
         )

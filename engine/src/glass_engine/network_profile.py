@@ -152,35 +152,85 @@ class NetworkProfileStore:
         except Exception:  # noqa: BLE001
             pass
 
-    def _apply_dict_locked(self, data: dict[str, Any]) -> None:
-        preset = str(data.get("preset") or "normal").strip().lower()
-        self._throttle_enabled = bool(data.get("throttle_enabled", False))
-        if preset in THROTTLE_PRESETS and preset != "custom":
-            p = THROTTLE_PRESETS[preset]
-            self._preset = preset
-            self._latency_ms = int(p["latency_ms"])
-            self._jitter_ms = int(p["jitter_ms"])
-            self._down_kbps = int(p["down_kbps"])
-            self._up_kbps = int(p["up_kbps"])
-            self._packet_loss_pct = float(p["packet_loss_pct"])
-            self._offline = bool(p["offline"])
+    def _parse_dict(self, data: dict[str, Any], *, current_chaos: list[ChaosRule] | None = None) -> dict[str, Any]:
+        if not isinstance(data, dict):
+            raise ValueError("network_profile must be a JSON object.")
+        preset_raw = str(data.get("preset") or "normal").strip().lower()
+        throttle_enabled = bool(data.get("throttle_enabled", False))
+        if preset_raw in THROTTLE_PRESETS and preset_raw != "custom":
+            p = THROTTLE_PRESETS[preset_raw]
+            preset = preset_raw
+            latency_ms = int(p["latency_ms"])
+            jitter_ms = int(p["jitter_ms"])
+            down_kbps = int(p["down_kbps"])
+            up_kbps = int(p["up_kbps"])
+            packet_loss_pct = float(p["packet_loss_pct"])
+            offline = bool(p["offline"])
         else:
-            self._preset = "custom"
-            self._latency_ms = max(0, min(int(data.get("latency_ms", 0)), 30000))
-            self._jitter_ms = max(0, min(int(data.get("jitter_ms", 0)), 10000))
-            self._down_kbps = max(0, min(int(data.get("down_kbps", 0)), 1_000_000))
-            self._up_kbps = max(0, min(int(data.get("up_kbps", 0)), 1_000_000))
-            self._packet_loss_pct = max(0.0, min(float(data.get("packet_loss_pct", 0.0)), 100.0))
-            self._offline = bool(data.get("offline", False))
+            preset = "custom"
+            latency_ms = max(0, min(int(data.get("latency_ms", 0)), 30000))
+            jitter_ms = max(0, min(int(data.get("jitter_ms", 0)), 10000))
+            down_kbps = max(0, min(int(data.get("down_kbps", 0)), 1_000_000))
+            up_kbps = max(0, min(int(data.get("up_kbps", 0)), 1_000_000))
+            packet_loss_pct = max(0.0, min(float(data.get("packet_loss_pct", 0.0)), 100.0))
+            offline = bool(data.get("offline", False))
 
-        self._chaos_enabled = bool(data.get("chaos_enabled", False))
+        chaos_enabled = bool(data.get("chaos_enabled", False))
         raw_rules = data.get("chaos_rules")
-        if isinstance(raw_rules, list):
-            parsed: list[ChaosRule] = []
-            for item in raw_rules:
-                if isinstance(item, dict):
-                    parsed.append(ChaosRule.from_dict(item))
-            self._chaos_rules = parsed
+        if raw_rules is None:
+            parsed_rules = list(current_chaos) if current_chaos is not None else []
+        elif isinstance(raw_rules, list):
+            parsed_rules = []
+            for idx, item in enumerate(raw_rules):
+                if not isinstance(item, dict):
+                    raise ValueError(f"Chaos rule #{idx + 1} must be a JSON object.")
+                parsed_rules.append(ChaosRule.from_dict(item))
+        else:
+            raise ValueError("network_profile.chaos_rules must be an array.")
+
+        return {
+            "throttle_enabled": throttle_enabled,
+            "preset": preset,
+            "latency_ms": latency_ms,
+            "jitter_ms": jitter_ms,
+            "down_kbps": down_kbps,
+            "up_kbps": up_kbps,
+            "packet_loss_pct": packet_loss_pct,
+            "offline": offline,
+            "chaos_enabled": chaos_enabled,
+            "chaos_rules": parsed_rules,
+        }
+
+    def _validate_utf8_parsed(self, parsed: dict[str, Any]) -> None:
+        serializable = {
+            **parsed,
+            "chaos_rules": [r.to_dict() for r in parsed["chaos_rules"]],
+        }
+        try:
+            json.dumps(serializable, ensure_ascii=False).encode("utf-8", errors="strict")
+        except (TypeError, ValueError, UnicodeEncodeError) as exc:
+            raise ValueError(f"network_profile contains invalid UTF-8 characters: {exc}") from exc
+
+    def validate_replace(self, data: dict[str, Any]) -> None:
+        with self._lock:
+            parsed = self._parse_dict(data, current_chaos=self._chaos_rules)
+            self._validate_utf8_parsed(parsed)
+
+    def _apply_dict_locked(self, data: dict[str, Any]) -> None:
+        # Parse & validate ALL fields, chaos_rules, and UTF-8 persistence encodability upfront
+        # before mutating any attribute so an invalid payload can never leave offline half-applied.
+        parsed = self._parse_dict(data, current_chaos=self._chaos_rules)
+        self._validate_utf8_parsed(parsed)
+        self._throttle_enabled = parsed["throttle_enabled"]
+        self._preset = parsed["preset"]
+        self._latency_ms = parsed["latency_ms"]
+        self._jitter_ms = parsed["jitter_ms"]
+        self._down_kbps = parsed["down_kbps"]
+        self._up_kbps = parsed["up_kbps"]
+        self._packet_loss_pct = parsed["packet_loss_pct"]
+        self._offline = parsed["offline"]
+        self._chaos_enabled = parsed["chaos_enabled"]
+        self._chaos_rules = parsed["chaos_rules"]
 
     def _save_locked(self) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)

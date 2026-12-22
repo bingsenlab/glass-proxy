@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-22
+
+### Added
+- **5-Stage Request Timings & Summary / Waterfall Panel**: Captures per-request `DNS + TCP`, `TLS`, `Send`, `TTFB`, and `Download` timings plus connection reuse detection (`Reused`) and response throughput in `Overview`, with backward-compatible SQLite storage and HAR 1.2 timings round-trip. Added an aggregated **Summary & Chart** panel showing status distribution, transfer totals, latency percentiles (Span / Avg / P50 / P95 / Slowest), content-type breakdown, and a virtualized interactive waterfall chart for either the current filtered list or any selected Structure tree node.
+- **Structure Tree View, Focus & Exclude Scopes, and Negated Search**: Switch the flow workspace between **Sequence** and **Structure** (`scheme://host[:port]` → path hierarchy, separating `ws`/`wss` from `http`/`https`) with virtualized rendering, keyboard navigation, and node context menus (Focus, Exclude, SSL decrypt/bypass, Rewrite / Map Local / Map Remote / Breakpoint prefill, and node HAR export). Added persistent view-level **Focus** (pinning focused hosts and collapsing others into `Other Hosts`) and **Exclude** (soft-hiding noise without deleting SQLite records or affecting CLI/MCP), plus symmetric `path:`, `-host:`, and `-path:` search filters.
+- **WebSocket & SSE Inspector Upgrades**: Automatically detects and decompresses GZIP and Zlib binary WebSocket frames with bounded safety caps for readable list previews and keyword search while preserving lossless raw bytes in storage. Upgraded WebSocket frame details to `CodeEditorView` with `Auto / JSON / Text / Hex / Protobuf` views and `Auto / Raw / GZIP / Zlib / Raw Deflate / Brotli` decode selectors, and virtualized both WebSocket and SSE message lists with auto-follow controls.
+- **Fine-Grained Rewrite Rules & One-Click No Caching**: Added a **Rewrite** tab in Rules for in-place `request`/`response` header set/remove, query param set/remove, status code override, and bounded text/regex body replacement (included in Rule Bundle import/export and context-menu prefill). Added a one-click **No Caching** toggle (global or pattern-scoped) in Debug Tools to strip cache validators and prevent `304` responses.
+
 ## [0.4.2] - 2026-12-18
 
 ### Added

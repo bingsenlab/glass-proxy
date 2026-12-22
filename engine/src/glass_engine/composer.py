@@ -207,6 +207,7 @@ def _record_to_summary(rec: dict[str, Any]) -> dict[str, Any]:
         "is_res_streamed": rec["is_res_streamed"],
         "event_count": rec["event_count"],
         "tags": rec.get("tags", []),
+        "timings": rec.get("timings"),
     }
 
 
@@ -315,6 +316,7 @@ async def execute_composed_request(
         "event_count": 0,
         "app_name": "Composer",
         "tags": flow_tags,
+        "timings": None,
     }
     writer.enqueue_upsert_flow(pending_rec)
     ws_hub.publish_flow_upsert(_record_to_summary(pending_rec))

@@ -1,8 +1,52 @@
 import { create } from "zustand";
 import { shallow } from "zustand/vanilla/shallow";
-import type { FlowFilterState, ProtocolFilter, StatusGroupFilter } from "@/types/filter";
+import { type FlowViewMode, usePreferencesStore } from "@/store/usePreferencesStore";
+import type {
+  FlowFilterState,
+  FlowScopeFilter,
+  ProtocolFilter,
+  StatusGroupFilter,
+} from "@/types/filter";
 import type { FlowEvent, FlowFacets, FlowSummary } from "@/types/flow";
 import { hasFreeTextQuery, matchesStructuredFilter } from "@/utils/format";
+
+const EMPTY_PATTERNS: readonly string[] = Object.freeze([]);
+
+export function getEffectiveScopeFilter(prefs: {
+  flowViewMode: FlowViewMode;
+  focusEnabled: boolean;
+  focusPatterns: readonly string[];
+  excludeEnabled: boolean;
+  excludePatterns: readonly string[];
+  sequenceFocusOnly: boolean;
+}): FlowScopeFilter {
+  const excludePatterns =
+    prefs.excludeEnabled && prefs.excludePatterns.length > 0 ? prefs.excludePatterns : EMPTY_PATTERNS;
+  const focusPatterns =
+    prefs.flowViewMode === "sequence" &&
+    prefs.focusEnabled &&
+    prefs.sequenceFocusOnly &&
+    prefs.focusPatterns.length > 0
+      ? prefs.focusPatterns
+      : EMPTY_PATTERNS;
+  return { excludePatterns, focusPatterns };
+}
+
+function stringArraysEqual(a: readonly string[], b: readonly string[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function scopeFiltersEqual(a: FlowScopeFilter, b: FlowScopeFilter): boolean {
+  return (
+    stringArraysEqual(a.excludePatterns, b.excludePatterns) &&
+    stringArraysEqual(a.focusPatterns, b.focusPatterns)
+  );
+}
 
 const EMPTY_FACETS: FlowFacets = {
   total: 0,
@@ -54,6 +98,8 @@ interface FlowStoreState {
   viewingSessionId: string | null;
   filter: FlowFilterState;
   appliedFilter: FlowFilterState;
+  scopeFilter: FlowScopeFilter;
+  appliedScopeFilter: FlowScopeFilter;
   autoScroll: boolean;
   queryStatus: "idle" | "loading" | "error";
 
@@ -79,6 +125,7 @@ interface FlowStoreState {
   setClientIpFilter: (clientIp: string | null) => void;
   setQuery: (query: string) => void;
   resetFilters: () => void;
+  syncScopeFilter: (nextScope: FlowScopeFilter) => void;
   setAutoScroll: (enabled: boolean) => void;
 }
 
@@ -102,6 +149,8 @@ function isFinished(row: FlowSummary) {
   return row.state === "completed" || row.state === "error" || row.state === "passthrough";
 }
 
+const INITIAL_SCOPE_FILTER: FlowScopeFilter = getEffectiveScopeFilter(usePreferencesStore.getState());
+
 export const useFlowStore = create<FlowStoreState>((set) => ({
   items: [],
   totalMatched: 0,
@@ -111,6 +160,8 @@ export const useFlowStore = create<FlowStoreState>((set) => ({
   viewingSessionId: null,
   appliedFilter: DEFAULT_FILTER,
   filter: DEFAULT_FILTER,
+  scopeFilter: INITIAL_SCOPE_FILTER,
+  appliedScopeFilter: INITIAL_SCOPE_FILTER,
   autoScroll: true,
   queryStatus: "idle",
   liveEventsFlowId: null,
@@ -119,7 +170,13 @@ export const useFlowStore = create<FlowStoreState>((set) => ({
   setServerResults: (items, totalMatched) => {
     // Server returns newest-first (seq_id DESC); display chronological order (seq_id ASC)
     const chronological = [...items].reverse();
-    set((s) => ({ items: chronological, totalMatched, appliedFilter: s.filter, queryStatus: "idle" }));
+    set((s) => ({
+      items: chronological,
+      totalMatched,
+      appliedFilter: s.filter,
+      appliedScopeFilter: s.scopeFilter,
+      queryStatus: "idle",
+    }));
   },
 
   mergeServerResults: (items, totalMatched, base, coveredFrom) =>
@@ -144,6 +201,7 @@ export const useFlowStore = create<FlowStoreState>((set) => ({
         items: merged,
         totalMatched: Math.max(totalMatched, merged.length),
         appliedFilter: state.filter,
+        appliedScopeFilter: state.scopeFilter,
         queryStatus: "idle",
       };
     }),
@@ -154,6 +212,7 @@ export const useFlowStore = create<FlowStoreState>((set) => ({
     set((state) => ({
       viewRevision: state.viewRevision + 1,
       appliedFilter: state.filter,
+      appliedScopeFilter: state.scopeFilter,
       queryStatus: "idle",
       viewingSessionId: sessionId,
       items: [],
@@ -190,7 +249,7 @@ export const useFlowStore = create<FlowStoreState>((set) => ({
           pending.delete(current.id);
           if (update !== current) {
             nextItems ??= previous.slice();
-            if (ftsActive || matchesStructuredFilter(update, state.filter)) {
+            if (ftsActive || matchesStructuredFilter(update, state.filter, state.scopeFilter)) {
               nextItems[i - removed] = update;
               if (update.seq_id !== current.seq_id) needsSort = true;
             } else {
@@ -212,7 +271,7 @@ export const useFlowStore = create<FlowStoreState>((set) => ({
           // An unseen ID can be in a gap between previously backfilled rows.
           // Even a nonmatch may have just left a structured filter.
           if (incomplete && (newest === undefined || summary.seq_id <= newest)) recount = true;
-          if (!matchesStructuredFilter(summary, state.filter)) continue;
+          if (!matchesStructuredFilter(summary, state.filter, state.scopeFilter)) continue;
           nextItems ??= previous.slice();
           const last = nextItems[nextItems.length - 1];
           if (last && summary.seq_id < last.seq_id) needsSort = true;
@@ -280,6 +339,7 @@ export const useFlowStore = create<FlowStoreState>((set) => ({
     set((state) => ({
       viewRevision: state.viewRevision + 1,
       appliedFilter: state.filter,
+      appliedScopeFilter: state.scopeFilter,
       queryStatus: "idle",
       items: [],
       totalMatched: 0,
@@ -302,6 +362,21 @@ export const useFlowStore = create<FlowStoreState>((set) => ({
   setClientIpFilter: (clientIp) => set(changeFilter({ clientIp })),
   setQuery: (query) => set(changeFilter({ query })),
   resetFilters: () => set(changeFilter(DEFAULT_FILTER)),
+  syncScopeFilter: (nextScope) =>
+    set((state) => {
+      if (scopeFiltersEqual(state.scopeFilter, nextScope)) return state;
+      return {
+        scopeFilter: nextScope,
+        appliedScopeFilter: nextScope,
+        items: [],
+        totalMatched: 0,
+        queryStatus: "loading" as const,
+      };
+    }),
 
   setAutoScroll: (enabled) => set({ autoScroll: enabled }),
 }));
+
+usePreferencesStore.subscribe((next) => {
+  useFlowStore.getState().syncScopeFilter(getEffectiveScopeFilter(next));
+});

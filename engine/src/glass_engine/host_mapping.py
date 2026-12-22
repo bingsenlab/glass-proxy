@@ -177,8 +177,19 @@ class HostMappingStore:
                 "rules": [r.to_dict() for r in self._rules],
             }
 
+    def _parse_rules(self, rules: list[Any]) -> list[HostMappingRule]:
+        parsed: list[HostMappingRule] = []
+        for idx, item in enumerate(rules):
+            if not isinstance(item, dict):
+                raise ValueError(f"Host mapping rule #{idx + 1} must be a JSON object")
+            parsed.append(HostMappingRule.from_dict(item))
+        return parsed
+
+    def validate_replace(self, *, enabled: bool, rules: list[Any]) -> None:
+        self._parse_rules(rules)
+
     def replace(self, *, enabled: bool, rules: list[dict[str, Any]]) -> dict[str, Any]:
-        parsed = [HostMappingRule.from_dict(r) for r in rules if isinstance(r, dict)]
+        parsed = self._parse_rules(rules)
         with self._lock:
             self._enabled = bool(enabled)
             self._rules = parsed

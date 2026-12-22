@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import re
 import shlex
 import sqlite3
@@ -12,18 +13,40 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
-from ..config import BLOB_THRESHOLD_DEFAULT
+from ..config import BLOB_THRESHOLD_DEFAULT, PREVIEW_CHAR_LIMIT
+from ..protobuf_codec import ProtobufWireError, decode_blind_message
 from ..redaction import is_binary_for_redaction, redact_body_text, redact_header_value, redact_url
+from ..ws_decode import (
+    DEFAULT_MAX_DECOMPRESSED_BYTES,
+    MAX_RAW_EVENT_DECODE_BYTES,
+    DecompressionLimitError,
+    WsDecodeError,
+    decompress_bytes,
+    detect_magic_encoding,
+    is_readable_utf8_text,
+)
 from .blob_store import BlobStore
 from .schema import apply_pragmas
 
-_TOKEN_PREFIX_RE = re.compile(r"^(host|method|status|proto|protocol|client):(.+)$", re.IGNORECASE)
+_TOKEN_PREFIX_RE = re.compile(r"^(-?host|-?path|method|status|proto|protocol|client):(.*)$", re.IGNORECASE)
 _FTS_WORD_RE = re.compile(r"[A-Za-z0-9_\u4e00-\u9fff]+")
+_SCHEME_PREFIX_RE = re.compile(r"^(?:https?|wss?)://", re.IGNORECASE)
+MAX_SCOPE_PATTERNS = 100
+MAX_SCOPE_PATTERN_LENGTH = 256
+MAX_HEX_VIEW_BYTES = 64 * 1024  # 64 KiB cap for hexdump rendering (~320 KiB text)
+_PATHNAME_LOWER_SQL = (
+    "(CASE WHEN INSTR(f.path, '?') > 0 "
+    "THEN LOWER(SUBSTR(f.path, 1, INSTR(f.path, '?') - 1)) "
+    "ELSE LOWER(f.path) END)"
+)
 
 
 @dataclass(slots=True)
 class ParsedFilter:
     hosts: list[str]
+    exclude_hosts: list[str]
+    paths: list[str]
+    exclude_paths: list[str]
     methods: list[str]
     status_filters: list[str]
     protocols: list[str]
@@ -31,8 +54,123 @@ class ParsedFilter:
     free_terms: list[str]
 
 
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _glob_to_like(pattern: str) -> str:
+    return _escape_like(pattern).replace("*", "%")
+
+
+def normalize_scope_pattern(raw: str) -> str:
+    """Normalize a Focus/Exclude rule into canonical lowercase host[:port][/path] or /path form."""
+    text = raw.strip()
+    if not text:
+        return ""
+    text = _SCHEME_PREFIX_RE.sub("", text)
+    text = text.split("#", 1)[0].split("?", 1)[0].strip()
+    if not text:
+        return ""
+    while text.endswith("/*"):
+        text = text[:-2]
+    while len(text) > 1 and text.endswith("/"):
+        text = text[:-1]
+    text = text.strip().lower()
+    if not text or text == "/":
+        return ""
+    return text
+
+
+def parse_scope_pattern(raw: str) -> tuple[str | None, int | None, str | None] | None:
+    """Parse a Focus/Exclude rule into (host_pattern, port, path_prefix)."""
+    norm = normalize_scope_pattern(raw)
+    if not norm:
+        return None
+    if norm.startswith("/"):
+        return (None, None, norm)
+    if "/" in norm:
+        authority, rest = norm.split("/", 1)
+        path_prefix: str | None = "/" + rest if rest else None
+    else:
+        authority, path_prefix = norm, None
+
+    host_pat: str
+    port: int | None = None
+    if authority.startswith("["):
+        if "]:" in authority:
+            h_part, p_part = authority[1:].rsplit("]:", 1)
+            if h_part and p_part.isdigit() and 1 <= int(p_part) <= 65535:
+                host_pat, port = h_part, int(p_part)
+            else:
+                host_pat = authority
+        elif authority.endswith("]"):
+            host_pat = authority[1:-1]
+        else:
+            host_pat = authority
+    elif authority.count(":") == 1:
+        h_part, p_part = authority.rsplit(":", 1)
+        if h_part and p_part.isdigit() and 1 <= int(p_part) <= 65535:
+            host_pat, port = h_part, int(p_part)
+        else:
+            host_pat = authority
+    else:
+        host_pat = authority
+
+    if not host_pat:
+        return None
+    return (host_pat, port, path_prefix)
+
+
+def _build_scope_pattern_sql(raw: str) -> tuple[str, list[Any]] | None:
+    parsed = parse_scope_pattern(raw)
+    if parsed is None:
+        return None
+    host_pat, port, path_prefix = parsed
+    clauses: list[str] = []
+    params: list[Any] = []
+
+    if host_pat is not None and host_pat != "*":
+        if host_pat.startswith("*.") and "*" not in host_pat[2:]:
+            suffix = host_pat[2:]
+            clauses.append("(LOWER(f.host) = ? OR LOWER(f.host) LIKE ? ESCAPE '\\')")
+            params.extend([suffix, f"%.{_escape_like(suffix)}"])
+        elif "*" in host_pat:
+            clauses.append("LOWER(f.host) LIKE ? ESCAPE '\\'")
+            params.append(_glob_to_like(host_pat))
+        else:
+            clauses.append("LOWER(f.host) = ?")
+            params.append(host_pat)
+
+    if port is not None:
+        clauses.append("f.port = ?")
+        params.append(port)
+
+    if path_prefix is not None:
+        if "*" in path_prefix:
+            clauses.append(f"{_PATHNAME_LOWER_SQL} LIKE ? ESCAPE '\\'")
+            params.append(_glob_to_like(path_prefix))
+        else:
+            esc = _escape_like(path_prefix)
+            clauses.append("(LOWER(f.path) = ? OR LOWER(f.path) LIKE ? ESCAPE '\\' OR LOWER(f.path) LIKE ? ESCAPE '\\')")
+            params.extend([path_prefix, f"{esc}/%", f"{esc}?%"])
+
+    if not clauses:
+        return ("1 = 1", [])
+    return ("(" + " AND ".join(clauses) + ")", params)
+
+
 def parse_search_query(q: str | None) -> ParsedFilter:
-    parsed = ParsedFilter(hosts=[], methods=[], status_filters=[], protocols=[], clients=[], free_terms=[])
+    parsed = ParsedFilter(
+        hosts=[],
+        exclude_hosts=[],
+        paths=[],
+        exclude_paths=[],
+        methods=[],
+        status_filters=[],
+        protocols=[],
+        clients=[],
+        free_terms=[],
+    )
     if not q or not q.strip():
         return parsed
     for raw_token in q.strip().split():
@@ -44,6 +182,12 @@ def parse_search_query(q: str | None) -> ParsedFilter:
                 continue
             if key == "host":
                 parsed.hosts.append(val.lower())
+            elif key == "-host":
+                parsed.exclude_hosts.append(val.lower())
+            elif key == "path":
+                parsed.paths.append(val.lower())
+            elif key == "-path":
+                parsed.exclude_paths.append(val.lower())
             elif key == "method":
                 parsed.methods.append(val.upper())
             elif key == "status":
@@ -72,6 +216,36 @@ def _build_fts_match(terms: list[str]) -> str | None:
     return " AND ".join(parts) if parts else None
 
 
+def _trim_incomplete_utf8_tail(chunk: bytes) -> bytes:
+    """Trim trailing incomplete UTF-8 multi-byte sequence when slicing a larger text buffer."""
+    if not chunk:
+        return chunk
+    # Walk back over up to 3 trailing continuation bytes (10xxxxxx)
+    n = len(chunk)
+    i = n - 1
+    cont = 0
+    while i >= 0 and cont < 3 and (chunk[i] & 0xC0) == 0x80:
+        i -= 1
+        cont += 1
+    if i < 0:
+        return chunk
+    lead = chunk[i]
+    if lead < 0x80:
+        return chunk
+    if (lead & 0xE0) == 0xC0:
+        expected = 2
+    elif (lead & 0xF0) == 0xE0:
+        expected = 3
+    elif (lead & 0xF8) == 0xF0:
+        expected = 4
+    else:
+        return chunk
+    actual = n - i
+    if actual < expected and i > 0:
+        return chunk[:i]
+    return chunk
+
+
 def _format_hexdump(data: bytes, base_offset: int = 0) -> str:
     lines: list[str] = []
     for i in range(0, len(data), 16):
@@ -96,8 +270,44 @@ def _parse_tags(raw: str | None) -> list[str]:
     return []
 
 
+_MAX_TIMING_MS = 86_400_000 * 365  # 1 year in ms (well within JS Number.MAX_SAFE_INTEGER)
+
+
+def _opt_nonneg_int(val: Any) -> int | None:
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val if 0 <= val <= _MAX_TIMING_MS else None
+    if isinstance(val, float):
+        if not math.isfinite(val) or val < 0 or val > _MAX_TIMING_MS:
+            return None
+        return int(round(val))
+    return None
+
+
+def _parse_timings(raw: str | None) -> dict[str, Any] | None:
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict):
+            return None
+        return {
+            "connect_ms": _opt_nonneg_int(parsed.get("connect_ms")),
+            "tls_ms": _opt_nonneg_int(parsed.get("tls_ms")),
+            "send_ms": _opt_nonneg_int(parsed.get("send_ms")),
+            "wait_ms": _opt_nonneg_int(parsed.get("wait_ms")),
+            "receive_ms": _opt_nonneg_int(parsed.get("receive_ms")),
+            "reused": bool(parsed.get("reused", False)),
+        }
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _row_to_summary(row: sqlite3.Row) -> dict[str, Any]:
-    tags_raw = row["tags_json"] if "tags_json" in row.keys() else "[]"
+    keys = row.keys()
+    tags_raw = row["tags_json"] if "tags_json" in keys else "[]"
+    timings_raw = row["timings_json"] if "timings_json" in keys else None
     return {
         "seq_id": row["seq_id"],
         "id": row["id"],
@@ -123,6 +333,7 @@ def _row_to_summary(row: sqlite3.Row) -> dict[str, Any]:
         "is_res_streamed": bool(row["is_res_streamed"]),
         "event_count": row["event_count"],
         "tags": _parse_tags(tags_raw),
+        "timings": _parse_timings(timings_raw),
     }
 
 
@@ -179,6 +390,8 @@ class StorageReader:
         status_group: str | None = None,
         method: str | None = None,
         since_ms: int | None = None,
+        exclude_patterns: list[str] | None = None,
+        focus_patterns: list[str] | None = None,
     ) -> dict[str, Any]:
         limit = max(1, min(limit, 1000))
         parsed = parse_search_query(q)
@@ -191,15 +404,53 @@ class StorageReader:
             where.append("LOWER(f.host) = ?")
             params.append(host.lower())
         for h in parsed.hosts:
-            where.append("LOWER(f.host) LIKE ?")
-            params.append(f"%{h}%")
+            where.append("LOWER(f.host) LIKE ? ESCAPE '\\'")
+            params.append(f"%{_escape_like(h)}%")
+        for eh in parsed.exclude_hosts:
+            where.append("LOWER(f.host) NOT LIKE ? ESCAPE '\\'")
+            params.append(f"%{_escape_like(eh)}%")
+        for p_sub in parsed.paths:
+            where.append(f"{_PATHNAME_LOWER_SQL} LIKE ? ESCAPE '\\'")
+            params.append(f"%{_escape_like(p_sub)}%")
+        for ep_sub in parsed.exclude_paths:
+            where.append(f"{_PATHNAME_LOWER_SQL} NOT LIKE ? ESCAPE '\\'")
+            params.append(f"%{_escape_like(ep_sub)}%")
 
         if client_ip:
             where.append("LOWER(f.client_ip) = ?")
             params.append(client_ip.lower())
         for c_tok in parsed.clients:
-            where.append("LOWER(f.client_ip) LIKE ?")
-            params.append(f"%{c_tok}%")
+            where.append("LOWER(f.client_ip) LIKE ? ESCAPE '\\'")
+            params.append(f"%{_escape_like(c_tok)}%")
+
+        if exclude_patterns:
+            if len(exclude_patterns) > MAX_SCOPE_PATTERNS:
+                raise ValueError(f"exclude patterns exceed limit of {MAX_SCOPE_PATTERNS}")
+            for pat in exclude_patterns:
+                if len(pat) > MAX_SCOPE_PATTERN_LENGTH:
+                    raise ValueError(f"exclude pattern exceeds {MAX_SCOPE_PATTERN_LENGTH} characters")
+                built = _build_scope_pattern_sql(pat)
+                if built is not None:
+                    expr, pat_params = built
+                    where.append(f"NOT {expr}")
+                    params.extend(pat_params)
+
+        if focus_patterns:
+            if len(focus_patterns) > MAX_SCOPE_PATTERNS:
+                raise ValueError(f"focus patterns exceed limit of {MAX_SCOPE_PATTERNS}")
+            focus_clauses: list[str] = []
+            focus_params: list[Any] = []
+            for pat in focus_patterns:
+                if len(pat) > MAX_SCOPE_PATTERN_LENGTH:
+                    raise ValueError(f"focus pattern exceeds {MAX_SCOPE_PATTERN_LENGTH} characters")
+                built = _build_scope_pattern_sql(pat)
+                if built is not None:
+                    expr, pat_params = built
+                    focus_clauses.append(expr)
+                    focus_params.extend(pat_params)
+            if focus_clauses:
+                where.append("(" + " OR ".join(focus_clauses) + ")")
+                params.extend(focus_params)
 
         if protocol:
             p_low = protocol.lower()
@@ -267,7 +518,7 @@ class StorageReader:
                     f.status_code, f.state, f.req_content_type, f.res_content_type,
                     f.req_size_bytes, f.res_size_bytes, f.started_at_ms, f.duration_ms,
                     f.client_ip, f.tls_error_category, f.is_req_streamed, f.is_res_streamed, f.event_count,
-                    f.tags_json
+                    f.tags_json, f.timings_json
                 FROM flows f
                 {joins}
                 WHERE {" AND ".join(page_where)}
@@ -484,6 +735,7 @@ class StorageReader:
                        size_bytes, is_binary,
                        LENGTH(inline_payload) AS inline_len,
                        CASE WHEN blob_rel_path IS NULL AND is_binary = 0 AND LENGTH(inline_payload) <= 65536 THEN inline_payload ELSE NULL END AS inline_payload,
+                       CASE WHEN is_binary = 1 AND blob_rel_path IS NULL THEN SUBSTR(inline_payload, 1, 2) ELSE NULL END AS magic_prefix,
                        blob_rel_path, preview_text
                 FROM flow_events
                 WHERE flow_id = ? AND seq > ?
@@ -494,14 +746,38 @@ class StorageReader:
             ).fetchall()
             out: list[dict[str, Any]] = []
             for r in rows:
+                is_binary = bool(r["is_binary"])
                 is_disk_blob = r["blob_rel_path"] is not None
                 inline_len = r["inline_len"] if r["inline_len"] is not None else 0
                 is_truncated = (not is_disk_blob) and (r["size_bytes"] > inline_len)
-                is_preview = r["inline_payload"] is None and (is_disk_blob or inline_len > 65536)
+                detected_encoding: str | None = None
+
                 if r["inline_payload"] is not None:
                     text = r["inline_payload"].decode("utf-8", errors="replace")
+                    is_preview = False
                 else:
-                    text = r["preview_text"] or ""
+                    preview_val = r["preview_text"]
+                    if is_binary and preview_val is not None:
+                        magic_bytes = r["magic_prefix"]
+                        if magic_bytes is None and is_disk_blob:
+                            magic_bytes, _ = self.blob_store.read_slice(
+                                None, r["blob_rel_path"], offset=0, limit=2
+                            )
+                        if isinstance(magic_bytes, (bytes, bytearray)):
+                            detected_encoding = detect_magic_encoding(bytes(magic_bytes))
+                        text = preview_val
+                        is_preview = (
+                            is_disk_blob
+                            or inline_len > 65536
+                            or len(preview_val) >= PREVIEW_CHAR_LIMIT
+                        )
+                    elif is_binary:
+                        text = f"<{r['size_bytes']} bytes binary>" if r["size_bytes"] > 0 else ""
+                        is_preview = is_disk_blob or inline_len > 65536 or r["size_bytes"] > 0
+                    else:
+                        text = preview_val or ""
+                        is_preview = is_disk_blob or inline_len > 65536
+
                 out.append(
                     {
                         "id": r["id"],
@@ -515,10 +791,11 @@ class StorageReader:
                         "sse_retry": r["sse_retry"],
                         "ws_opcode": r["ws_opcode"],
                         "size_bytes": r["size_bytes"],
-                        "is_binary": bool(r["is_binary"]),
+                        "is_binary": is_binary,
                         "is_blob": is_disk_blob,
                         "is_preview": is_preview,
                         "is_truncated": is_truncated,
+                        "detected_encoding": detected_encoding,
                         "payload_text": text,
                     }
                 )
@@ -526,18 +803,274 @@ class StorageReader:
         finally:
             conn.close()
 
-    def get_event_payload(self, event_id: int, offset: int = 0, limit: int = BLOB_THRESHOLD_DEFAULT) -> dict[str, Any] | None:
+    def get_event_payload(
+        self,
+        event_id: int,
+        offset: int = 0,
+        limit: int = BLOB_THRESHOLD_DEFAULT,
+        *,
+        decode: str = "none",
+        view: str = "auto",
+        proto_schemas: Any | None = None,
+        message_type: str | None = None,
+        force_blind: bool = False,
+        max_decompressed_bytes: int = DEFAULT_MAX_DECOMPRESSED_BYTES,
+    ) -> dict[str, Any] | None:
+        offset = max(0, offset)
         limit = max(1, min(limit, 2 * 1024 * 1024))
         conn = self._connect()
         try:
             row = conn.execute(
-                "SELECT id, flow_id, seq, is_binary, inline_payload, blob_rel_path FROM flow_events WHERE id = ?",
+                """
+                SELECT e.id, e.flow_id, e.seq, e.kind, e.direction, e.ws_opcode,
+                       e.size_bytes, e.is_binary, e.inline_payload, e.blob_rel_path,
+                       f.method, f.url, f.host, f.path
+                FROM flow_events e
+                LEFT JOIN flows f ON f.id = e.flow_id
+                WHERE e.id = ?
+                """,
                 (event_id,),
             ).fetchone()
             if not row:
                 return None
-            chunk, total = self.blob_store.read_slice(row["inline_payload"], row["blob_rel_path"], offset=offset, limit=limit)
+
+            # Fail closed when a persisted blob file is missing on disk or payload storage was dropped
+            # so callers never mistake missing storage for a complete 0-byte event.
+            if row["blob_rel_path"] is not None:
+                if not self.blob_store.exists(row["blob_rel_path"]):
+                    return None
+            elif row["inline_payload"] is None and int(row["size_bytes"] or 0) > 0:
+                return None
+
             is_binary = bool(row["is_binary"])
+
+            # Fast zero-decompression slicing path for raw/legacy reads (supports arbitrarily large blobs).
+            if decode == "none" and view in ("auto", "text", "hex"):
+                if view == "hex":
+                    effective_view = "hex"
+                elif view == "text":
+                    effective_view = "text"
+                else:
+                    effective_view = "hex" if is_binary else "text"
+
+                effective_limit = min(limit, MAX_HEX_VIEW_BYTES) if effective_view == "hex" else limit
+                chunk, total = self.blob_store.read_slice(
+                    row["inline_payload"], row["blob_rel_path"], offset=offset, limit=effective_limit
+                )
+                if effective_view == "text" and (offset + len(chunk)) < total:
+                    chunk = _trim_incomplete_utf8_tail(chunk)
+
+                detected_encoding: str | None = None
+                if is_binary and total >= 2:
+                    if offset == 0:
+                        detected_encoding = detect_magic_encoding(chunk[:2])
+                    else:
+                        head, _ = self.blob_store.read_slice(
+                            row["inline_payload"], row["blob_rel_path"], offset=0, limit=2
+                        )
+                        detected_encoding = detect_magic_encoding(head)
+
+                content = (
+                    _format_hexdump(chunk, offset)
+                    if effective_view == "hex"
+                    else chunk.decode("utf-8", errors="replace")
+                )
+                return {
+                    "id": row["id"],
+                    "flow_id": row["flow_id"],
+                    "seq": row["seq"],
+                    "offset": offset,
+                    "returned_bytes": len(chunk),
+                    "total_bytes": total,
+                    "raw_size_bytes": total,
+                    "has_more": (offset + len(chunk)) < total,
+                    "is_binary": is_binary,
+                    "is_readable_text": not is_binary,
+                    "detected_encoding": detected_encoding,
+                    "applied_decode": "none",
+                    "decode_ok": True,
+                    "decode_error": None,
+                    "view": effective_view,
+                    "content": content,
+                    "protobuf": None,
+                }
+
+            # Full-frame bounded decode / Protobuf path.
+            raw_bytes, raw_total = self.blob_store.read_slice(
+                row["inline_payload"],
+                row["blob_rel_path"],
+                offset=0,
+                limit=MAX_RAW_EVENT_DECODE_BYTES + 1,
+            )
+            magic_enc = detect_magic_encoding(raw_bytes)
+            detected_encoding = magic_enc
+            applied_decode = "none"
+            decode_ok = True
+            decode_error: str | None = None
+            work_bytes = raw_bytes
+            readable_text_cache: str | None = None
+            checked_readable = False
+
+            if len(raw_bytes) > MAX_RAW_EVENT_DECODE_BYTES:
+                work_bytes = raw_bytes[:MAX_RAW_EVENT_DECODE_BYTES]
+                decode_ok = False
+                decode_error = (
+                    f"Raw event payload exceeds {MAX_RAW_EVENT_DECODE_BYTES // (1024 * 1024)} MiB decode limit"
+                )
+            elif decode == "auto":
+                if magic_enc in ("gzip", "zlib"):
+                    try:
+                        decompressed = decompress_bytes(
+                            raw_bytes, magic_enc, max_bytes=max_decompressed_bytes
+                        )
+                    except DecompressionLimitError as exc:
+                        decode_ok = False
+                        decode_error = str(exc)
+                    except WsDecodeError:
+                        # Silent fallback on false magic match or corrupt stream
+                        detected_encoding = None
+                    else:
+                        if view == "protobuf":
+                            work_bytes = decompressed
+                            applied_decode = magic_enc
+                        else:
+                            readable = is_readable_utf8_text(decompressed)
+                            checked_readable = True
+                            if readable is not None:
+                                readable_text_cache = readable
+                                work_bytes = decompressed
+                                applied_decode = magic_enc
+                            else:
+                                # Non-text decompressed payload silently falls back to raw binary
+                                detected_encoding = None
+                else:
+                    detected_encoding = None
+            elif decode in ("gzip", "zlib", "raw_deflate", "brotli"):
+                try:
+                    work_bytes = decompress_bytes(
+                        raw_bytes, decode, max_bytes=max_decompressed_bytes
+                    )
+                    applied_decode = decode
+                except WsDecodeError as exc:
+                    decode_ok = False
+                    decode_error = str(exc)
+            # else decode == "none" with view == "protobuf": keep work_bytes = raw_bytes
+
+            if view == "protobuf":
+                if not decode_ok:
+                    pb_res: dict[str, Any] = {
+                        "ok": False,
+                        "is_grpc": False,
+                        "frame_count": 0,
+                        "schema_applied": False,
+                        "message_type": None,
+                        "trailers": {},
+                        "warnings": [],
+                        "decoded": None,
+                        "formatted_json": "",
+                        "error": decode_error or "Decompression failed",
+                    }
+                elif proto_schemas is not None:
+                    pb_res = proto_schemas.decode_payload(
+                        work_bytes,
+                        content_type=None,
+                        message_type=message_type,
+                        force_blind=force_blind,
+                        flow_context={
+                            "side": "request" if row["direction"] == "out" else "response",
+                            "method": row["method"] or "GET",
+                            "url": row["url"] or "",
+                            "host": row["host"] or "",
+                            "path": row["path"] or "/",
+                        },
+                        max_total_decompressed_bytes=max_decompressed_bytes,
+                    )
+                else:
+                    if not work_bytes:
+                        pb_res = {
+                            "ok": True,
+                            "is_grpc": False,
+                            "frame_count": 0,
+                            "schema_applied": False,
+                            "message_type": None,
+                            "trailers": {},
+                            "warnings": [],
+                            "decoded": {},
+                            "formatted_json": "{}",
+                            "error": None,
+                        }
+                    else:
+                        try:
+                            blind_obj = decode_blind_message(work_bytes)
+                            pb_res = {
+                                "ok": True,
+                                "is_grpc": False,
+                                "frame_count": 1,
+                                "schema_applied": False,
+                                "message_type": None,
+                                "trailers": {},
+                                "warnings": [],
+                                "decoded": blind_obj,
+                                "formatted_json": json.dumps(blind_obj, indent=2, ensure_ascii=False),
+                                "error": None,
+                            }
+                        except ProtobufWireError as exc:
+                            pb_res = {
+                                "ok": False,
+                                "is_grpc": False,
+                                "frame_count": 1,
+                                "schema_applied": False,
+                                "message_type": None,
+                                "trailers": {},
+                                "warnings": [],
+                                "decoded": None,
+                                "formatted_json": "",
+                                "error": f"Not valid Protobuf wire format: {exc}",
+                            }
+
+                return {
+                    "id": row["id"],
+                    "flow_id": row["flow_id"],
+                    "seq": row["seq"],
+                    "offset": 0,
+                    "returned_bytes": len(work_bytes),
+                    "total_bytes": len(work_bytes),
+                    "raw_size_bytes": raw_total,
+                    "has_more": False,
+                    "is_binary": is_binary,
+                    "detected_encoding": detected_encoding,
+                    "applied_decode": applied_decode,
+                    "decode_ok": decode_ok,
+                    "decode_error": decode_error,
+                    "view": "protobuf",
+                    "content": pb_res["formatted_json"] if pb_res.get("ok") else "",
+                    "protobuf": pb_res,
+                }
+
+            total = len(work_bytes)
+            if applied_decode != "none" and not checked_readable:
+                readable_text_cache = is_readable_utf8_text(work_bytes)
+                checked_readable = True
+            decoded_is_readable_text = (
+                readable_text_cache is not None if applied_decode != "none" else (not is_binary)
+            )
+            if view == "hex":
+                effective_view = "hex"
+            elif view == "text":
+                effective_view = "text"
+            else:
+                effective_view = "text" if decoded_is_readable_text else "hex"
+
+            effective_limit = min(limit, MAX_HEX_VIEW_BYTES) if effective_view == "hex" else limit
+            chunk = work_bytes[offset : offset + effective_limit]
+            if effective_view == "text" and (offset + len(chunk)) < total:
+                chunk = _trim_incomplete_utf8_tail(chunk)
+
+            content = (
+                _format_hexdump(chunk, offset)
+                if effective_view == "hex"
+                else chunk.decode("utf-8", errors="replace")
+            )
             return {
                 "id": row["id"],
                 "flow_id": row["flow_id"],
@@ -545,9 +1078,17 @@ class StorageReader:
                 "offset": offset,
                 "returned_bytes": len(chunk),
                 "total_bytes": total,
+                "raw_size_bytes": raw_total,
                 "has_more": (offset + len(chunk)) < total,
                 "is_binary": is_binary,
-                "content": _format_hexdump(chunk, offset) if is_binary else chunk.decode("utf-8", errors="replace"),
+                "is_readable_text": decoded_is_readable_text,
+                "detected_encoding": detected_encoding,
+                "applied_decode": applied_decode,
+                "decode_ok": decode_ok,
+                "decode_error": decode_error,
+                "view": effective_view,
+                "content": content,
+                "protobuf": None,
             }
         finally:
             conn.close()

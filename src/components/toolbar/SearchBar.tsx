@@ -6,6 +6,9 @@ import { useFlowStore } from "@/store/useFlowStore";
 
 const QUICK_PREFIXES = [
   { prefix: "host:", sample: "host:api." },
+  { prefix: "-host:", sample: "-host:analytics" },
+  { prefix: "path:", sample: "path:/v1/" },
+  { prefix: "-path:", sample: "-path:/health" },
   { prefix: "method:", sample: "method:POST" },
   { prefix: "status:", sample: "status:4xx" },
   { prefix: "proto:", sample: "proto:ws" },

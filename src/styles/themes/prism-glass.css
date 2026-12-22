@@ -872,6 +872,23 @@
   box-shadow: var(--pg-raised-shadow);
 }
 
+:root[data-theme="prism-glass"] .gp-view-switch {
+  border-radius: 9999px;
+  border-color: var(--pg-control-border);
+  background-color: var(--pg-glass-pane);
+  padding: 2px;
+}
+
+:root[data-theme="prism-glass"] .gp-view-switch > button {
+  border-radius: 9999px;
+}
+
+:root[data-theme="prism-glass"] .gp-view-switch > button[aria-pressed="true"] {
+  background-color: var(--pg-raised);
+  box-shadow: var(--pg-raised-shadow);
+  color: var(--gp-fg);
+}
+
 :root[data-theme="prism-glass"] .gp-glass-floating,
 :root[data-theme="prism-glass"] [popover].gp-popover,
 :root[data-theme="prism-glass"] .gp-popover[data-fallback-open] {
