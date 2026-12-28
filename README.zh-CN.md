@@ -1,7 +1,7 @@
 <div align="center">
   <img src="docs/assets/logo.png" alt="GlassProxy Logo" width="128" height="128" />
   <h1>GlassProxy</h1>
-  <p><strong>基于 Tauri v2、mitmproxy 与 React 构建的现代化跨平台桌面网络抓包与调试工具。</strong></p>
+  <p><strong>基于 mitmproxy、Tauri v2 与 React 构建的开源跨平台桌面网络抓包与调试代理（macOS &amp; Windows）——原生支持 VPN/TUN 共存、Flutter WireGuard 移动抓包与 AI Coding Agent 内置 MCP Server。</strong></p>
 
   <p>
     <a href="https://github.com/bingsenlab/glass-proxy/actions/workflows/ci.yml">
@@ -17,7 +17,11 @@
   </p>
 
   <p>
-    <a href="README.md">English</a> · <strong>简体中文</strong>
+    <a href="https://bingsenlab.com/zh/products/glass-proxy/">官网主页</a> ·
+    <a href="https://bingsenlab.com/zh/products/glass-proxy/compare/">工具对比</a> ·
+    <a href="https://bingsenlab.com/zh/products/glass-proxy/mcp/">MCP 指南</a> ·
+    <a href="README.md">English</a> ·
+    <strong>简体中文</strong>
   </p>
 
   <picture>
@@ -37,6 +41,17 @@
   <p><strong>浅色主题 — 内置 GraphQL 视图</strong></p>
   <img src="docs/assets/screenshot-light.png" alt="GlassProxy 浅色主题 GraphQL 视图" width="100%" />
 </details>
+
+---
+
+**GlassProxy**（`glass-proxy`）是一款 MIT 开源免费、支持 macOS 与 Windows 的现代桌面网络抓包调试工作台，基于 Tauri v2（Rust）、独立 Python 3.12 `mitmproxy` 引擎与 React 构建，可作为 Charles Proxy 与 Proxyman 的现代开源替代选择。除全协议抓包与主动调试外，重点解决 Surge/Clash TUN 冲突、崩溃断网、Flutter 移动端抓包以及 Claude Code / Cursor / Codex 等 AI Coding Agent 接入真实流量排错的问题。
+
+| 专题指南 | 内容概览 |
+| :--- | :--- |
+| [GlassProxy vs Charles / Proxyman / mitmproxy](https://bingsenlab.com/zh/products/glass-proxy/compare/) | 开源协议、跨平台、TUN 共存、移动抓包与内置 MCP 能力客观对比 |
+| [AI Coding Agent 与内置 MCP Server 指南](https://bingsenlab.com/zh/products/glass-proxy/mcp/) | Claude Code、Cursor、Antigravity 与 Codex 接入本机 `stdio` / 局域网 HTTP `/mcp` 与脱敏护栏 |
+| [Surge / Clash TUN 共存与五层防断网守卫](https://bingsenlab.com/zh/products/glass-proxy/vpn-tun/) | Local Capture 透明重定向、上游代理串联与 `kill -9` 自动还原系统代理原理 |
+| [移动端与 Flutter App 抓包指南](https://bingsenlab.com/zh/products/glass-proxy/mobile-capture/) | 内置 WireGuard 二维码隧道抓 Flutter、`http://glass.local` 证书门户、iOS 模拟器与 Android ADB |
 
 ---
 

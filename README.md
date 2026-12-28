@@ -1,7 +1,7 @@
 <div align="center">
   <img src="docs/assets/logo.png" alt="GlassProxy Logo" width="128" height="128" />
   <h1>GlassProxy</h1>
-  <p><strong>Modern cross-platform desktop network debugging proxy built with Tauri v2, mitmproxy, and React.</strong></p>
+  <p><strong>Open-source desktop HTTPS, WebSocket &amp; SSE debugging proxy for macOS and Windows — powered by mitmproxy, with WireGuard mobile capture, VPN/TUN coexistence &amp; a built-in MCP Server for AI coding agents.</strong></p>
 
   <p>
     <a href="https://github.com/bingsenlab/glass-proxy/actions/workflows/ci.yml">
@@ -17,7 +17,11 @@
   </p>
 
   <p>
-    <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a>
+    <a href="https://bingsenlab.com/products/glass-proxy/">Website</a> ·
+    <a href="https://bingsenlab.com/products/glass-proxy/compare/">Compare</a> ·
+    <a href="https://bingsenlab.com/products/glass-proxy/mcp/">MCP Guide</a> ·
+    <strong>English</strong> ·
+    <a href="README.zh-CN.md">简体中文</a>
   </p>
 
   <picture>
@@ -37,6 +41,17 @@
   <p><strong>Bilingual UI (简体中文) — Zero-Delay SSE Stream Inspector</strong></p>
   <img src="docs/assets/screenshot-zh-dark.png" alt="GlassProxy Simplified Chinese SSE Stream Inspector" width="100%" />
 </details>
+
+---
+
+**GlassProxy** (`glass-proxy`) is a free, MIT-licensed desktop network debugging workbench built with Tauri v2 (Rust), an isolated Python 3.12 `mitmproxy` sidecar, and React. Designed as a modern open-source alternative to Charles Proxy and Proxyman, it combines crash-safe OS proxy recovery, Surge/Clash TUN coexistence, turnkey Flutter & mobile capture, and native MCP/CLI tooling for Claude Code, Cursor, Antigravity, and Codex.
+
+| Guide | What It Covers |
+| :--- | :--- |
+| [GlassProxy vs Charles, Proxyman & mitmproxy](https://bingsenlab.com/products/glass-proxy/compare/) | Fact-based comparison across licensing, platforms, TUN coexistence, mobile capture & MCP |
+| [AI Coding Agents & Built-in MCP Server](https://bingsenlab.com/products/glass-proxy/mcp/) | Connecting Claude Code, Cursor, Antigravity & Codex via local `stdio` or opt-in LAN HTTP `/mcp` |
+| [Surge / Clash TUN Coexistence & 5-Layer Guard](https://bingsenlab.com/products/glass-proxy/vpn-tun/) | Local Capture transparent redirection, Upstream Proxy chaining & `kill -9` proxy restoration |
+| [Mobile & Flutter Capture Guide](https://bingsenlab.com/products/glass-proxy/mobile-capture/) | Built-in WireGuard QR tunnel for Flutter, `http://glass.local` CA portal, iOS Simulator & Android ADB |
 
 ---
 
